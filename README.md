@@ -64,6 +64,10 @@ requires the Compose `name` and matching `com.docker.compose.service` and
 `com.docker.compose.project` labels. Without a project name, supplied containers
 remain unassociated and the report is incomplete. Image references match inspect IDs, tags,
 or repository digests, including common Docker Hub spelling differences.
+SHA-256 IDs also accept bare full hashes and lowercase hexadecimal abbreviations
+of at least four characters, matching modern Docker/containerd. Shorter legacy
+store abbreviations are unsupported. Tags take precedence over abbreviated IDs;
+prefixes shared by distinct IDs in the supplied inspections remain incomplete.
 
 Omit `--json` for a readable mount inventory and findings. To try the regression
 fixture without a daemon:

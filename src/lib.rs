@@ -200,9 +200,6 @@ pub fn normalize_path(path: &str) -> Result<String, &'static str> {
 }
 
 fn image_key(reference: &str) -> String {
-    if reference.starts_with("sha256:") {
-        return reference.to_owned();
-    }
     let (repository, digest) = reference
         .split_once('@')
         .map_or((reference, None), |(r, d)| (r, Some(d)));
@@ -228,6 +225,15 @@ fn image_key(reference: &str) -> String {
         Some(digest) => format!("{repository}@{digest}"),
         None => repository,
     }
+}
+
+fn image_id_hex(reference: &str) -> Option<&str> {
+    let hex = reference.strip_prefix("sha256:").unwrap_or(reference);
+    ((4..=64).contains(&hex.len())
+        && hex
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+    .then_some(hex)
 }
 
 fn volume_name(compose: &Compose, source: &str) -> Option<String> {
@@ -303,10 +309,15 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
         report.finding("CSA006", "unknown", None, None, "No services to inspect.");
     }
     let mut image_ids = BTreeMap::new();
+    let mut image_hex_ids = BTreeMap::new();
     let mut image_names = BTreeMap::new();
     for (index, image) in images.iter().enumerate() {
         if let Some(id) = image.id.as_deref() {
-            image_ids.entry(id).or_insert(index);
+            if let Some(hex) = image_id_hex(id).filter(|hex| hex.len() == 64) {
+                image_hex_ids.entry(hex).or_insert(index);
+            } else {
+                image_ids.entry(id).or_insert(index);
+            }
         }
         for tag in image
             .repo_tags
@@ -395,6 +406,20 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
             );
         }
         let image = service.image.as_deref().and_then(|reference| {
+            if let Some(hex) = image_id_hex(reference) {
+                let index = if hex.len() == 64 {
+                    image_hex_ids.get(hex).copied()
+                } else if let Some(index) = image_names.get(&image_key(reference)) {
+                    Some(*index)
+                } else {
+                    let mut matches = image_hex_ids
+                        .range(hex..)
+                        .take_while(|(id, _)| id.starts_with(hex));
+                    let (_, index) = matches.next()?;
+                    matches.next().is_none().then_some(*index)
+                };
+                return index.map(|index| &images[index]);
+            }
             image_ids
                 .get(reference)
                 .into_iter()

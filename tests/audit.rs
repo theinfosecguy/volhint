@@ -100,6 +100,105 @@ fn image_indexes_preserve_aliases_and_first_matching_inspection() {
 }
 
 #[test]
+fn image_id_references_accept_full_ids_and_unique_prefixes() {
+    let hex = format!("abcd{}", "1".repeat(60));
+    let images: Vec<Image> = serde_json::from_value(json!([
+        {"Id":format!("sha256:{hex}"), "Config":{"Volumes":{}}}
+    ]))
+    .unwrap();
+    for reference in [
+        hex.clone(),
+        format!("sha256:{hex}"),
+        hex[..4].to_owned(),
+        hex[..12].to_owned(),
+        hex[..63].to_owned(),
+        format!("sha256:{}", &hex[..4]),
+        format!("sha256:{}", &hex[..12]),
+        format!("sha256:{}", &hex[..63]),
+    ] {
+        let desired =
+            serde_json::from_value(json!({"services":{"app":{"image":reference}}})).unwrap();
+        let report = audit(&desired, &images, None);
+        assert_eq!(report.exit_code(), 0, "{reference}");
+        assert!(report.complete, "{reference}");
+    }
+    for reference in ["abc", "sha256:abc", "ABCD", "abcg", "abcd/other"] {
+        let desired =
+            serde_json::from_value(json!({"services":{"app":{"image":reference}}})).unwrap();
+        let report = audit(&desired, &images, None);
+        assert_eq!(report.exit_code(), 2, "{reference}");
+        assert!(!report.complete, "{reference}");
+    }
+}
+
+#[test]
+fn image_id_resolution_uses_names_before_prefixes_and_full_ids_before_names() {
+    let hex = format!("abcd{}", "1".repeat(60));
+    let id = json!({"Id":format!("sha256:{hex}"), "Config":{"Volumes":{"/id":{}}}});
+    let tag = json!({"Id":format!("sha256:{}", "f".repeat(64)), "RepoTags":[
+        "docker.io/library/abcd:latest", "docker.io/library/sha256:abcd",
+        format!("docker.io/library/{hex}:latest"), format!("docker.io/library/sha256:{hex}")
+    ], "Config":{"Volumes":{"/tag":{}}}});
+    let other =
+        json!({"Id":format!("sha256:abcd{}", "2".repeat(60)), "Config":{"Volumes":{"/other":{}}}});
+    for values in [
+        json!([id.clone(), tag.clone(), other.clone()]),
+        json!([tag.clone(), other, id]),
+    ] {
+        let images: Vec<Image> = serde_json::from_value(values).unwrap();
+        for (reference, target) in [
+            ("abcd".to_owned(), "/tag"),
+            ("sha256:abcd".to_owned(), "/tag"),
+            ("index.docker.io/library/abcd".to_owned(), "/tag"),
+            (format!("{hex}:latest"), "/tag"),
+            (hex.clone(), "/id"),
+            (format!("sha256:{hex}"), "/id"),
+        ] {
+            let desired =
+                serde_json::from_value(json!({"services":{"app":{"image":reference}}})).unwrap();
+            let report = audit(&desired, &images, None);
+            assert_eq!(
+                report.services[0].image_volumes.as_deref(),
+                Some(&[target.to_owned()][..]),
+                "{reference}"
+            );
+        }
+    }
+    let images: Vec<Image> = serde_json::from_value(json!([tag])).unwrap();
+    for reference in [hex.clone(), format!("sha256:{hex}")] {
+        let desired =
+            serde_json::from_value(json!({"services":{"app":{"image":reference}}})).unwrap();
+        assert_eq!(audit(&desired, &images, None).exit_code(), 2);
+    }
+}
+
+#[test]
+fn image_id_prefixes_require_one_distinct_id_not_one_inspection() {
+    let first_hex = format!("abcd00000000{}", "1".repeat(52));
+    let first = json!({"Id":format!("sha256:{first_hex}"), "RepoTags":["one:latest"], "Config":{"Volumes":{}}});
+    let mut alias = first.clone();
+    alias["RepoTags"] = json!(["another:latest"]);
+    let second =
+        json!({"Id":format!("sha256:abcd00000000{}", "2".repeat(52)), "Config":{"Volumes":{}}});
+    for (values, exit_code) in [
+        (json!([first.clone(), alias.clone()]), 0),
+        (json!([first, alias, second]), 2),
+    ] {
+        let images: Vec<Image> = serde_json::from_value(values).unwrap();
+        for reference in ["abcd", "sha256:abcd", "abcd00000000", "sha256:abcd00000000"] {
+            let desired =
+                serde_json::from_value(json!({"services":{"app":{"image":reference}}})).unwrap();
+            let report = audit(&desired, &images, None);
+            assert_eq!(report.exit_code(), exit_code, "{reference}");
+            assert_eq!(report.complete, exit_code == 0, "{reference}");
+        }
+        let desired =
+            serde_json::from_value(json!({"services":{"app":{"image":&first_hex[..13]}}})).unwrap();
+        assert_eq!(audit(&desired, &images, None).exit_code(), 0);
+    }
+}
+
+#[test]
 fn image_volumes_use_the_nearest_component_ancestor_and_exact_mounts() {
     let desired = serde_json::from_value(compose(json!([
         {"type":"bind","source":"/host/root","target":"/"},
