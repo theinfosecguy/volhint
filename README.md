@@ -1,6 +1,6 @@
 # compose-storage-audit
 
-A small, read-only Rust prototype for a specific Docker mistake: an image's
+A read-only Rust utility for a specific Docker mistake: an image's
 `VOLUME` declaration creates storage that the Compose file did not explicitly
 name, including a child volume that hides part of a parent bind mount.
 
@@ -53,6 +53,10 @@ docker container inspect my-container > containers.json
 ./target/release/compose-storage-audit \
   --compose resolved.json --images images.json --containers containers.json --json
 ```
+
+Captured Docker JSON can contain credentials and environment values; keep those
+input files private. Reports omit environment values, but still contain local
+service names, image references, paths, and volume names.
 
 `--containers` is optional. Image and container inspections are JSON arrays;
 the Compose input must use resolved long mount syntax. Container association
@@ -137,6 +141,7 @@ valid preflight state, and appears as an empty `containers` list. Without
 cargo fmt --check
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
+python3 -B -m unittest discover -s tests -p 'test_*.py'
 ```
 
 Tests cover the anonymous child case and exact named/bind/tmpfs controls,
@@ -144,3 +149,28 @@ component boundaries, malformed inputs, missing evidence, actual mount drift,
 external and hex-looking named volumes, secret-value omission, and the live
 wrapper's read-only command sequence. The mocked wrapper test is not a real
 Docker end-to-end test.
+
+The offline stress check generates independent image inventories and large mount
+lists, then checks every reported service and mount:
+
+```sh
+cargo build --release --locked
+python3 scripts/stress_offline.py
+```
+
+The real Docker lifecycle test requires a Unix host, daemon access, and an
+already-local `python:3.12-slim` image. It creates five isolated fixture services
+with bind, named, anonymous, shadowed, and tmpfs storage. It checks actual written
+data across restart, recreation, anonymous-volume renewal, and down/up, and
+compares live and offline reports at each stage:
+
+```sh
+python3 scripts/test_live.py
+```
+
+The test uses a unique project and ownership labels, removes its own containers,
+volumes, and fixture image, and verifies their absence with successful Docker
+queries. It never pulls an image or operates on a supplied Compose project.
+Evidence and cleanup results stay in the ignored `artifacts/integration/`
+directory. A failed cleanup makes the test fail; check its `cleanup.json` before
+removing any leftover fixture resources manually.
