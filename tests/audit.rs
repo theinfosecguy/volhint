@@ -366,6 +366,88 @@ fn unknown_actual_origin_and_extra_mounts_are_incomplete() {
 }
 
 #[test]
+fn short_and_long_tmpfs_read_only_modes_are_preserved_and_compared() {
+    for desired_ro in [false, true] {
+        for actual_ro in [false, true] {
+            for short in [false, true] {
+                let mut desired = compose(json!([]));
+                if short {
+                    desired["services"]["db"]["tmpfs"] = json!([format!(
+                        "/data/db:{}",
+                        if desired_ro {
+                            "ro,size=1m"
+                        } else {
+                            "ro,rw,size=1m"
+                        }
+                    )]);
+                } else {
+                    desired["services"]["db"]["volumes"] = json!([
+                        {"type":"tmpfs","target":"/data/db","read_only":desired_ro}
+                    ]);
+                }
+                let actual = container(
+                    json!([]),
+                    json!({"Tmpfs":{
+                        "/data/db": if actual_ro { "rw,ro,size=1m" } else { "size=1m" }
+                    }}),
+                );
+                let report = inspect(desired, Some(actual));
+                assert!(report.complete);
+                assert_eq!(report.exit_code(), i32::from(desired_ro != actual_ro));
+                assert_eq!(
+                    report.findings.iter().any(|f| f.code == "CSA005"),
+                    desired_ro != actual_ro
+                );
+                let json = serde_json::to_value(report).unwrap();
+                assert_eq!(
+                    json["services"][0]["configured_mounts"][0]["read_only"],
+                    desired_ro
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn tmpfs_mode_can_be_recovered_from_both_host_config_forms() {
+    let desired = compose(json!([{"type":"tmpfs","target":"/data/db","read_only":true}]));
+    for host in [
+        json!({"Tmpfs":{"/data/db":"ro"}}),
+        json!({"Mounts":[{"Type":"tmpfs","Target":"/data/db","ReadOnly":true}]}),
+    ] {
+        let actual = container(json!([{"Type":"tmpfs","Destination":"//data/db/"}]), host);
+        let report = inspect(desired.clone(), Some(actual));
+        assert!(report.complete);
+        assert_eq!(report.exit_code(), 0);
+        assert_eq!(report.services[0].containers[0].mounts.len(), 1);
+    }
+}
+
+#[test]
+fn missing_or_conflicting_tmpfs_mode_evidence_is_incomplete() {
+    let desired = compose(json!([{"type":"tmpfs","target":"/data/db"}]));
+    for (mounts, host) in [
+        (
+            json!([{"Type":"tmpfs","Destination":"/data/db"}]),
+            json!({}),
+        ),
+        (
+            json!([{"Type":"tmpfs","Destination":"/data/db","RW":true}]),
+            json!({"Tmpfs":{"/data/db":"ro"}}),
+        ),
+        (
+            json!([]),
+            json!({"Tmpfs":{"/data/db":"ro","//data/db/":"rw"}}),
+        ),
+    ] {
+        let report = inspect(desired.clone(), Some(container(mounts, host)));
+        assert!(!report.complete);
+        assert_eq!(report.exit_code(), 2);
+        assert!(report.findings.iter().any(|f| f.level == "unknown"));
+    }
+}
+
+#[test]
 fn tmpfs_host_config_is_used_when_absent_from_inspect_mounts() {
     let actual = container(json!([]), json!({"Tmpfs":{"/data/db":"rw,size=1m"}}));
     let report = inspect(

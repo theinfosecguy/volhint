@@ -113,8 +113,10 @@ valid preflight state, and appears as an empty `containers` list. Without
 - Only bind, volume, and tmpfs mounts are assessed. Volume subpaths, `volumes_from`, missing
   image configurations, and build-only services without a referenced local
   image produce incomplete reports.
-- Missing `RW` evidence for an observed bind or volume mount also makes the
-  report incomplete rather than assuming that its access mode matches.
+- Missing `RW` evidence makes the report incomplete rather than assuming that
+  access modes match. For tmpfs, mode evidence can also come from Docker's
+  `HostConfig.Tmpfs` options or long mount `ReadOnly` field; conflicting evidence
+  is reported as unknown.
 - Duplicate observed mount targets, including equivalent normalized paths, make
   the report incomplete because the supplied evidence is ambiguous.
 - Additional observed mounts outside Compose `volumes` and image declarations

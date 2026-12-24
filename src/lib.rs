@@ -90,8 +90,11 @@ struct HostConfig {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct HostMount {
+    #[serde(rename = "Type")]
+    kind: Option<String>,
     source: Option<String>,
     target: String,
+    read_only: Option<bool>,
     volume_options: Option<HostVolumeOptions>,
 }
 
@@ -277,6 +280,17 @@ fn actual_origins(container: &Container) -> BTreeMap<&str, &'static str> {
     origins
 }
 
+fn tmpfs_read_only(options: &str) -> bool {
+    // Docker applies the last ro/rw flag, with read-write as the default.
+    options
+        .split(',')
+        .fold(false, |read_only, option| match option {
+            "ro" => true,
+            "rw" => false,
+            _ => read_only,
+        })
+}
+
 pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container]>) -> Report {
     let mut report = Report {
         schema_version: 1,
@@ -325,12 +339,16 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
     }
     for (name, service) in &compose.services {
         let mut mounts = service.volumes.clone();
-        mounts.extend(service.tmpfs.iter().map(|target| Mount {
-            kind: "tmpfs".to_owned(),
-            source: None,
-            target: target.split(':').next().unwrap_or(target).to_owned(),
-            read_only: false,
-            volume: None,
+        mounts.extend(service.tmpfs.iter().map(|target| {
+            Mount {
+                kind: "tmpfs".to_owned(),
+                source: None,
+                target: target.split(':').next().unwrap_or(target).to_owned(),
+                read_only: target
+                    .split_once(':')
+                    .is_some_and(|(_, options)| tmpfs_read_only(options)),
+                volume: None,
+            }
         }));
         let mut seen = BTreeSet::new();
         mounts.retain_mut(|mount| {
@@ -479,6 +497,54 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 continue;
             };
             let mut actual = actual.clone();
+            let mut tmpfs_modes = BTreeMap::new();
+            if let Some(host) = &container.host_config {
+                let modes = host
+                    .tmpfs
+                    .iter()
+                    .flat_map(|m| m.iter())
+                    .map(|(target, options)| (target, !tmpfs_read_only(options)))
+                    .chain(
+                        host.mounts
+                            .iter()
+                            .flatten()
+                            .filter(|mount| mount.kind.as_deref() == Some("tmpfs"))
+                            .filter_map(|mount| mount.read_only.map(|ro| (&mount.target, !ro))),
+                    );
+                for (target, rw) in modes {
+                    if let Ok(target) = normalize_path(target)
+                        && tmpfs_modes
+                            .insert(target.clone(), rw)
+                            .is_some_and(|previous| previous != rw)
+                    {
+                        report.finding(
+                            "CSA007",
+                            "unknown",
+                            Some(name),
+                            Some(&target),
+                            "Conflicting tmpfs read-only evidence in HostConfig.",
+                        );
+                    }
+                }
+            }
+            for mount in &mut actual {
+                if mount.kind == "tmpfs"
+                    && let Ok(target) = normalize_path(&mount.destination)
+                    && let Some(&rw) = tmpfs_modes.get(&target)
+                {
+                    if mount.rw.is_some_and(|actual_rw| actual_rw != rw) {
+                        report.finding(
+                            "CSA007",
+                            "unknown",
+                            Some(name),
+                            Some(&target),
+                            "Observed tmpfs RW mode conflicts with HostConfig.",
+                        );
+                    } else {
+                        mount.rw = Some(rw);
+                    }
+                }
+            }
             let mut actual_by_target = BTreeMap::new();
             let mut actual_raw_targets = BTreeSet::new();
             let mut actual_targets = Vec::new();
@@ -509,13 +575,18 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                             .or_insert(actual.len());
                     }
                     actual_raw_targets.insert(target.clone());
+                    let rw = normalized
+                        .as_ref()
+                        .ok()
+                        .and_then(|target| tmpfs_modes.get(target))
+                        .copied();
                     actual_targets.push(normalized);
                     actual.push(ActualMount {
                         kind: "tmpfs".to_owned(),
                         name: None,
                         source: None,
                         destination: target.clone(),
-                        rw: None,
+                        rw,
                     });
                 }
             }
@@ -546,7 +617,9 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                     );
                 }
                 let configured = mounts_by_target.get(target.as_str()).copied();
-                if matches!(actual.kind.as_str(), "bind" | "volume") && actual.rw.is_none() {
+                if matches!(actual.kind.as_str(), "bind" | "volume" | "tmpfs")
+                    && actual.rw.is_none()
+                {
                     report.finding(
                         "CSA006",
                         "unknown",
