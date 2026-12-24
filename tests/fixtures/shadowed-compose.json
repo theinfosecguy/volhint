@@ -1,0 +1,10 @@
+{
+  "name": "fixture",
+  "services": {
+    "db": {
+      "image": "audit-fixture:1",
+      "environment": {"PASSWORD": "never-print-this"},
+      "volumes": [{"type": "bind", "source": "/host/data", "target": "/data"}]
+    }
+  }
+}

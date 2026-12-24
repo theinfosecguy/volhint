@@ -1,0 +1,300 @@
+use compose_storage_audit::{Compose, Container, Image, Report, audit};
+use serde_json::{Value, json};
+
+fn inspect(compose: Value, containers: Option<Value>) -> Report {
+    let compose: Compose = serde_json::from_value(compose).unwrap();
+    let images: Vec<Image> = serde_json::from_str(include_str!("fixtures/images.json")).unwrap();
+    let containers: Option<Vec<Container>> = containers.map(|v| serde_json::from_value(v).unwrap());
+    audit(&compose, &images, containers.as_deref())
+}
+
+fn compose(volumes: Value) -> Value {
+    json!({"name":"fixture", "services":{"db":{"image":"audit-fixture:1", "volumes":volumes}}, "volumes":{"db":{"name":"fixture_db"}}})
+}
+
+fn container(mounts: Value, host: Value) -> Value {
+    json!([{"Id":"aaaaaaaaaaaa", "Name":"/fixture-db-1", "Image":"sha256:fixture", "Config":{"Labels":{"com.docker.compose.service":"db", "com.docker.compose.project":"fixture"}, "Volumes":{"/data/db":{}}}, "HostConfig":host, "Mounts":mounts}])
+}
+
+#[test]
+fn shadowed_parent_fixture_reports_the_implicit_child() {
+    let compose: Compose =
+        serde_json::from_str(include_str!("fixtures/shadowed-compose.json")).unwrap();
+    let images: Vec<Image> = serde_json::from_str(include_str!("fixtures/images.json")).unwrap();
+    let containers: Vec<Container> =
+        serde_json::from_str(include_str!("fixtures/shadowed-containers.json")).unwrap();
+    let report = audit(&compose, &images, Some(&containers));
+    assert_eq!(report.exit_code(), 1);
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].code, "CSA002");
+    assert_eq!(
+        report.services[0].containers[0].mounts[1].classification,
+        "anonymous_volume"
+    );
+}
+
+#[test]
+fn exact_named_and_bind_mounts_are_controls() {
+    for mount in [
+        json!({"type":"volume","source":"db","target":"/data/db"}),
+        json!({"type":"bind","source":"/host/db","target":"/data/db"}),
+    ] {
+        let report = inspect(compose(json!([mount])), None);
+        assert_eq!(report.exit_code(), 0);
+        assert!(report.findings.is_empty());
+    }
+}
+
+#[test]
+fn explicit_anonymous_is_a_warning_but_exact_tmpfs_is_an_intentional_control() {
+    let anonymous = inspect(
+        compose(json!([{"type":"volume","target":"/data/db"}])),
+        None,
+    );
+    assert_eq!(anonymous.exit_code(), 1);
+    assert_eq!(anonymous.findings[0].code, "CSA003");
+    let tmpfs = inspect(compose(json!([{"type":"tmpfs","target":"/data/db"}])), None);
+    assert_eq!(tmpfs.exit_code(), 0);
+    assert_eq!(tmpfs.findings[0].level, "info");
+}
+
+#[test]
+fn distinct_path_prefixes_are_not_parent_mounts() {
+    let report = inspect(
+        compose(json!([{"type":"bind","source":"/host","target":"/database"}])),
+        None,
+    );
+    assert_eq!(report.findings[0].code, "CSA001");
+    assert!(!report.findings.iter().any(|f| f.code == "CSA002"));
+}
+
+#[test]
+fn missing_image_build_only_and_inheritance_are_incomplete() {
+    let value = compose(json!([]));
+    let config: Compose = serde_json::from_value(value).unwrap();
+    assert_eq!(audit(&config, &[], None).exit_code(), 2);
+    let report = inspect(
+        json!({"services":{"db":{"build":{"context":"/tmp/build"}}}}),
+        None,
+    );
+    assert_eq!(report.exit_code(), 2);
+    let mut value = compose(json!([]));
+    value["services"]["db"]["volumes_from"] = json!(["service:other"]);
+    assert_eq!(inspect(value, None).exit_code(), 2);
+}
+
+#[test]
+fn ambiguous_paths_and_unsupported_mounts_are_incomplete() {
+    for mount in [
+        json!({"type":"bind","source":"/host","target":"/data/../data/db"}),
+        json!({"type":"bind","source":"relative","target":"/data/db"}),
+        json!({"type":"image","source":"other:1","target":"/data/db"}),
+    ] {
+        assert_eq!(inspect(compose(json!([mount])), None).exit_code(), 2);
+    }
+}
+
+#[test]
+fn actual_wrong_source_type_mode_or_missing_mount_is_reported() {
+    let desired = compose(json!([{"type":"volume","source":"db","target":"/data/db"}]));
+    for actual in [
+        json!([]),
+        json!([{"Type":"volume","Name":"wrong","Destination":"/data/db","RW":true}]),
+        json!([{"Type":"bind","Source":"/host","Destination":"/data/db","RW":true}]),
+        json!([{"Type":"volume","Name":"fixture_db","Destination":"/data/db","RW":false}]),
+    ] {
+        let report = inspect(desired.clone(), Some(container(actual, json!({}))));
+        assert_eq!(report.exit_code(), 1);
+        assert!(report.findings.iter().any(|f| f.code == "CSA005"));
+    }
+}
+
+#[test]
+fn duplicate_observed_targets_are_incomplete_after_normalization() {
+    let desired = compose(json!([{"type":"bind","source":"/host/db","target":"/data/db"}]));
+    for (target, source) in [
+        ("/data/db", "/host/db"),
+        ("/data/db", "/wrong"),
+        ("//data///db/", "/wrong"),
+    ] {
+        let actual = container(
+            json!([
+                {"Type":"bind","Source":"/host/db","Destination":"/data/db","RW":true},
+                {"Type":"bind","Source":source,"Destination":target,"RW":true}
+            ]),
+            json!({}),
+        );
+        let report = inspect(desired.clone(), Some(actual));
+        assert_eq!(report.exit_code(), 2, "{target} from {source}");
+        assert!(!report.complete);
+        assert!(report.findings.iter().any(|f| {
+            f.code == "CSA007"
+                && f.level == "unknown"
+                && f.target.as_deref() == Some("/data/db")
+                && f.message.contains("Duplicate observed mount target")
+        }));
+    }
+}
+
+#[test]
+fn distinct_observed_targets_are_not_duplicates() {
+    let desired = compose(json!([
+        {"type":"bind","source":"/host/db","target":"/data/db"},
+        {"type":"bind","source":"/host/other","target":"/data/other"}
+    ]));
+    let actual = container(
+        json!([
+            {"Type":"bind","Source":"/host/db","Destination":"//data//db/","RW":true},
+            {"Type":"bind","Source":"/host/other","Destination":"/data/other","RW":true}
+        ]),
+        json!({}),
+    );
+    let report = inspect(desired, Some(actual));
+    assert_eq!(report.exit_code(), 0);
+    assert!(report.complete);
+}
+
+#[test]
+fn named_volume_with_hex_name_is_never_classified_by_its_shape() {
+    let source = "a".repeat(64);
+    let mut desired = compose(json!([{"type":"volume","source":"db","target":"/data/db"}]));
+    desired["volumes"]["db"]["name"] = json!(source);
+    let actual = container(
+        json!([{"Type":"volume","Name":source,"Destination":"/data/db","RW":true}]),
+        json!({"Mounts":[{"Source":source,"Target":"/data/db"}]}),
+    );
+    let report = inspect(desired, Some(actual));
+    assert_eq!(report.exit_code(), 0);
+    assert_eq!(
+        report.services[0].containers[0].mounts[0].classification,
+        "named_volume"
+    );
+}
+
+#[test]
+fn unknown_actual_origin_and_extra_mounts_are_incomplete() {
+    let mut actual = container(
+        json!([{"Type":"volume","Name":"friendly-name","Destination":"/data/db","RW":true}]),
+        Value::Null,
+    );
+    assert_eq!(
+        inspect(compose(json!([])), Some(actual.clone())).exit_code(),
+        2
+    );
+    actual[0]["Mounts"] =
+        json!([{"Type":"bind","Source":"/secret","Destination":"/run/secrets/config","RW":false}]);
+    let report = inspect(compose(json!([])), Some(actual));
+    assert_eq!(report.exit_code(), 2);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.message.contains("config, secret"))
+    );
+}
+
+#[test]
+fn tmpfs_host_config_is_used_when_absent_from_inspect_mounts() {
+    let actual = container(json!([]), json!({"Tmpfs":{"/data/db":"rw,size=1m"}}));
+    let report = inspect(
+        compose(json!([{"type":"tmpfs","target":"/data/db"}])),
+        Some(actual),
+    );
+    assert_eq!(report.exit_code(), 0);
+    assert_eq!(
+        report.services[0].containers[0].mounts[0].classification,
+        "tmpfs"
+    );
+}
+
+#[test]
+fn tmpfs_host_config_does_not_duplicate_a_normalized_observed_target() {
+    let actual = container(
+        json!([{"Type":"tmpfs","Destination":"//data//db/","RW":true}]),
+        json!({"Tmpfs":{"/data/db":"rw,size=1m"}}),
+    );
+    let report = inspect(
+        compose(json!([{"type":"tmpfs","target":"/data/db"}])),
+        Some(actual),
+    );
+    assert_eq!(report.exit_code(), 0);
+    assert!(report.complete);
+    assert_eq!(report.services[0].containers[0].mounts.len(), 1);
+}
+
+#[test]
+fn external_volume_without_name_uses_its_declared_source() {
+    let mut desired = compose(json!([{"type":"volume","source":"db","target":"/data/db"}]));
+    desired["volumes"]["db"] = json!({"external":true});
+    let report = inspect(
+        desired,
+        Some(container(
+            json!([{"Type":"volume","Name":"db","Destination":"/data/db","RW":true}]),
+            json!({}),
+        )),
+    );
+    assert_eq!(report.exit_code(), 0);
+}
+
+#[test]
+fn foreign_or_unlabelled_container_is_not_misassociated() {
+    let mut actual = container(json!([]), json!({}));
+    actual[0]["Config"]["Labels"]["com.docker.compose.project"] = json!("other");
+    let report = inspect(compose(json!([])), Some(actual));
+    assert_eq!(report.exit_code(), 2);
+    assert!(report.services[0].containers.is_empty());
+}
+
+#[test]
+fn container_evidence_without_compose_project_name_is_not_associated_by_service_alone() {
+    let mut desired = compose(json!([{"type":"bind","source":"/host/db","target":"/data/db"}]));
+    desired.as_object_mut().unwrap().remove("name");
+    let actual = container(
+        json!([{"Type":"bind","Source":"/host/db","Destination":"/data/db","RW":true}]),
+        json!({}),
+    );
+    let report = inspect(desired, Some(actual));
+    assert_eq!(report.exit_code(), 2);
+    assert!(report.services[0].containers.is_empty());
+}
+
+#[test]
+fn reports_never_include_environment_values() {
+    let config: Compose =
+        serde_json::from_str(include_str!("fixtures/shadowed-compose.json")).unwrap();
+    let images: Vec<Image> = serde_json::from_str(include_str!("fixtures/images.json")).unwrap();
+    let containers: Vec<Container> =
+        serde_json::from_str(include_str!("fixtures/shadowed-containers.json")).unwrap();
+    let output = serde_json::to_string(&audit(&config, &images, Some(&containers))).unwrap();
+    assert!(!output.contains("never-print-this"));
+    assert!(!output.contains("PASSWORD"));
+}
+
+#[test]
+fn configured_and_observed_subpaths_require_manual_review() {
+    let mut desired = compose(json!([{"type":"volume","source":"db","target":"/data/db"}]));
+    let actual = container(
+        json!([{"Type":"volume","Name":"fixture_db","Destination":"/data/db","RW":true}]),
+        json!({"Mounts":[{"Source":"fixture_db","Target":"/data/db","VolumeOptions":{"Subpath":"different"}}]}),
+    );
+    assert_eq!(inspect(desired.clone(), Some(actual)).exit_code(), 2);
+    desired["services"]["db"]["volumes"][0]["volume"] = json!({"subpath":"expected"});
+    assert_eq!(inspect(desired, None).exit_code(), 2);
+}
+
+#[test]
+fn missing_actual_access_mode_is_not_assumed_to_match() {
+    let desired = compose(json!([{"type":"volume","source":"db","target":"/data/db"}]));
+    let actual = container(
+        json!([{"Type":"volume","Name":"fixture_db","Destination":"/data/db"}]),
+        json!({}),
+    );
+    let report = inspect(desired, Some(actual));
+    assert_eq!(report.exit_code(), 2);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.code == "CSA006" && f.message.contains("RW"))
+    );
+}

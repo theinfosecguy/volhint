@@ -1,0 +1,8 @@
+[
+  {
+    "Id": "sha256:fixture",
+    "RepoTags": ["audit-fixture:1"],
+    "Os": "linux",
+    "Config": {"Volumes": {"/data/db": {}}, "Env": ["PASSWORD=never-print-this"]}
+  }
+]

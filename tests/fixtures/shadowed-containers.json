@@ -1,0 +1,17 @@
+[
+  {
+    "Id": "aaaaaaaaaaaa",
+    "Name": "/fixture-db-1",
+    "Image": "sha256:fixture",
+    "Config": {
+      "Env": ["PASSWORD=never-print-this"],
+      "Labels": {"com.docker.compose.service": "db", "com.docker.compose.project": "fixture"},
+      "Volumes": {"/data/db": {}}
+    },
+    "HostConfig": {"Binds": ["/host/data:/data:rw"]},
+    "Mounts": [
+      {"Type": "bind", "Source": "/host/data", "Destination": "/data", "RW": true},
+      {"Type": "volume", "Name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "Source": "/var/lib/docker/volumes/anonymous/_data", "Destination": "/data/db", "RW": true}
+    ]
+  }
+]

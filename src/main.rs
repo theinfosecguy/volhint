@@ -1,0 +1,284 @@
+use compose_storage_audit::{Compose, Container, Image, Report, audit};
+use serde::de::DeserializeOwned;
+use std::env;
+use std::fs;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::{Command, ExitCode, Output};
+
+const HELP: &str = "compose-storage-audit 0.1.0
+
+Read-only checks of image-declared volumes, resolved Compose mounts and optional deployed mounts.
+
+Offline:
+  compose-storage-audit --compose resolved.json --images images.json [--containers containers.json] [--json]
+Live (local images only, never pulls or starts containers):
+  compose-storage-audit --live -f compose.yaml [-f override.yaml] [--json]
+
+Inputs are standard Docker JSON: compose config --format json, image inspect, container inspect.
+Exit 0: no warning observed in supported checks; 1: warning(s); 2: incomplete evidence or an error.
+This does not establish application persistence, backup coverage or upgrade safety.
+";
+
+#[derive(Default)]
+struct Args {
+    compose: Option<PathBuf>,
+    images: Option<PathBuf>,
+    containers: Option<PathBuf>,
+    files: Vec<PathBuf>,
+    live: bool,
+    json: bool,
+}
+
+fn arguments() -> Result<Option<Args>, String> {
+    let mut args = Args::default();
+    let mut input = env::args_os().skip(1);
+    while let Some(arg) = input.next() {
+        match arg.to_str() {
+            Some("--help" | "-h") => return Ok(None),
+            Some("--live") => args.live = true,
+            Some("--json") => args.json = true,
+            Some("--compose" | "--images" | "--containers" | "-f") => {
+                let path = input.next().ok_or("A file option is missing its value.")?;
+                match arg.to_str() {
+                    Some("--compose") => {
+                        if args.compose.replace(path.into()).is_some() {
+                            return Err("--compose can only be supplied once.".into());
+                        }
+                    }
+                    Some("--images") => {
+                        if args.images.replace(path.into()).is_some() {
+                            return Err("--images can only be supplied once.".into());
+                        }
+                    }
+                    Some("--containers") => {
+                        if args.containers.replace(path.into()).is_some() {
+                            return Err("--containers can only be supplied once.".into());
+                        }
+                    }
+                    _ => args.files.push(path.into()),
+                }
+            }
+            _ => return Err("Unknown option. Use --help for usage.".into()),
+        }
+    }
+    if args.live {
+        if args.files.is_empty()
+            || args.compose.is_some()
+            || args.images.is_some()
+            || args.containers.is_some()
+        {
+            return Err("Live mode requires -f and does not accept offline JSON inputs.".into());
+        }
+    } else if args.compose.is_none() || args.images.is_none() || !args.files.is_empty() {
+        return Err("Offline mode requires --compose and --images; -f requires --live.".into());
+    }
+    Ok(Some(args))
+}
+
+fn parse<T: DeserializeOwned>(bytes: &[u8], label: &str) -> Result<T, String> {
+    serde_json::from_slice(bytes).map_err(|e| {
+        format!(
+            "Invalid {label} JSON or unsupported shape at line {}, column {}. Expected resolved Docker JSON; no input values were printed.",
+            e.line(), e.column()
+        )
+    })
+}
+
+fn read<T: DeserializeOwned>(path: &PathBuf, label: &str) -> Result<T, String> {
+    let bytes = fs::read(path).map_err(|_| format!("Could not read {label} JSON file."))?;
+    parse(&bytes, label)
+}
+
+fn docker(args: &[String], stage: &str) -> Result<Output, String> {
+    Command::new("docker")
+        .args(args)
+        .output()
+        .map_err(|_| format!("Could not run docker for {stage}; check PATH and daemon access."))
+}
+
+fn checked_docker(args: &[String], stage: &str) -> Result<Vec<u8>, String> {
+    let output = docker(args, stage)?;
+    if !output.status.success() {
+        return Err(format!(
+            "Docker failed during {stage} ({}). Its stderr was omitted because it may contain expanded configuration values.",
+            output.status
+        ));
+    }
+    Ok(output.stdout)
+}
+
+fn live(args: &Args) -> Result<Report, String> {
+    let mut compose_args = vec!["compose".to_owned()];
+    for file in &args.files {
+        let absolute = std::path::absolute(file)
+            .map_err(|_| "Could not make a Compose file path absolute.")?;
+        let absolute = absolute.to_str().ok_or("Compose file path is not UTF-8.")?;
+        compose_args.extend(["-f".to_owned(), absolute.to_owned()]);
+    }
+    let mut config_args = compose_args.clone();
+    config_args.extend([
+        "config".to_owned(),
+        "--format".to_owned(),
+        "json".to_owned(),
+    ]);
+    let compose: Compose = parse(
+        &checked_docker(&config_args, "Compose configuration")?,
+        "Compose",
+    )?;
+    let references: std::collections::BTreeSet<_> = compose
+        .services
+        .values()
+        .filter_map(|s| s.image.clone())
+        .collect();
+    let images: Vec<Image> = if references.is_empty() {
+        Vec::new()
+    } else {
+        let mut inspect = vec!["image".to_owned(), "inspect".to_owned(), "--".to_owned()];
+        inspect.extend(references);
+        parse(
+            &checked_docker(
+                &inspect,
+                "local image inspection; images must already exist",
+            )?,
+            "image inspection",
+        )?
+    };
+    let mut ps = compose_args;
+    ps.extend(["ps".to_owned(), "--all".to_owned(), "--quiet".to_owned()]);
+    let ids = checked_docker(&ps, "Compose container listing")?;
+    let ids = std::str::from_utf8(&ids).map_err(|_| "Invalid container listing output.")?;
+    let ids: Vec<_> = ids.split_whitespace().collect();
+    if ids
+        .iter()
+        .any(|id| !(12..=64).contains(&id.len()) || !id.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err("Invalid container IDs returned by Docker.".into());
+    }
+    let containers: Vec<Container> = if ids.is_empty() {
+        Vec::new()
+    } else {
+        let mut inspect = vec![
+            "container".to_owned(),
+            "inspect".to_owned(),
+            "--".to_owned(),
+        ];
+        inspect.extend(ids.iter().map(|id| (*id).to_owned()));
+        parse(
+            &checked_docker(&inspect, "container inspection")?,
+            "container inspection",
+        )?
+    };
+    Ok(audit(&compose, &images, Some(&containers)))
+}
+
+fn display(report: &Report) -> String {
+    let mut out = String::from("Compose storage audit\n");
+    for service in &report.services {
+        out.push_str(&format!("\n{}\n", service.service.escape_debug()));
+        for mount in &service.configured_mounts {
+            // Configured mounts are rendered from the same redacted report schema as JSON.
+            let mount = serde_json::to_value(mount).expect("serializable mount");
+            out.push_str(&format!(
+                "  configured {}: {} -> {}\n",
+                mount["type"], mount["source"], mount["target"]
+            ));
+        }
+        if let Some(paths) = &service.image_volumes {
+            for path in paths {
+                out.push_str(&format!("  image volume: {}\n", path.escape_debug()));
+            }
+        }
+        for container in &service.containers {
+            out.push_str(&format!("  container {}\n", container.name.escape_debug()));
+            for mount in &container.mounts {
+                out.push_str(&format!(
+                    "    {}: {} -> {} ({})\n",
+                    mount.kind.escape_debug(),
+                    mount.source.as_deref().unwrap_or("-").escape_debug(),
+                    mount.target.escape_debug(),
+                    mount.classification
+                ));
+            }
+        }
+        if report.actual_mounts_requested && service.containers.is_empty() {
+            out.push_str("  no deployed container supplied; actual mounts were not compared\n");
+        }
+    }
+    for finding in &report.findings {
+        out.push_str(&format!(
+            "\n[{} {}] {}{}: {}\n",
+            finding.level,
+            finding.code,
+            finding
+                .service
+                .as_deref()
+                .unwrap_or("project")
+                .escape_debug(),
+            finding
+                .target
+                .as_ref()
+                .map(|p| format!(" {}", p.escape_debug()))
+                .unwrap_or_default(),
+            finding.message.escape_debug()
+        ));
+    }
+    if report.findings.is_empty() {
+        out.push_str("\nNo storage warning observed within this check's scope.\n");
+    }
+    if !report.complete {
+        out.push_str("\nINCOMPLETE: some requested evidence could not be assessed.\n");
+    }
+    out.push_str("\nScope: image-declared volumes and supplied mount configuration; application writes and backups are not checked.\n");
+    out
+}
+
+fn run() -> Result<i32, String> {
+    let Some(args) = arguments()? else {
+        io::stdout()
+            .write_all(HELP.as_bytes())
+            .map_err(|_| "Could not write help.")?;
+        return Ok(0);
+    };
+    let report = if args.live {
+        live(&args)?
+    } else {
+        let compose: Compose = read(
+            args.compose.as_ref().expect("validated arguments"),
+            "Compose",
+        )?;
+        let images: Vec<Image> = read(
+            args.images.as_ref().expect("validated arguments"),
+            "image inspection",
+        )?;
+        let containers: Option<Vec<Container>> = args
+            .containers
+            .as_ref()
+            .map(|p| read(p, "container inspection"))
+            .transpose()?;
+        audit(&compose, &images, containers.as_deref())
+    };
+    let mut stdout = io::stdout().lock();
+    if args.json {
+        serde_json::to_writer_pretty(&mut stdout, &report)
+            .map_err(|_| "Could not write report.")?;
+        stdout
+            .write_all(b"\n")
+            .map_err(|_| "Could not write report.")?;
+    } else {
+        stdout
+            .write_all(display(&report).as_bytes())
+            .map_err(|_| "Could not write report.")?;
+    }
+    Ok(report.exit_code())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => ExitCode::from(code as u8),
+        Err(error) => {
+            let _ = writeln!(io::stderr().lock(), "compose-storage-audit: {error}");
+            ExitCode::from(2)
+        }
+    }
+}
