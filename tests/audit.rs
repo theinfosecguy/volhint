@@ -69,6 +69,106 @@ fn distinct_path_prefixes_are_not_parent_mounts() {
 }
 
 #[test]
+fn image_indexes_preserve_aliases_and_first_matching_inspection() {
+    let images: Vec<Image> = serde_json::from_value(json!([
+        {"Id":"sha256:first", "RepoTags":["redis:7", "sha256:conflict", "odd-id:latest"],
+         "RepoDigests":["redis@sha256:digest"], "Config":{"Volumes":{"/first":{}}}},
+        {"Id":"sha256:conflict", "RepoTags":["docker.io/library/redis:7", "busybox:latest"],
+         "Config":{"Volumes":{"/second":{}}}},
+        {"Id":"odd-id", "Config":{"Volumes":{"/third":{}}}},
+        {"Id":"raw-id", "Config":{"Volumes":{"/fourth":{}}}}
+    ]))
+    .unwrap();
+    for (reference, target) in [
+        ("sha256:first", "/first"),
+        ("index.docker.io/redis:7", "/first"),
+        ("redis:7@sha256:digest", "/first"),
+        ("sha256:conflict", "/first"),
+        ("odd-id", "/first"),
+        ("busybox", "/second"),
+        ("raw-id", "/fourth"),
+    ] {
+        let desired =
+            serde_json::from_value(json!({"services":{"app":{"image":reference}}})).unwrap();
+        let report = audit(&desired, &images, None);
+        assert_eq!(
+            report.services[0].image_volumes.as_deref(),
+            Some(&[target.to_owned()][..]),
+            "{reference}"
+        );
+    }
+}
+
+#[test]
+fn image_volumes_use_the_nearest_component_ancestor_and_exact_mounts() {
+    let desired = serde_json::from_value(compose(json!([
+        {"type":"bind","source":"/host/root","target":"/"},
+        {"type":"bind","source":"/host/data","target":"//data/"},
+        {"type":"tmpfs","target":"/data/db"}
+    ])))
+    .unwrap();
+    let images: Vec<Image> = serde_json::from_value(json!([
+        {"RepoTags":["audit-fixture:1"], "Config":{"Volumes":{
+            "/":{}, "/data":{}, "/data/db/log":{}, "/database":{}
+        }}}
+    ]))
+    .unwrap();
+    let report = audit(&desired, &images, None);
+    let findings: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.code == "CSA002")
+        .collect();
+    assert_eq!(findings.len(), 2);
+    assert_eq!(findings[0].target.as_deref(), Some("/data/db/log"));
+    assert!(findings[0].message.contains("tmpfs mount at /data/db."));
+    assert_eq!(findings[1].target.as_deref(), Some("/database"));
+    assert!(findings[1].message.contains("bind mount at /."));
+    assert!(!report.findings.iter().any(|f| f.code == "CSA001"));
+}
+
+#[test]
+fn origin_indexes_keep_raw_targets_and_first_evidence_precedence() {
+    for (target, host, classification) in [
+        (
+            "/data/db",
+            json!({"Mounts":[{"Target":"/data/db"},{"Target":"/data/db","Source":"explicit"}], "Binds":["named:/data/db"]}),
+            "anonymous_volume",
+        ),
+        (
+            "/data/db",
+            json!({"Binds":["/data/db", "named:/data/db"]}),
+            "anonymous_volume",
+        ),
+        (
+            "/data/db",
+            json!({"Binds":["named:/data/db", "/data/db"]}),
+            "explicit_or_reused_volume",
+        ),
+        (
+            "/data/db",
+            json!({"VolumesFrom":["other"]}),
+            "volume_origin_unknown",
+        ),
+        (
+            "//data//db/",
+            json!({"Mounts":[{"Target":"/data/db"}]}),
+            "volume_origin_unknown",
+        ),
+    ] {
+        let actual = container(
+            json!([{"Type":"volume","Name":"storage","Destination":target,"RW":true}]),
+            host,
+        );
+        let report = inspect(compose(json!([])), Some(actual));
+        assert_eq!(
+            report.services[0].containers[0].mounts[0].classification, classification,
+            "{target}"
+        );
+    }
+}
+
+#[test]
 fn missing_image_build_only_and_inheritance_are_incomplete() {
     let value = compose(json!([]));
     let config: Compose = serde_json::from_value(value).unwrap();

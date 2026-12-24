@@ -196,14 +196,6 @@ pub fn normalize_path(path: &str) -> Result<String, &'static str> {
     Ok(format!("/{}", parts.join("/")))
 }
 
-fn below(path: &str, parent: &str) -> bool {
-    path != parent
-        && (parent == "/"
-            || path
-                .strip_prefix(parent)
-                .is_some_and(|suffix| suffix.starts_with('/')))
-}
-
 fn image_key(reference: &str) -> String {
     if reference.starts_with("sha256:") {
         return reference.to_owned();
@@ -235,19 +227,6 @@ fn image_key(reference: &str) -> String {
     }
 }
 
-fn lookup_image<'a>(reference: &str, images: &'a [Image]) -> Option<&'a Image> {
-    let key = image_key(reference);
-    images.iter().find(|image| {
-        image.id.as_deref() == Some(reference)
-            || image
-                .repo_tags
-                .iter()
-                .chain(image.repo_digests.iter())
-                .flatten()
-                .any(|tag| image_key(tag) == key)
-    })
-}
-
 fn volume_name(compose: &Compose, source: &str) -> Option<String> {
     let volume = compose.volumes.get(source)?;
     volume.name.clone().or_else(|| {
@@ -259,39 +238,43 @@ fn volume_name(compose: &Compose, source: &str) -> Option<String> {
     })
 }
 
-fn actual_origin(container: &Container, target: &str) -> &'static str {
+fn actual_origins(container: &Container) -> BTreeMap<&str, &'static str> {
+    let mut origins = BTreeMap::new();
     let Some(host) = &container.host_config else {
-        return "volume_origin_unknown";
+        return origins;
     };
     if host.volumes_from.as_ref().is_some_and(|v| !v.is_empty()) {
-        return "volume_origin_unknown";
+        return origins;
     }
-    if let Some(mount) = host.mounts.iter().flatten().find(|m| m.target == target) {
-        return if mount.source.as_ref().is_none_or(|s| s.is_empty()) {
-            "anonymous_volume"
-        } else {
-            "explicit_or_reused_volume"
-        };
+    for mount in host.mounts.iter().flatten() {
+        origins.entry(mount.target.as_str()).or_insert_with(|| {
+            if mount.source.as_ref().is_none_or(|s| s.is_empty()) {
+                "anonymous_volume"
+            } else {
+                "explicit_or_reused_volume"
+            }
+        });
     }
     for bind in host.binds.iter().flatten() {
-        let fields: Vec<_> = bind.split(':').collect();
-        if fields.len() > 1 && fields[1] == target {
-            return "explicit_or_reused_volume";
-        }
-        if fields.len() == 1 && fields[0] == target {
-            return "anonymous_volume";
-        }
+        let mut fields = bind.split(':');
+        let source = fields.next().unwrap_or_default();
+        let (target, origin) = fields
+            .next()
+            .map_or((source, "anonymous_volume"), |target| {
+                (target, "explicit_or_reused_volume")
+            });
+        origins.entry(target).or_insert(origin);
     }
-    if container
+    for target in container
         .config
         .as_ref()
         .and_then(|c| c.volumes.as_ref())
-        .is_some_and(|v| v.contains_key(target))
+        .into_iter()
+        .flat_map(|v| v.keys())
     {
-        "anonymous_volume"
-    } else {
-        "volume_origin_unknown"
+        origins.entry(target).or_insert("anonymous_volume");
     }
+    origins
 }
 
 pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container]>) -> Report {
@@ -304,6 +287,21 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
     };
     if compose.services.is_empty() {
         report.finding("CSA006", "unknown", None, None, "No services to inspect.");
+    }
+    let mut image_ids = BTreeMap::new();
+    let mut image_names = BTreeMap::new();
+    for (index, image) in images.iter().enumerate() {
+        if let Some(id) = image.id.as_deref() {
+            image_ids.entry(id).or_insert(index);
+        }
+        for tag in image
+            .repo_tags
+            .iter()
+            .chain(image.repo_digests.iter())
+            .flatten()
+        {
+            image_names.entry(image_key(tag)).or_insert(index);
+        }
     }
     let mut by_service: BTreeMap<&str, Vec<&Container>> = BTreeMap::new();
     for container in containers.unwrap_or_default() {
@@ -365,6 +363,10 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
             }
             true
         });
+        let mounts_by_target: BTreeMap<_, _> = mounts
+            .iter()
+            .map(|mount| (mount.target.as_str(), mount))
+            .collect();
         if service.volumes_from.as_ref().is_some_and(|v| !v.is_null()) {
             report.finding(
                 "CSA007",
@@ -374,10 +376,14 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 "volumes_from is not supported; inherited mounts require manual inspection.",
             );
         }
-        let image = service
-            .image
-            .as_deref()
-            .and_then(|r| lookup_image(r, images));
+        let image = service.image.as_deref().and_then(|reference| {
+            image_ids
+                .get(reference)
+                .into_iter()
+                .chain(image_names.get(&image_key(reference)))
+                .min()
+                .map(|&index| &images[index])
+        });
         let image_volumes = match image {
             Some(image) if image.os.as_deref().is_some_and(|os| os != "linux") => {
                 report.finding(
@@ -409,14 +415,15 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 None
             }
         };
+        let image_volume_targets: BTreeSet<_> =
+            image_volumes.iter().flatten().map(String::as_str).collect();
         for path in image_volumes.iter().flatten() {
-            if mounts.iter().any(|m| m.target == *path) {
+            if mounts_by_target.contains_key(path.as_str()) {
                 continue;
             }
-            let parent = mounts
-                .iter()
-                .filter(|m| below(path, &m.target))
-                .max_by_key(|m| m.target.len());
+            let parent = path.rmatch_indices('/').find_map(|(index, _)| {
+                mounts_by_target.get(if index == 0 { "/" } else { &path[..index] })
+            });
             if let Some(parent) = parent {
                 report.finding("CSA002", "warning", Some(name), Some(path), format!("The image declares a volume here, inside the {} mount at {}. Docker creates a separate anonymous child volume, hiding this part of the parent mount; writes here do not reach the parent source.", parent.kind, parent.target));
             } else {
@@ -472,6 +479,17 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 continue;
             };
             let mut actual = actual.clone();
+            let mut actual_by_target = BTreeMap::new();
+            let mut actual_raw_targets = BTreeSet::new();
+            let mut actual_targets = Vec::new();
+            for (index, mount) in actual.iter().enumerate() {
+                let target = normalize_path(&mount.destination);
+                if let Ok(target) = &target {
+                    actual_by_target.entry(target.clone()).or_insert(index);
+                }
+                actual_raw_targets.insert(mount.destination.clone());
+                actual_targets.push(target);
+            }
             for target in container
                 .host_config
                 .as_ref()
@@ -479,12 +497,19 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 .into_iter()
                 .flat_map(|t| t.keys())
             {
-                if !actual.iter().any(|m| {
-                    m.destination == *target
-                        || normalize_path(target).is_ok_and(|target| {
-                            normalize_path(&m.destination).as_deref() == Ok(target.as_str())
-                        })
-                }) {
+                let normalized = normalize_path(target);
+                if !actual_raw_targets.contains(target)
+                    && !normalized
+                        .as_ref()
+                        .is_ok_and(|target| actual_by_target.contains_key(target))
+                {
+                    if let Ok(target) = &normalized {
+                        actual_by_target
+                            .entry(target.clone())
+                            .or_insert(actual.len());
+                    }
+                    actual_raw_targets.insert(target.clone());
+                    actual_targets.push(normalized);
                     actual.push(ActualMount {
                         kind: "tmpfs".to_owned(),
                         name: None,
@@ -494,18 +519,19 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                     });
                 }
             }
+            let origins = actual_origins(container);
             let mut observed = Vec::new();
             let mut observed_targets = BTreeSet::new();
-            for actual in &actual {
-                let target = match normalize_path(&actual.destination) {
-                    Ok(target) => target,
+            for (actual, target) in actual.iter().zip(&actual_targets) {
+                let target = match target {
+                    Ok(target) => target.clone(),
                     Err(reason) => {
                         report.finding(
                             "CSA007",
                             "unknown",
                             Some(name),
                             Some(&actual.destination),
-                            reason,
+                            *reason,
                         );
                         continue;
                     }
@@ -519,7 +545,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                         "Duplicate observed mount target; supplied evidence is ambiguous.",
                     );
                 }
-                let configured = mounts.iter().find(|m| m.target == target);
+                let configured = mounts_by_target.get(target.as_str()).copied();
                 if matches!(actual.kind.as_str(), "bind" | "volume") && actual.rw.is_none() {
                     report.finding(
                         "CSA006",
@@ -539,7 +565,10 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                     {
                         "named_volume"
                     }
-                    "volume" => actual_origin(container, &actual.destination),
+                    "volume" => origins
+                        .get(actual.destination.as_str())
+                        .copied()
+                        .unwrap_or("volume_origin_unknown"),
                     _ => "unsupported",
                 };
                 if classification == "unsupported" {
@@ -554,11 +583,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 if classification == "volume_origin_unknown" {
                     report.finding("CSA006", "unknown", Some(name), Some(&target), "The supplied evidence cannot establish this volume's origin; its name alone does not establish whether it is anonymous.");
                 }
-                if configured.is_none()
-                    && !image_volumes
-                        .as_ref()
-                        .is_some_and(|paths| paths.contains(&target))
-                {
+                if configured.is_none() && !image_volume_targets.contains(target.as_str()) {
                     report.finding("CSA006", "unknown", Some(name), Some(&target), "Observed mount is absent from configured mounts and image volume declarations. It may come from a config, secret, or external setup; this check does not assess it.");
                 }
                 observed.push(ObservedMount {
@@ -573,9 +598,9 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 });
             }
             for configured in &mounts {
-                let actual = actual.iter().find(|m| {
-                    normalize_path(&m.destination).as_deref() == Ok(configured.target.as_str())
-                });
+                let actual = actual_by_target
+                    .get(&configured.target)
+                    .map(|&index| &actual[index]);
                 let Some(actual) = actual else {
                     report.finding(
                         "CSA005",
@@ -630,10 +655,6 @@ mod tests {
 
     #[test]
     fn paths_use_components_and_reject_dot_navigation() {
-        assert!(below("/data/db", "/data"));
-        assert!(!below("/database", "/data"));
-        assert!(!below("/data", "/data"));
-        assert!(below("/data", "/"));
         assert_eq!(normalize_path("//data///db/"), Ok("/data/db".into()));
         for path in ["/data/../db", "/data/./db", "data", "C:\\data", "/data\0db"] {
             assert!(normalize_path(path).is_err(), "{path:?}");
