@@ -233,3 +233,26 @@ esac
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn discarded_docker_stderr_does_not_exhaust_the_address_space() {
+    let script = "#!/bin/sh\nhead -c 67108864 /dev/zero >&2\nexit 7\n";
+    let (output, _) = fake_docker(script, |command, compose| {
+        Command::new("sh")
+            .args(["-c", "ulimit -c 0; ulimit -v 65536; exec \"$@\"", "sh"])
+            .arg(command.get_program())
+            .args(["--live", "-f"])
+            .arg(compose)
+            .envs(
+                command
+                    .get_envs()
+                    .filter_map(|(key, value)| value.map(|v| (key, v))),
+            )
+            .output()
+            .unwrap()
+    });
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Docker failed"));
+}

@@ -4,7 +4,7 @@ use std::env;
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::process::{Command, ExitCode, Output};
+use std::process::{Command, ExitCode, Output, Stdio};
 
 const HELP: &str = "compose-storage-audit 0.1.0
 
@@ -93,6 +93,7 @@ fn read<T: DeserializeOwned>(path: &PathBuf, label: &str) -> Result<T, String> {
 fn docker(args: &[String], stage: &str) -> Result<Output, String> {
     Command::new("docker")
         .args(args)
+        .stderr(Stdio::null())
         .output()
         .map_err(|_| format!("Could not run docker for {stage}; check PATH and daemon access."))
 }
