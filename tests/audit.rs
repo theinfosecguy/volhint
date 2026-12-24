@@ -110,6 +110,78 @@ fn actual_wrong_source_type_mode_or_missing_mount_is_reported() {
 }
 
 #[test]
+fn missing_or_empty_container_image_identity_is_incomplete() {
+    let desired = compose(json!([{"type":"volume","source":"db","target":"/data/db"}]));
+    for image in [None, Some(Value::Null), Some(json!(""))] {
+        let mut actual = container(
+            json!([{"Type":"volume","Name":"fixture_db","Destination":"/data/db","RW":true}]),
+            json!({}),
+        );
+        actual[0].as_object_mut().unwrap().remove("Image");
+        if let Some(image) = image {
+            actual[0]["Image"] = image;
+        }
+        let report = inspect(desired.clone(), Some(actual));
+        assert!(!report.complete);
+        assert_eq!(report.exit_code(), 2);
+        assert!(report.findings.iter().any(|f| {
+            f.code == "CSA006" && f.level == "unknown" && f.service.as_deref() == Some("db")
+        }));
+        assert!(!report.findings.iter().any(|f| f.code == "CSA005"));
+    }
+}
+
+#[test]
+fn missing_or_empty_target_image_identity_is_incomplete_only_for_deployed_comparison() {
+    let desired: Compose = serde_json::from_value(compose(
+        json!([{"type":"volume","source":"db","target":"/data/db"}]),
+    ))
+    .unwrap();
+    let containers: Vec<Container> = serde_json::from_value(container(
+        json!([{"Type":"volume","Name":"fixture_db","Destination":"/data/db","RW":true}]),
+        json!({}),
+    ))
+    .unwrap();
+    for id in [None, Some(String::new())] {
+        let mut images: Vec<Image> =
+            serde_json::from_str(include_str!("fixtures/images.json")).unwrap();
+        images[0].id = id;
+        let report = audit(&desired, &images, Some(&containers));
+        assert!(!report.complete);
+        assert_eq!(report.exit_code(), 2);
+        assert!(report.findings.iter().any(|f| {
+            f.code == "CSA006" && f.level == "unknown" && f.service.as_deref() == Some("db")
+        }));
+        assert!(!report.findings.iter().any(|f| f.code == "CSA005"));
+        for containers in [None, Some(&[][..])] {
+            let report = audit(&desired, &images, containers);
+            assert!(report.complete);
+            assert_eq!(report.exit_code(), 0);
+            assert!(report.findings.is_empty());
+        }
+    }
+}
+
+#[test]
+fn known_container_image_identities_are_compared() {
+    let desired = compose(json!([{"type":"volume","source":"db","target":"/data/db"}]));
+    for (image, exit_code) in [("sha256:fixture", 0), ("sha256:other", 1)] {
+        let mut actual = container(
+            json!([{"Type":"volume","Name":"fixture_db","Destination":"/data/db","RW":true}]),
+            json!({}),
+        );
+        actual[0]["Image"] = json!(image);
+        let report = inspect(desired.clone(), Some(actual));
+        assert!(report.complete);
+        assert_eq!(report.exit_code(), exit_code);
+        assert_eq!(
+            report.findings.iter().any(|f| f.code == "CSA005"),
+            exit_code == 1
+        );
+    }
+}
+
+#[test]
 fn duplicate_observed_targets_are_incomplete_after_normalization() {
     let desired = compose(json!([{"type":"bind","source":"/host/db","target":"/data/db"}]));
     for (target, source) in [

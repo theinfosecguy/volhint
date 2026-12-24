@@ -447,11 +447,19 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                     );
                 }
             }
-            if image
-                .and_then(|i| i.id.as_ref())
-                .is_some_and(|id| container.image.as_ref() != Some(id))
-            {
-                report.finding("CSA005", "warning", Some(name), None, "A supplied container uses a different image ID from the inspected target image.");
+            match (
+                image
+                    .and_then(|i| i.id.as_deref())
+                    .filter(|id| !id.is_empty()),
+                container.image.as_deref().filter(|id| !id.is_empty()),
+            ) {
+                (Some(expected), Some(actual)) if expected != actual => {
+                    report.finding("CSA005", "warning", Some(name), None, "A supplied container uses a different image ID from the inspected target image.");
+                }
+                (None, _) | (_, None) => {
+                    report.finding("CSA006", "unknown", Some(name), None, "The inspected image ID or container Image evidence is missing; the deployed image could not be compared.");
+                }
+                _ => {}
             }
             let Some(actual) = &container.mounts else {
                 report.finding(
