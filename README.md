@@ -8,10 +8,23 @@ It compares resolved Compose mounts with image declarations and, optionally,
 actual deployed mounts. It does **not** determine where an application writes,
 prove that data survives every operation, check backups, or validate upgrades.
 
+## Install
+
+Requires Rust 1.88 or newer. From the project directory:
+
+```sh
+cargo install --path . --locked
+compose-storage-audit --help
+```
+
+Cargo installs the binary in its configured bin directory, usually
+`~/.cargo/bin`; ensure that directory is on your `PATH`. Live inspection also
+requires Docker with the Compose plugin.
+
 ## Run
 
 ```sh
-cargo build --release
+cargo build --release --locked
 ./target/release/compose-storage-audit --live -f compose.yaml --json
 ```
 
@@ -52,7 +65,7 @@ Omit `--json` for a readable mount inventory and findings. To try the regression
 fixture without a daemon:
 
 ```sh
-cargo run -- \
+cargo run --locked -- \
   --compose tests/fixtures/shadowed-compose.json \
   --images tests/fixtures/images.json \
   --containers tests/fixtures/shadowed-containers.json
@@ -122,8 +135,8 @@ valid preflight state, and appears as an empty `containers` list. Without
 
 ```sh
 cargo fmt --check
-cargo test
-cargo clippy --all-targets -- -D warnings
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
 ```
 
 Tests cover the anonymous child case and exact named/bind/tmpfs controls,
