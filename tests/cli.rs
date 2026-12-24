@@ -1,8 +1,14 @@
 use serde_json::Value;
 use std::fs;
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::process::{Child, Stdio};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -141,6 +147,132 @@ fn fake_docker(script: &str, test: impl FnOnce(&mut Command, &Path) -> Output) -
 }
 
 #[cfg(unix)]
+fn wait_until(mut ready: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !ready() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "test process stalled"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+struct TestProcess {
+    child: Option<Child>,
+    #[cfg(target_os = "linux")]
+    pids: Option<PathBuf>,
+}
+
+#[cfg(target_os = "linux")]
+fn pidfd(pid: i32) -> Option<OwnedFd> {
+    // pidfd_open takes scalar arguments and pins the process identity across PID reuse.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        None
+    } else {
+        // A successful pidfd_open returns a new descriptor owned by this guard.
+        Some(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pidfd_signal(fd: &OwnedFd, signal: i32) -> bool {
+    // The descriptor remains open for this call, and a null siginfo requests a normal signal.
+    unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            signal,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        ) == 0
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn require_pidfds() {
+    let fd = pidfd(std::process::id() as i32)
+        .expect("process cleanup tests require Linux 5.3+ with pidfd_open available");
+    assert!(
+        pidfd_signal(&fd, 0),
+        "process cleanup tests require pidfd_send_signal permission"
+    );
+    eprintln!("pidfd cleanup available: pidfd_open and pidfd_send_signal preflight passed");
+}
+
+#[cfg(target_os = "linux")]
+fn signal_owned_process(pid: i32, pids: &Path, signal: i32) -> bool {
+    let Some(fd) = pidfd(pid) else {
+        return false;
+    };
+    let mut marker = b"AUDIT_TEST_PIDS=".to_vec();
+    marker.extend_from_slice(pids.as_os_str().as_encoded_bytes());
+    if fs::read(format!("/proc/{pid}/environ"))
+        .is_ok_and(|env| env.split(|byte| *byte == 0).any(|value| value == marker))
+    {
+        pidfd_signal(&fd, signal)
+    } else {
+        false
+    }
+}
+
+#[cfg(unix)]
+impl TestProcess {
+    fn spawn(command: &mut Command, pids: Option<&Path>) -> Self {
+        if let Some(pids) = pids {
+            command.env("AUDIT_TEST_PIDS", pids);
+        }
+        Self {
+            child: Some(
+                command
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            ),
+            #[cfg(target_os = "linux")]
+            pids: pids.map(Path::to_path_buf),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pids(&self) -> Vec<i32> {
+        self.pids
+            .as_ref()
+            .and_then(|path| fs::read_to_string(path).ok())
+            .unwrap_or_default()
+            .split_whitespace()
+            .filter_map(|pid| pid.parse().ok())
+            .filter(|pid| *pid > 1)
+            .collect()
+    }
+
+    fn output(&mut self) -> Output {
+        wait_until(|| self.child.as_mut().unwrap().try_wait().unwrap().is_some());
+        self.child.take().unwrap().wait_with_output().unwrap()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TestProcess {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            drop(child.stdin.take());
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(pids) = self.pids.as_ref() {
+            for pid in self.pids() {
+                signal_owned_process(pid, pids, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn live_wrapper_uses_only_read_only_docker_commands() {
     let script = r#"#!/bin/sh
@@ -255,4 +387,220 @@ fn discarded_docker_stderr_does_not_exhaust_the_address_space() {
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("Docker failed"));
+}
+
+#[cfg(unix)]
+#[test]
+fn live_timeout_covers_stalled_processes_and_inherited_output_pipes() {
+    for script in [
+        "#!/bin/sh\nexec sleep 10\n",
+        "#!/bin/sh\nsleep 10 &\nexit 0\n",
+        "#!/bin/sh\nexec 1>&-\nexec sleep 10\n",
+    ] {
+        let start = std::time::Instant::now();
+        let (output, _) = fake_docker(script, |command, compose| {
+            command
+                .args(["--live", "-f"])
+                .arg(compose)
+                .args(["--timeout", "1"])
+                .output()
+                .unwrap()
+        });
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("timed out"));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_timeout_is_shared_across_docker_commands() {
+    require_pidfds();
+    let script = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$AUDIT_TEST_LOG"
+printf '%s\n' "$$" >> "$AUDIT_TEST_PIDS"
+sleep 0.6 &
+printf '%s\n' "$!" >> "$AUDIT_TEST_PIDS"
+wait
+case "$1 $2" in
+  'compose -f')
+    case "$4" in
+      config) cat "$AUDIT_TEST_COMPOSE" ;;
+      ps) printf 'aaaaaaaaaaaa\n' ;;
+    esac ;;
+  'image inspect') cat "$AUDIT_TEST_IMAGES" ;;
+  'container inspect') cat "$AUDIT_TEST_CONTAINERS" ;;
+esac
+"#;
+    let (output, log) = fake_docker(script, |command, compose| {
+        let pids = compose.with_file_name("pids");
+        command
+            .args(["--live", "-f"])
+            .arg(compose)
+            .args(["--timeout", "1"]);
+        TestProcess::spawn(command, Some(&pids)).output()
+    });
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("timed out"));
+    assert_eq!(log.lines().count(), 2);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn docker_stdin_is_closed_while_auditor_stdin_remains_open() {
+    require_pidfds();
+    let script = r#"#!/bin/sh
+printf '%s\n' "$$" >> "$AUDIT_TEST_PIDS"
+if read -r unexpected; then exit 99; fi
+case "$1 $2" in
+  'compose -f')
+    case "$4" in
+      config) cat "$AUDIT_TEST_COMPOSE" ;;
+      ps) printf 'aaaaaaaaaaaa\n' ;;
+    esac ;;
+  'image inspect') cat "$AUDIT_TEST_IMAGES" ;;
+  'container inspect') cat "$AUDIT_TEST_CONTAINERS" ;;
+esac
+"#;
+    let (output, _) = fake_docker(script, |command, compose| {
+        let pids = compose.with_file_name("pids");
+        command
+            .args(["--live", "-f"])
+            .arg(compose)
+            .args(["--timeout", "1"])
+            .stdin(Stdio::piped());
+        TestProcess::spawn(command, Some(&pids)).output()
+    });
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("CSA002"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sigterm_to_auditor_cleans_up_docker_and_its_grandchild() {
+    require_pidfds();
+    let script = r#"#!/bin/sh
+printf '%s\n' "$$" > "$AUDIT_TEST_PIDS"
+sleep 10 &
+printf '%s\n' "$!" >> "$AUDIT_TEST_PIDS"
+wait
+"#;
+    let (output, _) = fake_docker(script, |command, compose| {
+        let pids = compose.with_file_name("pids");
+        command.args(["--live", "-f"]).arg(compose);
+        let mut process = TestProcess::spawn(command, Some(&pids));
+        wait_until(|| process.pids().len() == 2);
+        assert!(!signal_owned_process(
+            process.child.as_ref().unwrap().id() as i32,
+            &compose.with_file_name("unowned-pids"),
+            libc::SIGTERM,
+        ));
+        assert!(signal_owned_process(
+            process.child.as_ref().unwrap().id() as i32,
+            &pids,
+            libc::SIGTERM,
+        ));
+        let output = process.output();
+        assert_eq!(output.status.code(), Some(130));
+        assert!(output.stdout.is_empty());
+        wait_until(|| {
+            process.pids().iter().all(
+                |pid| match fs::read_to_string(format!("/proc/{pid}/stat")) {
+                    Ok(stat) => {
+                        matches!(stat.rsplit_once(") ").unwrap().1.as_bytes()[0], b'Z' | b'X')
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                    Err(error) => panic!("Could not inspect test descendant: {error}"),
+                },
+            )
+        });
+        output
+    });
+    assert_eq!(output.status.code(), Some(130));
+}
+
+#[cfg(unix)]
+#[test]
+fn oversized_docker_output_is_rejected_without_a_partial_report() {
+    let (output, _) = fake_docker(
+        "#!/bin/sh\nhead -c 67108865 /dev/zero\n",
+        |command, compose| {
+            command
+                .args(["--live", "-f"])
+                .arg(compose)
+                .output()
+                .unwrap()
+        },
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("64 MiB limit"));
+}
+
+#[test]
+fn oversized_json_files_and_invalid_timeouts_are_rejected() {
+    let dir = Temp::new();
+    let large = dir.0.join("large.json");
+    fs::File::create(&large)
+        .unwrap()
+        .set_len(64 * 1024 * 1024 + 1)
+        .unwrap();
+    let output = command()
+        .arg("--compose")
+        .arg(large)
+        .arg("--images")
+        .arg(fixture("images.json"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("64 MiB limit"));
+    for value in ["0", "3601", "-1", "no", "1.5"] {
+        assert_eq!(
+            command()
+                .args(["--live", "-f", "compose.yaml", "--timeout", value])
+                .output()
+                .unwrap()
+                .status
+                .code(),
+            Some(2)
+        );
+    }
+    assert_eq!(
+        offline()
+            .args(["--timeout", "1"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(2)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn named_pipe_inputs_are_rejected_without_waiting_for_a_writer() {
+    let dir = Temp::new();
+    let fifo = dir.0.join("input.json");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = TestProcess::spawn(
+        command()
+            .arg("--compose")
+            .arg(fifo)
+            .arg("--images")
+            .arg(fixture("images.json")),
+        None,
+    )
+    .output();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("regular file"));
 }

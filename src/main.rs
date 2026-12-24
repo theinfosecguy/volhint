@@ -1,10 +1,14 @@
+mod docker;
+mod input;
+
 use compose_storage_audit::{Compose, Container, Image, Report, audit};
 use serde::de::DeserializeOwned;
 use std::env;
-use std::fs;
+use std::fs::File;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::process::{Command, ExitCode, Output, Stdio};
+use std::process::ExitCode;
+use std::time::Duration;
 
 const HELP: &str = "compose-storage-audit 0.1.0
 
@@ -13,11 +17,13 @@ Read-only checks of image-declared volumes, resolved Compose mounts and optional
 Offline:
   compose-storage-audit --compose resolved.json --images images.json [--containers containers.json] [--json]
 Live (local images only, never pulls or starts containers):
-  compose-storage-audit --live -f compose.yaml [-f override.yaml] [--json]
+  compose-storage-audit --live -f compose.yaml [-f override.yaml] [--timeout SECONDS] [--json]
 
 Inputs are standard Docker JSON: compose config --format json, image inspect, container inspect.
 Exit 0: no warning observed in supported checks; 1: warning(s); 2: incomplete evidence or an error.
 This does not establish application persistence, backup coverage or upgrade safety.
+Live collection defaults to a 30-second total deadline (1..3600 seconds).
+Each JSON file and Docker output is limited to 64 MiB. Inputs must be regular files.
 ";
 
 #[derive(Default)]
@@ -28,6 +34,7 @@ struct Args {
     files: Vec<PathBuf>,
     live: bool,
     json: bool,
+    timeout: Option<Duration>,
 }
 
 fn arguments() -> Result<Option<Args>, String> {
@@ -38,6 +45,16 @@ fn arguments() -> Result<Option<Args>, String> {
             Some("--help" | "-h") => return Ok(None),
             Some("--live") => args.live = true,
             Some("--json") => args.json = true,
+            Some("--timeout") => {
+                let seconds = input
+                    .next()
+                    .and_then(|s| s.to_str().and_then(|s| s.parse::<u64>().ok()))
+                    .filter(|s| (1..=3600).contains(s))
+                    .ok_or("--timeout requires an integer from 1 to 3600 seconds.")?;
+                if args.timeout.replace(Duration::from_secs(seconds)).is_some() {
+                    return Err("--timeout can only be supplied once.".into());
+                }
+            }
             Some("--compose" | "--images" | "--containers" | "-f") => {
                 let path = input.next().ok_or("A file option is missing its value.")?;
                 match arg.to_str() {
@@ -70,8 +87,14 @@ fn arguments() -> Result<Option<Args>, String> {
         {
             return Err("Live mode requires -f and does not accept offline JSON inputs.".into());
         }
-    } else if args.compose.is_none() || args.images.is_none() || !args.files.is_empty() {
-        return Err("Offline mode requires --compose and --images; -f requires --live.".into());
+    } else if args.compose.is_none()
+        || args.images.is_none()
+        || !args.files.is_empty()
+        || args.timeout.is_some()
+    {
+        return Err(
+            "Offline mode requires --compose and --images; -f and --timeout require --live.".into(),
+        );
     }
     Ok(Some(args))
 }
@@ -86,30 +109,40 @@ fn parse<T: DeserializeOwned>(bytes: &[u8], label: &str) -> Result<T, String> {
 }
 
 fn read<T: DeserializeOwned>(path: &PathBuf, label: &str) -> Result<T, String> {
-    let bytes = fs::read(path).map_err(|_| format!("Could not read {label} JSON file."))?;
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A path can become a FIFO between lookup and open; inspect the opened handle.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|_| format!("Could not read {label} JSON file."))?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| format!("Could not inspect {label} JSON file."))?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "The {label} JSON input must be a readable regular file."
+        ));
+    }
+    if metadata.len() > input::MAX_BYTES {
+        return Err(format!("The {label} JSON file exceeds the 64 MiB limit."));
+    }
+    let bytes = input::read_limited(file).map_err(|error| {
+        if error.kind() == io::ErrorKind::InvalidData {
+            format!("The {label} JSON file exceeds the 64 MiB limit.")
+        } else {
+            format!("Could not read {label} JSON file.")
+        }
+    })?;
     parse(&bytes, label)
 }
 
-fn docker(args: &[String], stage: &str) -> Result<Output, String> {
-    Command::new("docker")
-        .args(args)
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|_| format!("Could not run docker for {stage}; check PATH and daemon access."))
-}
-
-fn checked_docker(args: &[String], stage: &str) -> Result<Vec<u8>, String> {
-    let output = docker(args, stage)?;
-    if !output.status.success() {
-        return Err(format!(
-            "Docker failed during {stage} ({}). Its stderr was omitted because it may contain expanded configuration values.",
-            output.status
-        ));
-    }
-    Ok(output.stdout)
-}
-
 fn live(args: &Args) -> Result<Report, String> {
+    let docker = docker::Docker::new(args.timeout.unwrap_or(Duration::from_secs(30)))?;
     let mut compose_args = vec!["compose".to_owned()];
     for file in &args.files {
         let absolute = std::path::absolute(file)
@@ -124,7 +157,7 @@ fn live(args: &Args) -> Result<Report, String> {
         "json".to_owned(),
     ]);
     let compose: Compose = parse(
-        &checked_docker(&config_args, "Compose configuration")?,
+        &docker.checked(&config_args, "Compose configuration")?,
         "Compose",
     )?;
     let references: std::collections::BTreeSet<_> = compose
@@ -138,7 +171,7 @@ fn live(args: &Args) -> Result<Report, String> {
         let mut inspect = vec!["image".to_owned(), "inspect".to_owned(), "--".to_owned()];
         inspect.extend(references);
         parse(
-            &checked_docker(
+            &docker.checked(
                 &inspect,
                 "local image inspection; images must already exist",
             )?,
@@ -147,7 +180,7 @@ fn live(args: &Args) -> Result<Report, String> {
     };
     let mut ps = compose_args;
     ps.extend(["ps".to_owned(), "--all".to_owned(), "--quiet".to_owned()]);
-    let ids = checked_docker(&ps, "Compose container listing")?;
+    let ids = docker.checked(&ps, "Compose container listing")?;
     let ids = std::str::from_utf8(&ids).map_err(|_| "Invalid container listing output.")?;
     let ids: Vec<_> = ids.split_whitespace().collect();
     if ids
@@ -166,11 +199,13 @@ fn live(args: &Args) -> Result<Report, String> {
         ];
         inspect.extend(ids.iter().map(|id| (*id).to_owned()));
         parse(
-            &checked_docker(&inspect, "container inspection")?,
+            &docker.checked(&inspect, "container inspection")?,
             "container inspection",
         )?
     };
-    Ok(audit(&compose, &images, Some(&containers)))
+    let report = audit(&compose, &images, Some(&containers));
+    docker.check("storage analysis")?;
+    Ok(report)
 }
 
 fn display(report: &Report) -> String {
@@ -279,7 +314,7 @@ fn main() -> ExitCode {
         Ok(code) => ExitCode::from(code as u8),
         Err(error) => {
             let _ = writeln!(io::stderr().lock(), "compose-storage-audit: {error}");
-            ExitCode::from(2)
+            ExitCode::from(if docker::interrupted() { 130 } else { 2 })
         }
     }
 }

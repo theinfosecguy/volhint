@@ -127,9 +127,16 @@ valid preflight state, and appears as an empty `containers` list. Without
   original provenance. Missing origin evidence makes the report incomplete.
 - Bind sources are compared as paths, without resolving host symlinks or remote
   daemon mappings. A path difference needs manual verification.
-- Docker subprocesses have no built-in deadline. A stalled Docker or Compose
-  command can stall live inspection; unattended callers need an external
-  timeout until this boundary is implemented.
+- Live collection has a 30-second total deadline across Docker commands. Use
+  `--timeout SECONDS` (1 through 3600) for slower connections. Timeout exits 2;
+  interruption (Ctrl-C, or SIGTERM/SIGHUP on Unix) exits 130. The inspector kills
+  its Docker process group on Unix or job on Windows when abandoning a command.
+  Cleanup cannot cover a process deliberately escaping that group, or SIGKILL
+  sent to the inspector itself.
+- Each offline JSON input and each Docker command's stdout is limited to 64 MiB.
+  Offline inputs must be regular files. Docker receives closed stdin, and its
+  stderr is discarded without buffering. These bounds do not limit the Docker
+  daemon's own resource consumption.
 - The report does not serialize environment variables or their values. Raw
   Docker stderr is omitted because interpolation errors may include expanded
   values. Reports still expose service names, image names, paths, and volume
@@ -149,6 +156,9 @@ component boundaries, malformed inputs, missing evidence, actual mount drift,
 external and hex-looking named volumes, secret-value omission, and the live
 wrapper's read-only command sequence. The mocked wrapper test is not a real
 Docker end-to-end test.
+
+Linux process-cleanup regressions use pidfds (Linux 5.3 or newer) so their cleanup
+cannot signal an unrelated process after a PID is reused.
 
 The offline stress check generates independent image inventories and large mount
 lists, then checks every reported service and mount:
