@@ -19,7 +19,7 @@ these read operations:
 ```text
 docker compose -f FILE [...] config --format json
 docker version --format '{{.Server.Version}}'
-docker image inspect -- IMAGE [...]
+docker image inspect -- IMAGE
 docker compose -f FILE [...] ps --all --quiet
 docker container inspect -- ID [...]
 ```
@@ -27,6 +27,12 @@ docker container inspect -- ID [...]
 It never pulls, builds, creates, starts, stops, removes, or modifies containers
 or volumes. Compose normalization can read environment variables and files
 referenced by the configuration, just as `docker compose config` does.
+Each distinct local image is inspected separately. Unavailable image metadata
+produces a service-level `CSA004` naming the image; other services are still
+audited, and the report exits 2. Failed inspection output is discarded and daemon
+access is checked again. Malformed output, collection failures, and timeouts
+abort collection. Image inspection outputs share a 64 MiB total budget, and all
+commands share the live deadline.
 
 ## Offline inspection
 
@@ -154,9 +160,9 @@ retaining all findings. Incomplete evidence still exits 2. See the
 - **Docker daemon access failed:** the read-only server-version check could not
   reach the daemon. Check the Docker context, connection environment, and socket
   permissions before checking whether images exist locally.
-- **Local image inspection failed:** check `docker image inspect IMAGE` for each
-  referenced image. Images must already exist locally; build-only services
-  without an image reference cannot be assessed.
+- **Image metadata unavailable (`CSA004`):** check `docker image inspect IMAGE`
+  for the named image. Images must already exist locally. A successful daemon
+  check does not prove that each image can be inspected with your permissions.
 - **Exit 2 with a JSON report:** read the `unknown` findings and `complete` field.
   Missing evidence takes precedence over warnings. Exit 2 without a report
   means collection or input validation failed; read stderr for the stage.

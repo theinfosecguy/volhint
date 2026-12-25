@@ -208,19 +208,32 @@ fn live(args: &Args) -> Result<Report, String> {
         .values()
         .filter_map(|s| s.image.clone())
         .collect();
-    let images: Vec<Image> = if references.is_empty() {
-        Vec::new()
-    } else {
-        let mut inspect = vec!["image".to_owned(), "inspect".to_owned(), "--".to_owned()];
-        inspect.extend(references);
-        parse(
-            &docker.checked(
-                &inspect,
-                "local image inspection; images must already exist",
-            )?,
-            "image inspection",
-        )?
-    };
+    let mut images = Vec::new();
+    let mut image_bytes_remaining = input::MAX_BYTES;
+    for reference in references {
+        let inspect = ["image", "inspect", "--", &reference].map(str::to_owned);
+        let (status, bytes) = docker.output(&inspect, "local image inspection")?;
+        image_bytes_remaining = image_bytes_remaining
+            .checked_sub(bytes.len() as u64)
+            .ok_or("Combined image inspection output exceeds the 64 MiB limit.")?;
+        if status.success() {
+            let mut inspected: Vec<Image> = parse(&bytes, "image inspection")?;
+            if inspected.len() != 1 {
+                return Err("Expected one image from a successful image inspection.".into());
+            }
+            images.append(&mut inspected);
+        } else if status.code() == Some(1) {
+            // Failed inspect stdout may contain partial evidence and is never parsed.
+            docker.checked(
+                &["version", "--format", "{{.Server.Version}}"].map(str::to_owned),
+                "Docker daemon access",
+            )?;
+        } else {
+            return Err(format!(
+                "Docker failed during local image inspection ({status}). Its stderr was omitted because it may contain expanded configuration values."
+            ));
+        }
+    }
     let mut ps = compose_args;
     ps.extend(["ps".to_owned(), "--all".to_owned(), "--quiet".to_owned()]);
     let ids = docker.checked(&ps, "Compose container listing")?;

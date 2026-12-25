@@ -694,10 +694,108 @@ esac
 
 #[cfg(unix)]
 #[test]
+fn live_missing_image_keeps_available_image_evidence() {
+    let script = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$AUDIT_TEST_LOG"
+case "$1 $2" in
+  'compose -f')
+    case "$4" in
+      config) cat "$AUDIT_TEST_COMPOSE" ;;
+      ps) exit 0 ;;
+      *) exit 99 ;;
+    esac ;;
+  'version --format') printf '28.0.0\n' ;;
+  'image inspect')
+    case "$4" in
+      audit-fixture:1) cat "$AUDIT_TEST_IMAGES" ;;
+      *) printf 'untrusted-partial-output\n'; printf 'expanded-secret-value\n' >&2; exit 1 ;;
+    esac ;;
+  *) exit 99 ;;
+esac
+"#;
+    for missing_reference in [
+        None,
+        Some("missing-local-image:1"),
+        Some("missing\n\u{1b}[31m\u{202e}:1"),
+    ] {
+        let missing = missing_reference.is_some();
+        let reference = missing_reference.unwrap_or("audit-fixture:1");
+        let (output, log) = fake_docker(script, |command, compose| {
+            let config = compose.with_extension("json");
+            fs::write(
+                &config,
+                serde_json::to_vec(&json!({"name":"fixture", "services":{
+                    "db":{"image":"audit-fixture:1"}, "other":{"image":reference}
+                }}))
+                .unwrap(),
+            )
+            .unwrap();
+            command
+                .env("AUDIT_TEST_COMPOSE", config)
+                .args(["--live", "-f"])
+                .arg(compose)
+                .arg("--json")
+                .output()
+                .unwrap()
+        });
+        assert_eq!(output.status.code(), Some(if missing { 2 } else { 1 }));
+        assert!(output.stderr.is_empty());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["complete"], !missing);
+        assert_eq!(report["services"][0]["image_id"], "sha256:fixture");
+        assert_eq!(report["services"][0]["image_volumes"], json!(["/data/db"]));
+        assert!(
+            report["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "CSA001" && f["service"] == "db")
+        );
+        let unknowns: Vec<_> = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["code"] == "CSA004")
+            .collect();
+        assert_eq!(unknowns.len(), usize::from(missing));
+        if missing {
+            assert_eq!(unknowns[0]["service"], "other");
+            assert!(
+                unknowns[0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&reference.escape_debug().to_string())
+            );
+            assert!(report["services"][1]["image_volumes"].is_null());
+        }
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("untrusted-partial-output"));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("expanded-secret-value"));
+        assert_eq!(
+            log.lines()
+                .filter(|line| *line == "image inspect -- audit-fixture:1")
+                .count(),
+            1
+        );
+        assert_eq!(
+            log.lines()
+                .filter(|line| line.starts_with("image inspect -- "))
+                .count(),
+            if missing { 2 } else { 1 }
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn failed_image_inspection_is_not_accepted_even_with_valid_partial_json() {
     let script = r#"#!/bin/sh
 case "$1 $2" in
-  'compose -f') cat "$AUDIT_TEST_COMPOSE" ;;
+  'compose -f')
+    case "$4" in
+      config) cat "$AUDIT_TEST_COMPOSE" ;;
+      ps) exit 0 ;;
+      *) exit 99 ;;
+    esac ;;
   'version --format') printf '28.0.0\n' ;;
   'image inspect') cat "$AUDIT_TEST_IMAGES"; exit 1 ;;
   *) exit 99 ;;
@@ -705,14 +803,165 @@ esac
 "#;
     let (output, _) = fake_docker(script, |command, compose| {
         command
-            .arg("--live")
-            .arg("-f")
+            .args(["--live", "-f"])
             .arg(compose)
+            .arg("--json")
+            .output()
+            .unwrap()
+    });
+    assert_eq!(output.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["complete"], false);
+    assert!(report["services"][0]["image_id"].is_null());
+    assert!(report["services"][0]["image_volumes"].is_null());
+    assert_eq!(report["findings"][0]["code"], "CSA004");
+    assert!(
+        !report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["level"] == "warning")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn live_daemon_loss_during_image_collection_stays_an_error() {
+    let script = r#"#!/bin/sh
+case "$1 $2" in
+  'compose -f') cat "$AUDIT_TEST_COMPOSE" ;;
+  'version --format')
+    if test -e "$AUDIT_TEST_LOG"; then printf 'expanded-secret-value\n' >&2; exit 1; fi
+    touch "$AUDIT_TEST_LOG"
+    printf '28.0.0\n' ;;
+  'image inspect') cat "$AUDIT_TEST_IMAGES"; exit 1 ;;
+  *) exit 99 ;;
+esac
+"#;
+    let (output, _) = fake_docker(script, |command, compose| {
+        command
+            .args(["--live", "-f"])
+            .arg(compose)
+            .arg("--json")
             .output()
             .unwrap()
     });
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("Docker daemon access"));
+    assert!(!error.contains("expanded-secret-value"));
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_image_collection_stays_an_error() {
+    let script = r#"#!/bin/sh
+case "$1 $2" in
+  'compose -f') cat "$AUDIT_TEST_COMPOSE" ;;
+  'version --format') printf '28.0.0\n' ;;
+  'image inspect') printf '%s' "$AUDIT_TEST_REPLY"; exit "$AUDIT_TEST_EXIT" ;;
+  *) exit 99 ;;
+esac
+"#;
+    for (reply, status) in [
+        ("not-json-expanded-secret-value", "0"),
+        ("[]", "0"),
+        ("[{},{}]", "0"),
+        ("untrusted-partial-output", "7"),
+    ] {
+        let (output, _) = fake_docker(script, |command, compose| {
+            command
+                .env("AUDIT_TEST_REPLY", reply)
+                .env("AUDIT_TEST_EXIT", status)
+                .args(["--live", "-f"])
+                .arg(compose)
+                .arg("--json")
+                .output()
+                .unwrap()
+        });
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("expanded-secret-value"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn live_image_fanout_keeps_the_shared_deadline() {
+    let script = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$AUDIT_TEST_LOG"
+case "$1 $2" in
+  'compose -f') cat "$AUDIT_TEST_COMPOSE" ;;
+  'version --format') printf '28.0.0\n' ;;
+  'image inspect') sleep 0.4; cat "$AUDIT_TEST_IMAGES" ;;
+  *) exit 99 ;;
+esac
+"#;
+    let start = Instant::now();
+    let (output, log) = fake_docker(script, |command, compose| {
+        let config = compose.with_extension("json");
+        fs::write(
+            &config,
+            br#"{"services":{"a":{"image":"a"},"b":{"image":"b"},"c":{"image":"c"}}}"#,
+        )
+        .unwrap();
+        command
+            .env("AUDIT_TEST_COMPOSE", config)
+            .args(["--live", "-f"])
+            .arg(compose)
+            .args(["--json", "--timeout", "1"])
+            .output()
+            .unwrap()
+    });
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("timed out"));
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(
+        log.lines()
+            .filter(|line| line.starts_with("image inspect -- "))
+            .count()
+            >= 2
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn combined_image_output_is_bounded() {
+    let script = r#"#!/bin/sh
+case "$1 $2" in
+  'compose -f') cat "$AUDIT_TEST_COMPOSE" ;;
+  'version --format') printf '28.0.0\n' ;;
+  'image inspect')
+    printf '[ '
+    head -c 33554432 /dev/zero | tr '\000' ' '
+    printf '{"Config":{}}]'
+    ;;
+  *) exit 99 ;;
+esac
+"#;
+    let (output, _) = fake_docker(script, |command, compose| {
+        let config = compose.with_extension("json");
+        fs::write(
+            &config,
+            br#"{"services":{"a":{"image":"a"},"b":{"image":"b"}}}"#,
+        )
+        .unwrap();
+        command
+            .env("AUDIT_TEST_COMPOSE", config)
+            .args(["--live", "-f"])
+            .arg(compose)
+            .arg("--json")
+            .output()
+            .unwrap()
+    });
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("Combined image inspection output exceeds the 64 MiB limit")
+    );
 }
 
 #[cfg(target_os = "linux")]

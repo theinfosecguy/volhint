@@ -1,6 +1,6 @@
 use crate::input::read_limited;
 use process_wrap::std::{CommandWrap, KillOnDrop};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
@@ -27,6 +27,17 @@ impl Docker {
     }
 
     pub fn checked(&self, args: &[String], stage: &str) -> Result<Vec<u8>, String> {
+        let (status, output) = self.output(args, stage)?;
+        if status.success() {
+            Ok(output)
+        } else {
+            Err(format!(
+                "Docker failed during {stage} ({status}). Its stderr was omitted because it may contain expanded configuration values."
+            ))
+        }
+    }
+
+    pub fn output(&self, args: &[String], stage: &str) -> Result<(ExitStatus, Vec<u8>), String> {
         let mut command = Command::new("docker");
         command
             .args(args)
@@ -87,12 +98,7 @@ impl Docker {
                     .join()
                     .map_err(|_| "Could not join the Docker output reader.")?;
                 self.check(stage)?;
-                if !status.success() {
-                    return Err(format!(
-                        "Docker failed during {stage} ({status}). Its stderr was omitted because it may contain expanded configuration values."
-                    ));
-                }
-                return Ok(output.expect("output received"));
+                return Ok((status, output.expect("output received")));
             }
         }
     }
