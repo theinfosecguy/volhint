@@ -1271,3 +1271,76 @@ fn baseline_json_scopes_new_reviews_to_the_project_and_accepts_legacy_reviews() 
     );
     assert_eq!(baseline_warning_statuses(&legacy), [("CSA002", "reviewed")]);
 }
+
+fn baseline_partial_mount_inputs() -> (Value, Value, Value) {
+    let (mut compose, images) = baseline_scope_inputs();
+    compose["services"]["db"]["volumes"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    let containers = json!([{
+        "Id":"container","Name":"/project-a-db-1","Image":"sha256:db",
+        "Config":{"Labels":{"com.docker.compose.service":"db","com.docker.compose.project":"project-a"},"Volumes":{"/data/db":{}}},
+        "HostConfig":{"Binds":["/host/db:/data:rw","/host/logs-a:/logs:rw"]},
+        "Mounts":[{"Type":"bind","Source":"/host/db","Destination":"/data","RW":true},
+            {"Type":"bind","Source":"/host/logs-a","Destination":"/logs","RW":true},
+            {"Type":"volume","Name":"anonymous-child","Destination":"/data/db","RW":true}]
+    }]);
+    (compose, images, containers)
+}
+
+#[test]
+fn baseline_json_partial_mount_evidence_keeps_disjoint_reviews_and_incomplete_exit() {
+    let directory = Temp::new();
+    let (compose, images, containers) = baseline_partial_mount_inputs();
+    let original = baseline_cli_result(
+        &mut baseline_cli_audit(&directory, &compose, &images, Some(&containers), None),
+        1,
+    );
+    let baseline = baseline_cli_file(&directory, &original);
+    for (index, field) in [
+        (1, "RW"),
+        (1, "Source"),
+        (0, "RW"),
+        (0, "Source"),
+        (2, "RW"),
+        (2, "Name"),
+    ] {
+        let mut partial = containers.clone();
+        partial[0]["Mounts"][index]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        let report = baseline_cli_result(
+            &mut baseline_cli_audit(
+                &directory,
+                &compose,
+                &images,
+                Some(&partial),
+                Some(&baseline),
+            ),
+            2,
+        );
+        let warning = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|finding| finding["code"] == "CSA002")
+            .unwrap();
+        assert_eq!(warning["target"], "/data/db");
+        assert_eq!(
+            warning["baseline_status"],
+            if index == 1 { "reviewed" } else { "new" },
+            "{index}/{field}"
+        );
+        assert_eq!(
+            report["baseline_summary"]["existing_warnings"],
+            usize::from(index == 1)
+        );
+        assert_eq!(
+            report["baseline_summary"]["stale_warnings"],
+            usize::from(index != 1)
+        );
+        baseline_warning_statuses(&report);
+    }
+}

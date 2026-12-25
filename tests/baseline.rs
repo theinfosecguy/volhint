@@ -528,6 +528,27 @@ fn logical_anonymous_warnings_survive_reuse_renewal_and_metadata_rebuilds() {
 }
 
 #[test]
+fn missing_or_invalid_anonymous_sources_cannot_become_reviewed_identities() {
+    let original = report();
+    let baseline = Baseline::from_report(&original).unwrap();
+    for classification in ["anonymous_volume", "explicit_or_reused_volume"] {
+        for source in [None, Some(""), Some("invalid/name"), Some("_engine")] {
+            let mut changed = original.clone();
+            let mount = &mut changed.services[0].containers[0].mounts[1];
+            mount.classification = classification.into();
+            mount.source = source.map(str::to_owned);
+            assert!(Baseline::from_report(&changed).is_err());
+            let summary = baseline.apply(&changed).unwrap();
+            assert_eq!(summary.existing_warnings, 0, "{classification}: {source:?}");
+            assert_eq!(summary.new_warnings, 1);
+            assert_eq!(summary.stale_warnings, 1);
+            assert!(!summary.is_reviewed(0));
+            assert_eq!(summary.exit_code(&changed), 2);
+        }
+    }
+}
+
+#[test]
 fn reviewed_indices_respect_duplicate_warning_allowance_counts() {
     let original = report();
     let baseline = Baseline::from_report(&original).unwrap();
@@ -538,6 +559,79 @@ fn reviewed_indices_respect_duplicate_warning_allowance_counts() {
     assert_eq!(summary.new_warnings, 1);
     assert!(summary.is_reviewed(0));
     assert!(!summary.is_reviewed(1));
+}
+
+#[test]
+fn partial_mount_metadata_reopens_only_related_reviews_and_cannot_be_saved() {
+    let mut value = serde_json::to_value(report()).unwrap();
+    value["services"][0]["configured_mounts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "type":"bind", "source":"/host/logs", "target":"/logs", "read_only":false
+        }));
+    value["services"][0]["containers"][0]["mounts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "kind":"bind", "source":"/host/logs", "target":"/logs",
+            "classification":"bind", "read_only":false
+        }));
+    let original: Report = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(original.findings[0].code, "CSA002");
+    assert_eq!(original.findings[0].target.as_deref(), Some("/data/db"));
+    let baseline = Baseline::from_report(&original).unwrap();
+    let saved = baseline_value(&original);
+    for (report_mount, saved_mount, target) in [
+        ("configured_mounts/0", "configured_mounts/0", "/data"),
+        ("configured_mounts/1", "configured_mounts/1", "/logs"),
+        (
+            "containers/0/mounts/0",
+            "observed_containers/0/mounts/0",
+            "/data",
+        ),
+        (
+            "containers/0/mounts/1",
+            "observed_containers/0/mounts/2",
+            "/data/db",
+        ),
+        (
+            "containers/0/mounts/2",
+            "observed_containers/0/mounts/1",
+            "/logs",
+        ),
+    ] {
+        assert_eq!(
+            saved.pointer(&format!("/services/0/context/{saved_mount}/target")),
+            Some(&json!(target))
+        );
+        for field in ["read_only", "source"] {
+            let mut partial = value.clone();
+            *partial
+                .pointer_mut(&format!("/services/0/{report_mount}/{field}"))
+                .unwrap() = Value::Null;
+            let partial: Report = serde_json::from_value(partial).unwrap();
+            assert!(Baseline::from_report(&partial).is_err());
+            let summary = baseline.apply(&partial).unwrap();
+            let reviewed = usize::from(target == "/logs");
+            assert_eq!(
+                summary.existing_warnings, reviewed,
+                "{report_mount}/{field}"
+            );
+            assert_eq!(summary.new_warnings, 1 - reviewed);
+            assert_eq!(summary.stale_warnings, 1 - reviewed);
+            assert_eq!(summary.is_reviewed(0), reviewed == 1);
+            assert_eq!(summary.exit_code(&partial), 2);
+
+            let mut partial = saved.clone();
+            *partial
+                .pointer_mut(&format!("/services/0/context/{saved_mount}/{field}"))
+                .unwrap() = Value::Null;
+            let partial: Baseline = serde_json::from_value(partial).unwrap();
+            assert!(partial.validate().is_err(), "{saved_mount}/{field}");
+            assert!(partial.apply(&original).is_err());
+        }
+    }
 }
 
 #[test]
@@ -772,19 +866,21 @@ fn unknown_target_evidence_blocks_only_affected_warning_reviews() {
         assert_eq!(summary.existing_warnings, usize::from(target == "/logs"));
         assert_eq!(summary.exit_code(&changed), 2);
     }
-    for target in [
-        None,
-        Some("/data"),
-        Some("/data/db"),
-        Some("relative"),
-        Some("/logs"),
+    for (service, target) in [
+        (Some("db"), None),
+        (Some("db"), Some("/data")),
+        (Some("db"), Some("/data/db")),
+        (Some("db"), Some("relative")),
+        (Some("db"), Some("/logs")),
+        (None, Some("/logs")),
+        (None, None),
     ] {
         let mut changed = original.clone();
         changed.complete = false;
         changed.findings.push(Finding {
             code: "CSA007".into(),
             level: "unknown".into(),
-            service: Some("db".into()),
+            service: service.map(str::to_owned),
             target: target.map(str::to_owned),
             message: "Ambiguous evidence.".into(),
             baseline_status: None,
@@ -792,8 +888,8 @@ fn unknown_target_evidence_blocks_only_affected_warning_reviews() {
         let summary = baseline.apply(&changed).unwrap();
         assert_eq!(
             summary.existing_warnings,
-            usize::from(target == Some("/logs")),
-            "{target:?}"
+            usize::from(service.is_some() && target == Some("/logs")),
+            "{service:?}: {target:?}"
         );
     }
     let mut deep = original.clone();

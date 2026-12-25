@@ -39,7 +39,7 @@ struct ConfiguredMount {
     source: Option<String>,
     resolved_source: Option<String>,
     target: String,
-    read_only: bool,
+    read_only: Option<bool>,
 }
 
 #[derive(Clone, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -55,7 +55,7 @@ struct ObservedMount {
     kind: String,
     source: Option<String>,
     target: String,
-    read_only: bool,
+    read_only: Option<bool>,
     classification: String,
 }
 
@@ -249,8 +249,25 @@ impl Baseline {
             let Ok(current) = ServiceContext::from_report(service) else {
                 continue;
             };
-            if current.validate(report.actual_mounts_requested).is_err() {
+            if current
+                .validate_identity(report.actual_mounts_requested)
+                .is_err()
+            {
                 continue;
+            }
+            let targets = unknown_targets.entry(service.service.as_str()).or_default();
+            for mount in &current.configured_mounts {
+                if mount.validate().is_err() {
+                    targets.insert(mount.target.clone(), mount.target.len());
+                }
+            }
+            for container in &current.observed_containers {
+                let mut seen = BTreeSet::new();
+                for mount in &container.mounts {
+                    if mount.validate().is_err() || !seen.insert(&mount.target) {
+                        targets.insert(mount.target.clone(), mount.target.len());
+                    }
+                }
             }
             let before = previous.context.canonical();
             let after = current.canonical();
@@ -335,7 +352,10 @@ impl ServiceContext {
                 )
             });
             for mount in &mut container.mounts {
-                if mount.kind == "volume" && mount.classification == "anonymous_volume" {
+                if mount.kind == "volume"
+                    && mount.classification == "anonymous_volume"
+                    && mount.validate().is_ok()
+                {
                     mount.source = None;
                 }
             }
@@ -354,6 +374,9 @@ impl ServiceContext {
         configured: Option<&ConfiguredMount>,
         image_declared: bool,
     ) -> bool {
+        if mount.validate().is_err() || configured.is_some_and(|mount| mount.validate().is_err()) {
+            return false;
+        }
         if let Some(configured) = configured {
             if configured.kind != mount.kind || configured.read_only != mount.read_only {
                 return false;
@@ -374,7 +397,7 @@ impl ServiceContext {
         }
         image_declared
             && mount.kind == "volume"
-            && !mount.read_only
+            && mount.read_only == Some(false)
             && matches!(
                 mount.classification.as_str(),
                 "anonymous_volume" | "explicit_or_reused_volume"
@@ -390,18 +413,14 @@ impl ServiceContext {
         let mut configured_mounts: Vec<_> = service
             .configured_mounts
             .iter()
-            .map(|mount| {
-                Ok(ConfiguredMount {
-                    kind: mount.kind.clone(),
-                    source: mount.source.clone().filter(|source| !source.is_empty()),
-                    resolved_source: mount.resolved_source.clone(),
-                    target: mount.target.clone(),
-                    read_only: mount
-                        .read_only
-                        .ok_or("Configured read-only evidence is missing.")?,
-                })
+            .map(|mount| ConfiguredMount {
+                kind: mount.kind.clone(),
+                source: mount.source.clone().filter(|source| !source.is_empty()),
+                resolved_source: mount.resolved_source.clone(),
+                target: mount.target.clone(),
+                read_only: mount.read_only,
             })
-            .collect::<Result<_, &'static str>>()?;
+            .collect();
         configured_mounts.sort();
         let mut observed_containers = Vec::with_capacity(service.containers.len());
         for container in &service.containers {
@@ -409,20 +428,19 @@ impl ServiceContext {
             for mount in &container.mounts {
                 mounts.push(ObservedMount {
                     kind: mount.kind.clone(),
-                    source: if mount.kind == "bind" {
-                        Some(normalize_path(
-                            mount
-                                .source
-                                .as_deref()
-                                .ok_or("Observed bind source is missing.")?,
-                        )?)
-                    } else {
-                        mount.source.clone().filter(|source| !source.is_empty())
-                    },
+                    source: mount
+                        .source
+                        .clone()
+                        .filter(|source| !source.is_empty())
+                        .map(|source| {
+                            if mount.kind == "bind" {
+                                normalize_path(&source).unwrap_or(source)
+                            } else {
+                                source
+                            }
+                        }),
                     target: mount.target.clone(),
-                    read_only: mount
-                        .read_only
-                        .ok_or("Observed read-only evidence is missing.")?,
+                    read_only: mount.read_only,
                     classification: mount.classification.clone(),
                 });
             }
@@ -446,7 +464,7 @@ impl ServiceContext {
         })
     }
 
-    fn validate(&self, actual_mounts_requested: bool) -> Result<(), &'static str> {
+    fn validate_identity(&self, actual_mounts_requested: bool) -> Result<(), &'static str> {
         if !text(&self.image) || self.image_id.as_deref().is_some_and(|id| !text(id)) {
             return Err("Invalid baseline image reference or identity.");
         }
@@ -454,55 +472,85 @@ impl ServiceContext {
             return Err("Expected image identity is missing.");
         }
         unique_paths(self.image_volumes.iter().map(String::as_str))?;
+        if !actual_mounts_requested && !self.observed_containers.is_empty() {
+            return Err("Unexpected observed evidence in an offline-only baseline.");
+        }
+        if self
+            .observed_containers
+            .iter()
+            .any(|container| !text(&container.image))
+        {
+            return Err("Invalid baseline container image identity.");
+        }
+        Ok(())
+    }
+
+    fn validate(&self, actual_mounts_requested: bool) -> Result<(), &'static str> {
+        self.validate_identity(actual_mounts_requested)?;
         unique_paths(
             self.configured_mounts
                 .iter()
                 .map(|mount| mount.target.as_str()),
         )?;
         for mount in &self.configured_mounts {
-            source(&mount.kind, mount.source.as_deref())?;
-            if mount.kind == "volume" && mount.source.is_some() {
-                if mount
-                    .resolved_source
-                    .as_deref()
-                    .is_none_or(|name| !identifier(name))
-                {
-                    return Err("Expected volume engine source is missing or invalid.");
-                }
-            } else if mount.resolved_source.is_some() {
-                return Err("Unexpected resolved baseline source.");
-            }
-        }
-        if !actual_mounts_requested && !self.observed_containers.is_empty() {
-            return Err("Unexpected observed evidence in an offline-only baseline.");
+            mount.validate()?;
         }
         let mut containers = BTreeSet::new();
         for container in &self.observed_containers {
             let mut canonical = container.clone();
             canonical.mounts.sort();
-            if !text(&container.image) || !containers.insert(canonical) {
-                return Err("Invalid or duplicate baseline container evidence.");
+            if !containers.insert(canonical) {
+                return Err("Duplicate baseline container evidence.");
             }
             unique_paths(container.mounts.iter().map(|mount| mount.target.as_str()))?;
             for mount in &container.mounts {
-                source(&mount.kind, mount.source.as_deref())?;
-                if !matches!(
-                    (mount.kind.as_str(), mount.classification.as_str()),
-                    ("bind", "bind")
-                        | ("tmpfs", "tmpfs")
-                        | (
-                            "volume",
-                            "named_volume" | "anonymous_volume" | "explicit_or_reused_volume"
-                        )
-                ) {
-                    return Err("Invalid baseline mount classification.");
-                }
-                if mount.kind == "volume"
-                    && mount.source.as_deref().is_none_or(|name| !identifier(name))
-                {
-                    return Err("Observed volume source is missing or invalid.");
-                }
+                mount.validate()?;
             }
+        }
+        Ok(())
+    }
+}
+
+impl ConfiguredMount {
+    fn validate(&self) -> Result<(), &'static str> {
+        path(&self.target)?;
+        self.read_only
+            .ok_or("Configured read-only evidence is missing.")?;
+        source(&self.kind, self.source.as_deref())?;
+        if self.kind == "volume" && self.source.is_some() {
+            if self
+                .resolved_source
+                .as_deref()
+                .is_none_or(|name| !identifier(name))
+            {
+                return Err("Expected volume engine source is missing or invalid.");
+            }
+        } else if self.resolved_source.is_some() {
+            return Err("Unexpected resolved baseline source.");
+        }
+        Ok(())
+    }
+}
+
+impl ObservedMount {
+    fn validate(&self) -> Result<(), &'static str> {
+        path(&self.target)?;
+        self.read_only
+            .ok_or("Observed read-only evidence is missing.")?;
+        source(&self.kind, self.source.as_deref())?;
+        if !matches!(
+            (self.kind.as_str(), self.classification.as_str()),
+            ("bind", "bind")
+                | ("tmpfs", "tmpfs")
+                | (
+                    "volume",
+                    "named_volume" | "anonymous_volume" | "explicit_or_reused_volume"
+                )
+        ) {
+            return Err("Invalid baseline mount classification.");
+        }
+        if self.kind == "volume" && self.source.as_deref().is_none_or(|name| !identifier(name)) {
+            return Err("Observed volume source is missing or invalid.");
         }
         Ok(())
     }
