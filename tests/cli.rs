@@ -873,6 +873,34 @@ fn closed_diagnostic_stream_keeps_error_exit_status() {
 }
 
 #[cfg(unix)]
+fn fixture_interpreter_available(interpreter: &Path) -> bool {
+    let available = interpreter
+        .try_exists()
+        .expect("could not check fixture interpreter");
+    if !available {
+        eprintln!(
+            "skipping test: fixture interpreter {} is not installed",
+            interpreter.display()
+        );
+    }
+    available
+}
+
+#[cfg(unix)]
+#[test]
+fn fixture_interpreter_guard_only_skips_missing_paths() {
+    let dir = Temp::new();
+    let interpreter = dir.0.join("interpreter");
+    assert!(!fixture_interpreter_available(&interpreter));
+    fs::write(&interpreter, "unusable interpreter").unwrap();
+    assert!(fixture_interpreter_available(&interpreter));
+    assert_eq!(
+        Command::new(&interpreter).status().unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+}
+
+#[cfg(unix)]
 fn fake_docker(script: &str, test: impl FnOnce(&mut Command, &Path) -> Output) -> (Output, String) {
     use std::os::unix::fs::PermissionsExt;
     let dir = Temp::new();
@@ -923,6 +951,9 @@ fn live_file_option_accepts_unusual_filenames() {
 #[cfg(unix)]
 #[test]
 fn live_compose_context_is_shared_by_config_image_resolution_and_ps() {
+    if !fixture_interpreter_available(Path::new("/usr/bin/python3")) {
+        return;
+    }
     let script = r#"#!/usr/bin/python3
 import json, os, pathlib, sys
 args = sys.argv[1:]
@@ -1104,6 +1135,9 @@ fn compose_context_options_validate_values_and_live_mode() {
 #[cfg(unix)]
 #[test]
 fn live_without_file_options_delegates_discovery_to_compose() {
+    if !fixture_interpreter_available(Path::new("/usr/bin/python3")) {
+        return;
+    }
     let script = r#"#!/usr/bin/python3
 import json, os, pathlib, sys
 args = sys.argv[1:]
@@ -1225,6 +1259,9 @@ fn discovery_failures_suggest_compose_selection_without_echoing_stderr() {
 #[cfg(unix)]
 #[test]
 fn failed_compose_configuration_checks_a_selected_context_without_exposing_it() {
+    if !fixture_interpreter_available(Path::new("/usr/bin/python3")) {
+        return;
+    }
     let script = r#"#!/usr/bin/python3
 import json, os, sys
 args = sys.argv[1:]
@@ -3025,6 +3062,9 @@ esac
 #[cfg(unix)]
 #[test]
 fn daemon_identity_is_bounded_single_line_and_private() {
+    if !fixture_interpreter_available(Path::new("/usr/bin/python3")) {
+        return;
+    }
     let script = r#"#!/usr/bin/python3
 import os, pathlib, sys
 args = sys.argv[1:]
@@ -3067,6 +3107,9 @@ else:
 #[cfg(unix)]
 #[test]
 fn daemon_changes_during_image_recheck_or_final_collection_discard_evidence() {
+    if !fixture_interpreter_available(Path::new("/usr/bin/python3")) {
+        return;
+    }
     let script = r#"#!/usr/bin/python3
 import os, pathlib, sys
 args = sys.argv[1:]
@@ -3353,6 +3396,9 @@ fn run_orphans(value: &Value, mode: &str, json: bool) -> (Output, String) {
 #[cfg(unix)]
 #[test]
 fn orphan_checks_only_captured_anonymous_names_and_deduplicates_replicas() {
+    if !fixture_interpreter_available(Path::new("/usr/bin/python3")) {
+        return;
+    }
     let mut saved = orphan_snapshot();
     let mut replica = saved["services"][0]["containers"][0].clone();
     replica["id"] = json!("replica");
@@ -3410,6 +3456,9 @@ fn orphan_checks_only_captured_anonymous_names_and_deduplicates_replicas() {
 #[cfg(unix)]
 #[test]
 fn orphan_checks_include_stopped_and_other_project_attachments() {
+    if !fixture_interpreter_available(Path::new("/usr/bin/python3")) {
+        return;
+    }
     for mode in ["stopped-attachment", "foreign-attachment"] {
         let (output, _) = run_orphans(&orphan_snapshot(), mode, true);
         assert_eq!(output.status.code(), Some(0));
@@ -3432,6 +3481,9 @@ fn orphan_checks_include_stopped_and_other_project_attachments() {
 #[cfg(unix)]
 #[test]
 fn orphan_missing_or_failed_evidence_stays_unknown_and_private() {
+    if !fixture_interpreter_available(Path::new("/usr/bin/python3")) {
+        return;
+    }
     for mode in [
         "missing",
         "malformed-inspect",
@@ -3475,6 +3527,9 @@ fn orphan_missing_or_failed_evidence_stays_unknown_and_private() {
 #[cfg(unix)]
 #[test]
 fn orphan_deleted_volume_is_clear_only_after_successful_absence_check() {
+    if !fixture_interpreter_available(Path::new("/usr/bin/python3")) {
+        return;
+    }
     let (output, log) = run_orphans(&orphan_snapshot(), "deleted", true);
     assert_eq!(output.status.code(), Some(0));
     assert!(output.stderr.is_empty());
@@ -3500,6 +3555,9 @@ fn orphan_checks_require_known_identity_and_discard_cross_daemon_evidence() {
         assert_eq!(output.status.code(), Some(2));
         assert!(output.stdout.is_empty());
         assert!(log.is_empty());
+    }
+    if !fixture_interpreter_available(Path::new("/usr/bin/python3")) {
+        return;
     }
     for source in [
         Value::Null,
@@ -3534,6 +3592,9 @@ fn orphan_checks_require_known_identity_and_discard_cross_daemon_evidence() {
 #[cfg(unix)]
 #[test]
 fn orphan_checks_reuse_override_equals_stdin_and_deadline_boundaries() {
+    if !fixture_interpreter_available(Path::new("/usr/bin/python3")) {
+        return;
+    }
     let saved = orphan_snapshot();
     let (output, log) = fake_docker(ORPHAN_DOCKER, |command, compose| {
         let dir = compose.parent().unwrap();
@@ -3652,6 +3713,9 @@ fn offline_desktop_metadata_is_optional_bounded_and_redacted() {
 #[cfg(unix)]
 #[test]
 fn live_desktop_metadata_query_is_minimal_and_precedes_daemon_recheck() {
+    if !fixture_interpreter_available(Path::new("/usr/bin/python3")) {
+        return;
+    }
     let script = r#"#!/usr/bin/python3
 import json, os, pathlib, sys
 args = sys.argv[1:]
@@ -4271,6 +4335,9 @@ elif args[:2] == ['info', '--format']:
 else:
     sys.exit(99)
 "#;
+    if !fixture_interpreter_available(Path::new("/usr/bin/python3")) {
+        return;
+    }
     let (output, calls) = fake_docker(script, |command, compose| {
         let override_file = compose.with_file_name("override #.yaml");
         fs::write(&override_file, "services: {}\n").unwrap();
@@ -4460,6 +4527,9 @@ fn diff_sarif_preserves_changes_exit_policy_and_operand_locations() {
 #[cfg(unix)]
 #[test]
 fn orphan_sarif_preserves_volume_context_and_incomplete_status() {
+    if !fixture_interpreter_available(Path::new("/usr/bin/python3")) {
+        return;
+    }
     for (mode, expected) in [("orphan", 1), ("missing", 2)] {
         let (output, _) = fake_docker(ORPHAN_DOCKER, |command, compose| {
             let report = compose.with_file_name("captured.json");
@@ -4507,6 +4577,9 @@ fn orphan_sarif_preserves_volume_context_and_incomplete_status() {
 #[cfg(unix)]
 #[test]
 fn orphan_sarif_source_retains_the_saved_report_as_related_context() {
+    if !fixture_interpreter_available(Path::new("/usr/bin/python3")) {
+        return;
+    }
     let (output, _) = fake_docker(ORPHAN_DOCKER, |command, compose| {
         let report = compose.with_file_name("captured.json");
         fs::write(&report, serde_json::to_vec(&orphan_snapshot()).unwrap()).unwrap();

@@ -9,6 +9,10 @@ Work from the project root. Use stable Rust with rustfmt and Clippy, and Python 
 for the test runners (tested with Python 3.12; the default suite needs no Python packages).
 The minimum supported Rust version is 1.88.
 
+On Unix, Rust tests with Python fixtures require `/usr/bin/python3`, and the
+process-substitution test requires `bash` on `PATH`. Only the affected tests skip
+when those optional tools are absent; install both to run the full Rust suite.
+
 ```sh
 rustup toolchain install stable --profile minimal --component rustfmt --component clippy
 rustup toolchain install 1.88.0 --profile minimal

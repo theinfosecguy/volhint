@@ -154,7 +154,7 @@ fn oversized_stdin_is_rejected_before_a_report_is_written() {
 #[cfg(unix)]
 #[test]
 fn process_substitution_supplies_both_inputs_without_capture_files() {
-    let output = Command::new("bash")
+    let output = match Command::new("bash")
         .arg("-c")
         .arg("\"$1\" --compose <(cat \"$2\") --images <(cat \"$3\") --json --timeout 2")
         .arg("bash")
@@ -162,7 +162,14 @@ fn process_substitution_supplies_both_inputs_without_capture_files() {
         .arg(fixture("shadowed-compose.json"))
         .arg(fixture("images.json"))
         .output()
-        .unwrap();
+    {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipping process substitution test: bash is not installed");
+            return;
+        }
+        Err(error) => panic!("could not run bash for process substitution: {error}"),
+    };
     assert_eq!(
         output.status.code(),
         Some(1),
