@@ -943,6 +943,83 @@ fn desktop_metadata_keeps_inherited_sources_that_name_the_desktop_path() {
 }
 
 #[test]
+fn inherited_desktop_file_sources_keep_effective_declaration_identity() {
+    for kind in ["secret", "config"] {
+        for shape in ["short", "long", "last-reference", "volume-override"] {
+            let literal = "/host_mnt/Users/fixture/entry";
+            let target = if kind == "secret" && shape == "short" {
+                "/run/secrets/entry"
+            } else {
+                "/entry"
+            };
+            let key = format!("{kind}s");
+            let mut configured = desired();
+            configured[&key] = json!({
+                "entry":{"file":literal},
+                "discarded":{"file":"/host_mnt/Users/fixture/discarded"}
+            });
+            configured["services"]["source"][&key] = match shape {
+                "short" => json!(["entry"]),
+                "last-reference" => json!([
+                    {"source":"discarded","target":target},
+                    {"source":"entry","target":target}
+                ]),
+                _ => json!([{"source":"entry","target":target}]),
+            };
+            if shape == "volume-override" {
+                configured[&key]["entry"]["file"] = json!("/host_mnt/Users/fixture/discarded");
+                configured["services"]["source"]["volumes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"type":"bind","source":literal,"target":target,"read_only":true}));
+            }
+            let mut actual = containers();
+            actual[0]["HostConfig"]["Mounts"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"Type":"bind","Source":literal,"Target":target,"ReadOnly":true}));
+            for container in actual.as_array_mut().unwrap() {
+                container["Mounts"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"Type":"bind","Source":literal,"Destination":target,"RW":false}));
+            }
+            let compose: Compose = serde_json::from_value(configured).unwrap();
+            let images: Vec<Image> = serde_json::from_value(json!([{
+                "Id":"sha256:fixture","RepoTags":["fixture:1"],
+                "Config":{"Volumes":{"/data":{}}}
+            }]))
+            .unwrap();
+            let metadata: volhint::DaemonInfo =
+                serde_json::from_value(json!({"OperatingSystem":"Docker Desktop"})).unwrap();
+            let inspect = |actual: &Value| {
+                let actual: Vec<Container> = serde_json::from_value(actual.clone()).unwrap();
+                volhint::audit_with_daemon_info(&compose, &images, Some(&actual), Some(&metadata))
+            };
+            let report = inspect(&actual);
+            assert_eq!(report.exit_code(), 0, "{kind} {shape}");
+            for service in &report.services {
+                let mount = service.containers[0]
+                    .mounts
+                    .iter()
+                    .find(|mount| mount.target == target)
+                    .unwrap();
+                assert_eq!(mount.source.as_deref(), Some(literal), "{kind} {shape}");
+            }
+            report.validate_snapshot().unwrap();
+            actual[1]["Mounts"][2]["Source"] = json!("/Users/fixture/entry");
+            let changed = inspect(&actual);
+            assert_eq!(changed.exit_code(), 2, "{kind} {shape}");
+            assert!(changed.findings.iter().any(|finding| {
+                finding.code == "VH005"
+                    && finding.service.as_deref() == Some("app")
+                    && finding.target.as_deref() == Some(target)
+            }));
+        }
+    }
+}
+
+#[test]
 fn preflight_tmpfs_source_override_does_not_inherit_hidden_storage() {
     let mut configured = desired();
     configured["services"]["middle"] = json!({"image":"fixture:1",

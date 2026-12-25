@@ -1,6 +1,6 @@
 use crate::{
     Compose, Container, Mount, Report, actual_bind_sources, actual_origins, actual_subpaths,
-    limits, normalize_actual_bind_source, normalize_path, volume_name,
+    limits, normalize_actual_bind_source, normalize_path,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -80,7 +80,7 @@ pub(super) struct Inheritance<'a> {
     configured_visiting: BTreeSet<&'a str>,
     desktop: bool,
     by_service: &'a BTreeMap<&'a str, Vec<&'a Container>>,
-    service_by_container: BTreeMap<usize, &'a crate::Service>,
+    service_by_container: BTreeMap<usize, (&'a str, &'a crate::Service)>,
     identities: BTreeMap<&'a str, Option<&'a Container>>,
     cache: BTreeMap<usize, Resolution>,
     visiting: BTreeSet<usize>,
@@ -124,7 +124,7 @@ impl<'a> Inheritance<'a> {
             .flat_map(|(name, containers)| {
                 containers
                     .iter()
-                    .map(|container| (key(container), &compose.services[*name]))
+                    .map(|container| (key(container), (*name, &compose.services[*name])))
             })
             .collect();
         Self {
@@ -392,22 +392,34 @@ impl<'a> Inheritance<'a> {
         let bind_sources = actual_bind_sources(container);
         let mut named_sources = BTreeMap::new();
         let mut configured_binds = BTreeMap::new();
-        if let Some(service) = self.service_by_container.get(&key(container)).copied() {
-            for mount in &service.volumes {
-                self.step(report)?;
-                if mount.kind == "bind"
-                    && let Some(source) = mount.source.as_deref()
-                    && let Ok(target) = normalize_path(&mount.target)
-                {
-                    configured_binds.insert(target, source);
+        if let Some((name, service)) = self.service_by_container.get(&key(container)).copied() {
+            // Charge declarations before expanding shared file definitions for each container.
+            for count in [
+                service.volumes.len(),
+                service.tmpfs.len(),
+                service.secrets.len(),
+                service.configs.len(),
+            ] {
+                for _ in 0..count {
+                    self.step(report)?;
                 }
-                if mount.kind == "volume"
-                    && let Some(source) = mount
-                        .source
-                        .as_deref()
-                        .and_then(|source| volume_name(self.compose, source))
+            }
+            let mut proof = crate::new_report(None, false);
+            let (configured, _, _, _) =
+                crate::configured_mounts(self.compose, name, service, &mut proof);
+            if proof.limited {
+                report.limit();
+                return Err("Inheritance evidence resource limit reached.");
+            }
+            for mount in configured {
+                if mount.kind == "bind"
+                    && let Some(source) = mount.source
                 {
-                    named_sources.insert(normalize_path(&mount.target)?, source);
+                    configured_binds.insert(mount.target, source);
+                } else if mount.kind == "volume"
+                    && let Some(source) = mount.resolved_source
+                {
+                    named_sources.insert(mount.target, source);
                 }
             }
         }
@@ -441,7 +453,7 @@ impl<'a> Inheritance<'a> {
                     }),
                     configured_binds
                         .get(&target)
-                        .copied()
+                        .map(String::as_str)
                         .or_else(|| parent.and_then(|parent| parent.mount.source.as_deref())),
                     self.desktop,
                 )?),
