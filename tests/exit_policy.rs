@@ -62,7 +62,7 @@ fn opt_in_distinguishes_emitted_incomplete_reports_without_changing_output() {
                 "--compose",
                 compose,
                 "--images",
-                image_path,
+                images,
                 "--json",
                 "--baseline",
                 baseline.to_str().unwrap(),
@@ -74,9 +74,9 @@ fn opt_in_distinguishes_emitted_incomplete_reports_without_changing_output() {
             assert!(!report["findings"].as_array().unwrap().is_empty());
             let mixed = run(&[
                 "--compose",
-                compose,
-                "--images",
                 missing,
+                "--images",
+                images,
                 "--json",
                 "--baseline",
                 baseline.to_str().unwrap(),
