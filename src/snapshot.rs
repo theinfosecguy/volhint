@@ -72,6 +72,11 @@ impl Report {
                 if self.complete && !matches!(mount.kind.as_str(), "bind" | "volume" | "tmpfs") {
                     return Err("Complete snapshot contains unsupported mount evidence.".to_owned());
                 }
+                if mount.declaration.as_ref().is_some_and(|declaration| {
+                    !declaration.valid() || mount.kind != "bind" || !mount.read_only
+                }) {
+                    return Err("Snapshot contains invalid secret or config evidence.".to_owned());
+                }
             }
             if !self.actual_mounts_requested && !service.containers.is_empty() {
                 return Err("Snapshot contains unrequested deployed evidence.".to_owned());

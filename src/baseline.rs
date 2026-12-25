@@ -1,4 +1,4 @@
-use crate::{Report, ServiceReport, normalize_path};
+use crate::{FileDeclaration, Report, ServiceReport, normalize_path};
 use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,6 +42,8 @@ struct ConfiguredMount {
     resolved_source: Option<String>,
     target: String,
     read_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    declaration: Option<FileDeclaration>,
 }
 
 #[derive(Clone, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -433,6 +435,7 @@ impl ServiceContext {
                 resolved_source: mount.resolved_source.clone(),
                 target: mount.target.clone(),
                 read_only: mount.read_only,
+                declaration: mount.declaration.clone(),
             })
             .collect();
         configured_mounts.sort();
@@ -531,6 +534,11 @@ impl ConfiguredMount {
         self.read_only
             .ok_or("Configured read-only evidence is missing.")?;
         source(&self.kind, self.source.as_deref())?;
+        if self.declaration.as_ref().is_some_and(|declaration| {
+            !declaration.valid() || self.kind != "bind" || self.read_only != Some(true)
+        }) {
+            return Err("Invalid baseline secret or config evidence.");
+        }
         if self.kind == "volume" && self.source.is_some() {
             if self
                 .resolved_source

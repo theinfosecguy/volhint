@@ -166,6 +166,10 @@ named engine volumes, deployed `containers[].image`, and configured/observed
 evidence: comparisons exit 2 and baselines cannot approve them. Omitted modes in
 Compose input retain Compose's read-write default.
 
+File-backed Compose secrets and configs appear as read-only configured bind
+mounts, with optional `declaration` containing their `kind` (`secret` or `config`)
+and Compose `source` key. Snapshots, comparisons and baselines retain that identity.
+
 `volhint diff BEFORE.json AFTER.json [--json]` compares saved reports. Exit 1
 means changes and exit 2 means invalid or incomparable evidence.
 `volhint baseline REPORT.json` emits a versioned reviewed-warning baseline.
@@ -191,9 +195,13 @@ retaining all findings. Incomplete evidence still exits 2. See the
   is reported as unknown.
 - Duplicate observed mount targets, including equivalent normalized paths, make
   the report incomplete because the supplied evidence is ambiguous.
-- Additional observed mounts outside Compose `volumes` and image declarations
-  are reported as unassessed. Compose configs/secrets can legitimately generate
-  these mounts; Volhint does not interpret them.
+- File-backed Compose secrets and configs are compared by source path, target
+  and read-only mode. Linux defaults are `/run/secrets/<source>` for secrets and
+  `/<source>` for configs; relative custom targets use the same directories.
+  File contents, ownership and file permission bits are not inspected. External,
+  environment, content and driver definitions remain unknown because their
+  physical source cannot be established. Additional undeclared mounts remain
+  unassessed, including mounts under `/run/secrets`.
 - A volume's name shape never determines its origin. Actual `HostConfig` and
   `Config.Volumes` evidence distinguish anonymous storage from an explicit or
   reused volume. Named-volume classification requires the observed engine name

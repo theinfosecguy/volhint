@@ -41,7 +41,8 @@ def canonical_report(report):
 
 def service_storage(service):
     configured = tuple(sorted(
-        (m['target'], m['type'], m.get('source') or None, m.get('resolved_source'), m['read_only'])
+        (m['target'], m['type'], m.get('source') or None, m.get('resolved_source'), m['read_only'],
+         tuple(sorted(m.get('declaration', {}).items())))
         for m in service['configured_mounts']))
     observed = tuple(sorted({
         (c['image'], tuple(sorted(

@@ -77,6 +77,18 @@ class WorkflowOracleUnitTests(unittest.TestCase):
         self.assertEqual(runner.expected_comparison(before, after), {
             'schema_version': 1, 'complete': True, 'changes': expected, 'uncertainties': []})
 
+    def test_unit_declared_file_identity_requires_review(self):
+        before = workflow_report()
+        before['services'][0]['configured_mounts'].append({
+            'type': 'bind', 'source': '/host/token', 'target': '/run/secrets/token',
+            'read_only': True, 'declaration': {'kind': 'secret', 'source': 'token'}})
+        after = json.loads(json.dumps(before))
+        after['services'][0]['configured_mounts'][1]['declaration']['source'] = 'renamed'
+        self.assertEqual(runner.expected_baseline_summary(before, after), {
+            'existing_warnings': 1, 'new_warnings': 1, 'stale_warnings': 1})
+        with self.assertRaises(AssertionError):
+            runner.expected_comparison(before, after)
+
     def test_unit_changed_source_or_expected_metadata_requires_review(self):
         before = workflow_report()
         for field, value in [('read_only', True),

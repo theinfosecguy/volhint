@@ -128,8 +128,12 @@ fn configured(mount: &Mount, comparison: &mut Comparison) -> Value {
     {
         comparison.uncertain("A configured named volume engine name is missing.");
     }
-    json!({"type":mount.kind,"source":source(&mount.kind, &mount.source, comparison),
-        "resolved_source":mount.resolved_source,"read_only":mount.read_only})
+    let mut value = json!({"type":mount.kind,"source":source(&mount.kind, &mount.source, comparison),
+        "resolved_source":mount.resolved_source,"read_only":mount.read_only});
+    if let Some(declaration) = &mount.declaration {
+        value["declaration"] = json!(declaration);
+    }
+    value
 }
 
 fn service_state(service: &ServiceReport, comparison: &mut Comparison) -> Value {
