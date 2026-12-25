@@ -1,6 +1,6 @@
 [package]
 name = "volhint"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Read-only Docker Compose storage audit against image declarations and deployed mounts"
@@ -8,6 +8,7 @@ license = "MIT"
 readme = "README.md"
 categories = ["command-line-utilities"]
 repository = "https://github.com/theinfosecguy/volhint"
+keywords = ["docker", "compose", "storage", "volumes", "cli"]
 
 [dependencies]
 ctrlc = { version = "3.5.4", features = ["termination"] }
