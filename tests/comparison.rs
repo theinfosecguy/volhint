@@ -311,6 +311,41 @@ fn missing_expected_metadata_is_uncertainty_instead_of_an_upgrade_change() {
 }
 
 #[test]
+fn changed_image_references_preserve_the_available_inspected_identity() {
+    let current = offline_audit("sha256:known", "known_data");
+    for missing in [Value::Null, json!("")] {
+        let mut older = serde_json::to_value(&current).unwrap();
+        older["services"][0]["image_id"] = missing.clone();
+        let older_report = report(older.clone());
+        for (before, after) in [(&older_report, &current), (&current, &older_report)] {
+            let result = compare(before, after).unwrap();
+            assert_eq!(result.exit_code(), 2);
+            assert!(result.changes.is_empty());
+        }
+        older["services"][0]["image"] = json!("fixture:2");
+        let changed = report(older);
+        for (before, after, known_side, unknown_side) in [
+            (&current, &changed, "before", "after"),
+            (&changed, &current, "after", "before"),
+        ] {
+            let result = compare(before, after).unwrap();
+            assert_eq!(result.exit_code(), 2);
+            assert_eq!(result.changes.len(), 1);
+            assert_eq!(result.changes[0].area, "service");
+            let change = serde_json::to_value(&result.changes[0]).unwrap();
+            assert_eq!(change[known_side]["image_id"], "sha256:known");
+            assert_eq!(change[unknown_side]["image_id"], missing);
+            assert!(
+                result
+                    .uncertainties
+                    .iter()
+                    .any(|reason| reason.contains("image identity"))
+            );
+        }
+    }
+}
+
+#[test]
 fn duplicate_inputs_fail_without_exposing_names_and_escaped_values_round_trip() {
     let before = report(snapshot());
     let mut after = snapshot();
