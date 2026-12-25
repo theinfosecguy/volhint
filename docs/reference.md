@@ -193,7 +193,9 @@ retaining all findings. Incomplete evidence still exits 2. See the
 checks only proven anonymous volume names captured in a saved live report, using
 matching project and daemon metadata. It runs `docker volume inspect -- NAME`
 and `docker ps --all --quiet --filter volume=NAME`; the attachment query includes
-stopped containers and other projects. No deletion commands are run. Exit 0 means
+stopped containers and other projects. If inspection fails, a successful
+`docker volume ls --quiet --filter name=NAME` inventory must establish that the
+exact name is absent before it is treated as deleted. No deletion commands are run. Exit 0 means
 no orphan among captured candidates, 1 means an existing unattached candidate,
 and 2 means unknown or failed evidence. See the [lineage workflow](workflows.md#check-captured-anonymous-volumes-after-replacement).
 
@@ -210,7 +212,11 @@ and 2 means unknown or failed evidence. See the [lineage workflow](workflows.md#
   UNC paths. Drive letters and separators are normalized; UNC names retain their case.
   Drive-relative paths, device namespaces, dot navigation and trailing dot/space
   components are unsupported. Forward-slash-led paths retain Linux semantics.
-  Docker Desktop path rewrites and symlink equivalence still require manual review.
+  Docker Desktop's `/private` to `/host_mnt/private` and Windows drive to
+  `/run/desktop/mnt/host/<drive>` rewrites are recognized only when the inspected
+  bind declaration or proved inheritance establishes the matching host source.
+  Reports retain that canonical host path. Other rewrites, missing declaration
+  evidence and symlink equivalence require manual review.
 - Only bind, volume, and tmpfs mounts are assessed. Named volume subpaths are
   compared using relative paths and inspected `HostConfig.Mounts.VolumeOptions`;
   missing deployed options remain unknown. `volumes_from` uses supplied source

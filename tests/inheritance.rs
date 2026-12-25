@@ -164,6 +164,28 @@ fn inherited_anonymous_review_requires_matching_sources_modes_subpaths_and_refer
 }
 
 #[test]
+fn desktop_bind_aliases_follow_proved_inheritance_links() {
+    for (source, observed) in [
+        ("/private/project/child", "/host_mnt/private/project/child"),
+        (r"C:\work\child", "/run/desktop/mnt/host/c/work/child"),
+    ] {
+        let mut configured = desired();
+        configured["services"]["source"]["volumes"][1]["source"] = json!(source);
+        let mut actual = containers();
+        actual[0]["HostConfig"]["Binds"] = json!([format!("{source}:/bind:rw")]);
+        for container in actual.as_array_mut().unwrap() {
+            container["Mounts"][1]["Source"] = json!(observed);
+        }
+        let report = inspect(configured, Some(actual));
+        assert_eq!(report.exit_code(), 0, "{source}");
+        assert_eq!(
+            app(&report).containers[0].mounts[1].source.as_deref(),
+            Some(volhint::normalize_bind_source(source).unwrap().as_str())
+        );
+    }
+}
+
+#[test]
 fn service_inheritance_covers_exact_image_volumes_and_bind_mounts() {
     let report = inspect(desired(), Some(containers()));
     assert_eq!(

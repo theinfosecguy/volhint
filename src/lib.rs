@@ -521,6 +521,74 @@ fn volume_name(compose: &Compose, source: &str) -> Option<String> {
     })
 }
 
+fn bind_parts(bind: &str) -> (Option<&str>, &str) {
+    // The last Linux target separator follows any Windows drive colon.
+    let (source, target) = bind.rfind(":/").map_or((None, bind), |separator| {
+        (Some(&bind[..separator]), &bind[separator + 1..])
+    });
+    (source, target.split(':').next().unwrap_or(target))
+}
+
+fn actual_bind_sources(container: &Container) -> BTreeMap<String, Option<&str>> {
+    let mut sources = BTreeMap::new();
+    let Some(host) = &container.host_config else {
+        return sources;
+    };
+    let mounts = host
+        .mounts
+        .iter()
+        .flatten()
+        .filter(|mount| mount.kind.as_deref() == Some("bind"))
+        .map(|mount| (mount.target.as_str(), mount.source.as_deref()));
+    let binds = host.binds.iter().flatten().map(|bind| {
+        let (source, target) = bind_parts(bind);
+        (target, source)
+    });
+    for (target, source) in mounts.chain(binds) {
+        if let Ok(target) = normalize_path(target) {
+            sources
+                .entry(target)
+                .and_modify(|previous| {
+                    if *previous != source {
+                        *previous = None;
+                    }
+                })
+                .or_insert(source);
+        }
+    }
+    sources
+}
+
+fn normalize_actual_bind_source(
+    path: &str,
+    declared: Option<&str>,
+) -> Result<String, &'static str> {
+    let observed = normalize_bind_source(path)?;
+    let Some(declared) = declared.and_then(|source| normalize_bind_source(source).ok()) else {
+        return Ok(observed);
+    };
+    let mac_alias = (declared == "/private" || declared.starts_with("/private/"))
+        && observed.strip_prefix("/host_mnt") == Some(declared.as_str());
+    let windows_alias = declared.as_bytes().get(1) == Some(&b':')
+        && declared
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+        && observed
+            .strip_prefix("/run/desktop/mnt/host/")
+            .is_some_and(|host| {
+                host.as_bytes()
+                    .first()
+                    .is_some_and(|drive| drive.eq_ignore_ascii_case(&declared.as_bytes()[0]))
+                    && host.get(1..) == Some(declared[2..].trim_end_matches('/'))
+            });
+    Ok(if mac_alias || windows_alias {
+        declared
+    } else {
+        observed
+    })
+}
+
 fn actual_origins(container: &Container) -> BTreeMap<String, &'static str> {
     let mut origins = BTreeMap::new();
     let Some(host) = &container.host_config else {
@@ -536,21 +604,12 @@ fn actual_origins(container: &Container) -> BTreeMap<String, &'static str> {
         });
     }
     for bind in host.binds.iter().flatten() {
-        // The drive colon belongs to the host source, not the Linux target separator.
-        let bind = if bind.as_bytes().get(1) == Some(&b':')
-            && bind.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-        {
-            &bind[2..]
+        let (source, target) = bind_parts(bind);
+        let origin = if source.is_some() {
+            "explicit_or_reused_volume"
         } else {
-            bind.as_str()
+            "anonymous_volume"
         };
-        let mut fields = bind.split(':');
-        let source = fields.next().unwrap_or_default();
-        let (target, origin) = fields
-            .next()
-            .map_or((source, "anonymous_volume"), |target| {
-                (target, "explicit_or_reused_volume")
-            });
         origins.entry(target.to_owned()).or_insert(origin);
     }
     let mut normalized = BTreeMap::new();
@@ -1037,6 +1096,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 break;
             }
             let mut subpaths = actual_subpaths(container);
+            let bind_sources = actual_bind_sources(container);
             let has_inherited = container
                 .host_config
                 .as_ref()
@@ -1059,6 +1119,15 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 }
             } else {
                 None
+            };
+            let bind_source = |target: &str| {
+                bind_sources.get(target).copied().unwrap_or_else(|| {
+                    actual_inherited
+                        .as_ref()
+                        .and_then(|mounts| mounts.get(target))
+                        .filter(|inherited| inherited.mount.kind == "bind")
+                        .and_then(|inherited| inherited.mount.source.as_deref())
+                })
             };
             if !inheritance_unknown && (!expected_links.is_empty() || has_inherited) {
                 match inheritance.links(container, &mut report) {
@@ -1314,7 +1383,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                     source: if actual.kind == "volume" {
                         actual.name.clone()
                     } else if actual.kind == "bind" {
-                        match actual.source.as_deref().map(normalize_bind_source) {
+                        match actual.source.as_deref().map(|source| normalize_actual_bind_source(source, bind_source(&target))) {
                             Some(Ok(source)) => Some(source),
                             _ => {
                                 report.finding("CSA007", "unknown", Some(name), Some(container_name), Some(&actual.destination),
@@ -1358,11 +1427,9 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 };
                 let mut mismatch = actual.kind != configured.kind;
                 if configured.kind == "bind" {
-                    mismatch |= actual
-                        .source
-                        .as_deref()
-                        .and_then(|p| normalize_bind_source(p).ok())
-                        != configured.source;
+                    mismatch |= actual.source.as_deref().and_then(|p| {
+                        normalize_actual_bind_source(p, bind_source(&configured.target)).ok()
+                    }) != configured.source;
                 } else if configured.kind == "volume"
                     && actual.kind == "volume"
                     && configured.source.as_ref().is_some_and(|s| !s.is_empty())

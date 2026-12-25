@@ -1,6 +1,6 @@
 use crate::{
-    Compose, Container, Mount, Report, actual_origins, actual_subpaths, limits,
-    normalize_bind_source, normalize_path, volume_name,
+    Compose, Container, Mount, Report, actual_bind_sources, actual_origins, actual_subpaths,
+    limits, normalize_actual_bind_source, normalize_path, volume_name,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -263,6 +263,7 @@ impl<'a> Inheritance<'a> {
             direct.insert(target, origin);
         }
         let subpaths = actual_subpaths(container);
+        let bind_sources = actual_bind_sources(container);
         let mut named_sources = BTreeMap::new();
         if let Some(service) = self.service_by_container.get(&key(container)).copied() {
             for mount in &service.volumes {
@@ -293,12 +294,18 @@ impl<'a> Inheritance<'a> {
         for actual in actual {
             self.step(report)?;
             let target = normalize_path(&actual.destination)?;
+            let parent = inherited
+                .get(&target)
+                .filter(|_| !direct.contains_key(&target));
             let source = match actual.kind.as_str() {
-                "bind" => Some(normalize_bind_source(
+                "bind" => Some(normalize_actual_bind_source(
                     actual
                         .source
                         .as_deref()
                         .ok_or("An inherited bind source is missing.")?,
+                    bind_sources.get(&target).copied().unwrap_or_else(|| {
+                        parent.and_then(|parent| parent.mount.source.as_deref())
+                    }),
                 )?),
                 "volume" => Some(
                     actual
@@ -312,9 +319,6 @@ impl<'a> Inheritance<'a> {
             let read_only = !actual
                 .rw
                 .ok_or("An inherited mount access mode is missing.")?;
-            let parent = inherited
-                .get(&target)
-                .filter(|_| !direct.contains_key(&target));
             let subpath = match subpaths.get(&target) {
                 Some(Ok(path)) => (!path.is_empty()).then(|| path.clone()),
                 Some(Err(reason)) => return Err(reason),

@@ -17,6 +17,138 @@ fn container(mounts: Value, host: Value) -> Value {
 }
 
 #[test]
+fn desktop_bind_aliases_require_matching_declared_source_evidence() {
+    for (source, observed) in [
+        ("/private/project/entry", "/host_mnt/private/project/entry"),
+        (r"C:\work\entry", "/run/desktop/mnt/host/c/work/entry"),
+        (r"C:\work\entry", "/run/desktop/mnt/host/C/work/entry"),
+    ] {
+        for kind in ["secret", "config", "bind"] {
+            let mut desired = compose(json!([{"type":"volume","target":"/warning"}]));
+            if kind == "bind" {
+                desired["services"]["db"]["volumes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(
+                        json!({"type":"bind","source":source,"target":"/data/db","read_only":true,
+                        "bind":{"create_host_path":false}}),
+                    );
+            } else {
+                let key = format!("{kind}s");
+                desired["services"]["db"][&key] = json!([{"source":"entry","target":"/data/db"}]);
+                desired[&key] = json!({"entry":{"file":source}});
+            }
+            let actual = container(
+                json!([
+                    {"Type":"bind","Source":observed,"Destination":"/data/db","RW":false},
+                    {"Type":"volume","Name":"warning-cache","Destination":"/warning","RW":true}
+                ]),
+                json!({"Mounts":[
+                    {"Type":"bind","Source":source,"Target":"/data/db","ReadOnly":true},
+                    {"Type":"volume","Target":"/warning"}
+                ]}),
+            );
+            let report = inspect(desired.clone(), Some(actual.clone()));
+            assert!(report.complete, "{kind} {source}");
+            assert_eq!(report.findings.len(), 1, "{kind} {source}");
+            assert_eq!(report.findings[0].code, "CSA003");
+            assert_eq!(
+                report.services[0].containers[0].mounts[0].source.as_deref(),
+                Some(volhint::normalize_bind_source(source).unwrap().as_str())
+            );
+            let mut exact = actual.clone();
+            exact[0]["Mounts"][0]["Source"] = json!(source);
+            let exact = inspect(desired.clone(), Some(exact));
+            assert_eq!(
+                volhint::compare::compare(&report, &exact)
+                    .unwrap()
+                    .exit_code(),
+                0
+            );
+            let summary = volhint::baseline::Baseline::from_report(&report)
+                .unwrap()
+                .apply(&exact)
+                .unwrap();
+            assert_eq!(summary.existing_warnings, 1);
+            assert_eq!(summary.new_warnings, 0);
+            let mut short = actual.clone();
+            short[0]["HostConfig"]["Mounts"]
+                .as_array_mut()
+                .unwrap()
+                .remove(0);
+            short[0]["HostConfig"]["Binds"] = json!([format!("{source}:/data/db:ro")]);
+            assert_eq!(inspect(desired.clone(), Some(short)).findings.len(), 1);
+            for change in ["source", "mode", "missing", "conflicting"] {
+                let mut changed = actual.clone();
+                match change {
+                    "source" => {
+                        changed[0]["Mounts"][0]["Source"] = json!(format!("{observed}-different"))
+                    }
+                    "mode" => changed[0]["Mounts"][0]["RW"] = json!(true),
+                    "missing" => {
+                        changed[0]["HostConfig"]["Mounts"]
+                            .as_array_mut()
+                            .unwrap()
+                            .remove(0);
+                    }
+                    "conflicting" => {
+                        changed[0]["HostConfig"]["Binds"] = json!(["/other:/data/db:ro"])
+                    }
+                    _ => unreachable!(),
+                }
+                let changed = inspect(desired.clone(), Some(changed));
+                assert!(
+                    changed
+                        .findings
+                        .iter()
+                        .any(|finding| finding.code == "CSA005"),
+                    "{kind} {source} {change}"
+                );
+            }
+        }
+    }
+    let report = inspect(
+        compose(json!([{"type":"bind","source":"/host_mnt/private/entry",
+        "target":"/data/db","read_only":true}])),
+        Some(container(
+            json!([{"Type":"bind","Source":"/private/entry","Destination":"/data/db","RW":false}]),
+            json!({"Mounts":[{"Type":"bind","Source":"/host_mnt/private/entry","Target":"/data/db"}]}),
+        )),
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|finding| finding.code == "CSA005")
+    );
+}
+
+#[test]
+fn one_letter_volume_sources_are_not_windows_drive_prefixes() {
+    for (bind, source, classification) in [
+        ("x:/data/db", "x", "explicit_or_reused_volume"),
+        ("d:/data/db:ro", "d", "explicit_or_reused_volume"),
+        ("data:/data/db:ro", "data", "explicit_or_reused_volume"),
+        ("1:/data/db", "1", "explicit_or_reused_volume"),
+        ("/data/db", "anonymous", "anonymous_volume"),
+        ("/data/db:ro", "anonymous", "anonymous_volume"),
+    ] {
+        let report = inspect(
+            compose(json!([])),
+            Some(container(
+                json!([{"Type":"volume","Name":source,"Destination":"/data/db","RW":!bind.ends_with(":ro")}]),
+                json!({"Binds":[bind]}),
+            )),
+        );
+        assert!(report.complete, "{bind}");
+        assert_eq!(
+            report.services[0].containers[0].mounts[0].classification, classification,
+            "{bind}"
+        );
+    }
+}
+
+#[test]
 fn deployed_findings_identify_only_the_affected_replica() {
     let desired = compose(json!([{"type":"volume","source":"db","target":"/data/db"}]));
     let regular = container(
