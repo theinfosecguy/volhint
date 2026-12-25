@@ -70,6 +70,10 @@ class WorkflowOracleUnitTests(unittest.TestCase):
             with self.subTest(field=field):
                 after = json.loads(json.dumps(before))
                 after['services'][0]['containers'][0]['mounts'][0][field] = value
+                if field == 'target':
+                    after['complete'] = False
+                    after['findings'].append({'service': 'anonymous', 'code': 'CSA006',
+                        'level': 'unknown', 'target': '/data/db', 'message': 'Expected mount absent'})
                 self.assertEqual(runner.expected_baseline_summary(before, after), {
                     'existing_warnings': 1, 'new_warnings': 1, 'stale_warnings': 1})
                 self.assertTrue(runner.expected_comparison(before, after)['changes'])
@@ -96,7 +100,21 @@ class WorkflowOracleUnitTests(unittest.TestCase):
             service['containers'] = []
         self.assertEqual(runner.expected_baseline_summary(before, after)['existing_warnings'], 2)
         after['complete'] = False
-        self.assertEqual(runner.expected_baseline_summary(before, after)['existing_warnings'], 0)
+        self.assertEqual(runner.expected_baseline_summary(before, after)['existing_warnings'], 2)
+
+    def test_unit_unrelated_mount_and_unknown_service_preserve_reviews(self):
+        before = workflow_report()
+        after = json.loads(json.dumps(before))
+        after['services'][0]['configured_mounts'].append({
+            'type': 'bind', 'source': '/host/logs', 'target': '/logs', 'read_only': False})
+        after['complete'] = False
+        after['findings'].append({'service': 'aux', 'code': 'CSA004', 'level': 'unknown',
+                                  'target': None, 'message': 'Missing auxiliary image'})
+        self.assertEqual(runner.expected_baseline_summary(before, after), {
+            'existing_warnings': 2, 'new_warnings': 0, 'stale_warnings': 0})
+        after['findings'][-1]['service'] = 'anonymous'
+        self.assertEqual(runner.expected_baseline_summary(before, after), {
+            'existing_warnings': 1, 'new_warnings': 1, 'stale_warnings': 1})
 
     def test_unit_named_bind_and_image_mismatch_drift_requires_review(self):
         before = workflow_report()
@@ -202,7 +220,10 @@ class LifecycleTests(unittest.TestCase):
         runner.write_json(directory / 'audit-live.json', current)
         self.experiment.audit_env = {'UNIT': 'fixture'}
         summary = {'existing_warnings': 2, 'new_warnings': 0, 'stale_warnings': 0}
-        outputs = [({}, 0), (dict(current, baseline_summary=summary), 0),
+        reviewed = json.loads(json.dumps(current))
+        for finding in reviewed['findings']:
+            finding['baseline_status'] = 'reviewed'
+        outputs = [({}, 0), (dict(reviewed, baseline_summary=summary), 0),
                    (runner.expected_comparison(previous, current), 1)]
 
         def command_result(command, **kwargs):

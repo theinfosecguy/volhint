@@ -25,6 +25,8 @@ def write_json(path, value):
 
 def canonical_report(report):
     value = json.loads(json.dumps(report))
+    for finding in value['findings']:
+        finding.pop('baseline_status', None)
     for service in value['services']:
         service['containers'].sort(key=lambda c: c['id'])
         for container in service['containers']:
@@ -44,12 +46,16 @@ def service_storage(service):
             configured, observed)
 
 
-def review_context(service):
+def review_context(service, code, target):
+    covers = lambda path: target == path or target.startswith(path.rstrip('/') + '/')
     configured = {m['target']: m for m in service['configured_mounts']}
+    parent = max((path for path in configured if covers(path)), key=len, default=None)
+    relevant = {target, parent} if code in ('CSA001', 'CSA002') else {target}
     drift = set()
     for container in service['containers']:
-        changed_mounts = []
         for mount in container['mounts']:
+            if mount['target'] not in relevant:
+                continue
             desired = configured.get(mount['target'])
             anonymous = mount['kind'] == 'volume' and mount['classification'] in (
                 'anonymous_volume', 'explicit_or_reused_volume')
@@ -64,12 +70,10 @@ def review_context(service):
             else:
                 same = anonymous and mount['target'] in service['image_volumes'] and not mount['read_only']
             if not same:
-                changed_mounts.append((mount['target'], mount['kind'], mount.get('source') or None,
-                                       mount['classification'], mount['read_only']))
-        if changed_mounts:
-            drift.add(tuple(sorted(changed_mounts)))
-    return (service['image'], tuple(sorted(service['image_volumes'])),
-            service_storage(service)[3], tuple(sorted(drift)))
+                source = None if mount['kind'] == 'volume' and mount['classification'] == 'anonymous_volume' else mount.get('source') or None
+                drift.add((mount['target'], mount['kind'], source, mount['classification'], mount['read_only']))
+    return (service['image'], target in service['image_volumes'],
+            tuple(m for m in service_storage(service)[3] if m[0] == parent), tuple(sorted(drift)))
 
 
 def expected_baseline_summary(before, after):
@@ -79,16 +83,24 @@ def expected_baseline_summary(before, after):
                                       for f in report['findings'] if f['level'] == 'warning')
     previous, present = warnings(before), warnings(after)
     existing = 0
-    if before['complete'] and after['complete']:
-        reviewed = {name: review_context(s) for name, s in left.items()}
+    if before['complete']:
         for key, count in present.items():
             name, code, target = key
-            if name not in left or reviewed[name] != review_context(right[name]):
+            if (name not in left or name not in right
+                    or before.get('project_name') is not None and before['project_name'] != after.get('project_name')):
                 continue
-            if code == 'CSA005' and target is None:
-                identities = lambda s: (s['image_id'], frozenset(c['image'] for c in s['containers']))
+            uncertain = [f for f in after['findings'] if f['level'] == 'unknown'
+                         and f.get('service') in (None, name)]
+            if any(f.get('target') is None or target is not None
+                   and (target == f['target'] or target.startswith(f['target'].rstrip('/') + '/'))
+                   for f in uncertain):
+                continue
+            if target is None:
+                identities = lambda s: (s['image'], s['image_id'], frozenset(c['image'] for c in s['containers']))
                 if identities(left[name]) != identities(right[name]):
                     continue
+            elif review_context(left[name], code, target) != review_context(right[name], code, target):
+                continue
             existing += min(count, previous[key])
     return {'existing_warnings': existing, 'new_warnings': sum(present.values()) - existing,
             'stale_warnings': sum(previous.values()) - existing}
@@ -287,6 +299,8 @@ class Experiment:
             value = json.loads(result.stdout)
             if mode == 'audit-baseline':
                 assert value.pop('baseline_summary') == summary, f'{directory.name}: baseline summary'
+                markers = Counter(f['baseline_status'] for f in value['findings'] if f['level'] == 'warning')
+                assert markers['reviewed'] == summary['existing_warnings'] and markers['new'] == summary['new_warnings']
                 assert canonical_report(value) == canonical_report(report), f'{directory.name}: baseline changed findings or evidence'
             elif mode == 'diff':
                 assert value == comparison, f'{directory.name}: incorrect diff evidence: {value}'
