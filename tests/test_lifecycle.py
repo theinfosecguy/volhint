@@ -105,6 +105,57 @@ class WorkflowOracleUnitTests(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 runner.expected_comparison(before, after)
 
+    def test_unit_configured_subpath_and_inheritance_changes_require_review(self):
+        before = workflow_report()
+        before['services'][0]['configured_mounts'][0].update(
+            source='data', resolved_source='fixture_data', volume={'subpath': 'one'})
+        before['services'][0]['containers'][0]['mounts'][0]['subpath'] = 'one'
+        before['services'][0]['volumes_from'] = ['source:ro', 'other:rw']
+        for field in ['configured_subpath', 'volumes_from', 'inheritance_order']:
+            with self.subTest(field=field):
+                after = json.loads(json.dumps(before))
+                service = after['services'][0]
+                if field == 'configured_subpath':
+                    service['configured_mounts'][0]['volume']['subpath'] = 'two'
+                elif field == 'volumes_from':
+                    service['volumes_from'] = ['source:rw', 'other:rw']
+                else:
+                    service['volumes_from'].reverse()
+                self.assertEqual(runner.expected_baseline_summary(before, after), {
+                    'existing_warnings': 1, 'new_warnings': 1, 'stale_warnings': 1})
+                with self.assertRaises(AssertionError):
+                    runner.expected_comparison(before, after)
+
+    def test_unit_known_observed_subpath_changes_create_diff_and_new_warning(self):
+        for previous in ['', 'one']:
+            with self.subTest(previous=previous):
+                before = workflow_report()
+                before['services'][0]['containers'][0]['mounts'][0]['subpath'] = previous
+                after = json.loads(json.dumps(before))
+                after['services'][0]['containers'][0]['mounts'][0]['subpath'] = 'two'
+                self.assertEqual(runner.expected_baseline_summary(before, after), {
+                    'existing_warnings': 1, 'new_warnings': 1, 'stale_warnings': 1})
+                old = {'type': 'volume', 'source': 'anonymous-volume',
+                       'classification': 'anonymous_volume', 'read_only': False}
+                if previous:
+                    old['subpath'] = previous
+                self.assertEqual(runner.expected_comparison(before, after), {
+                    'schema_version': 1, 'complete': True, 'uncertainties': [], 'changes': [{
+                        'kind': 'changed', 'area': 'observed_mount', 'service': 'anonymous',
+                        'container': '/fixture-anonymous-1', 'target': '/data/db',
+                        'before': old, 'after': dict(old, subpath='two'),
+                    }]})
+
+    def test_unit_missing_and_empty_subpaths_preserve_root_context(self):
+        before = workflow_report()
+        after = json.loads(json.dumps(before))
+        after['services'][0]['containers'][0]['mounts'][0]['subpath'] = ''
+        self.assertEqual(runner.expected_baseline_summary(before, after)['existing_warnings'], 2)
+        self.assertEqual(runner.expected_comparison(before, after)['changes'], [])
+        after['services'][0]['containers'][0]['mounts'][0]['subpath'] = 'one'
+        with self.assertRaisesRegex(AssertionError, 'subpath evidence is missing'):
+            runner.expected_comparison(before, after)
+
     def test_unit_changed_source_or_expected_metadata_requires_review(self):
         before = workflow_report()
         for field, value in [('read_only', True),
@@ -193,6 +244,32 @@ class WorkflowOracleUnitTests(unittest.TestCase):
         after = json.loads(json.dumps(before))
         after['services'][0]['containers'][0]['image'] = 'sha256:new-drift'
         self.assertEqual(runner.expected_baseline_summary(before, after)['new_warnings'], 1)
+
+    def test_unit_targetless_warnings_reopen_when_inheritance_changes(self):
+        before = workflow_report()
+        before['findings'][0].update(code='VH005', target=None)
+        before['services'][0]['volumes_from'] = ['source:rw']
+        for references, new in [(['source:rw'], 0), (['other:rw'], 1), (['source:ro'], 1)]:
+            with self.subTest(references=references):
+                after = json.loads(json.dumps(before))
+                after['services'][0]['volumes_from'] = references
+                self.assertEqual(runner.expected_baseline_summary(before, after), {
+                    'existing_warnings': 2 - new, 'new_warnings': new, 'stale_warnings': new})
+        after = json.loads(json.dumps(before))
+        after['services'][0]['configured_mounts'].append({
+            'type': 'bind', 'source': '/host/logs', 'target': '/logs', 'read_only': False})
+        self.assertEqual(runner.expected_baseline_summary(before, after), {
+            'existing_warnings': 2, 'new_warnings': 0, 'stale_warnings': 0})
+
+    def test_unit_comparison_rejects_inheritance_changes_without_image_ids(self):
+        before = workflow_report()
+        before['services'][0]['image_id'] = None
+        before['services'][0]['volumes_from'] = ['source:rw']
+        after = json.loads(json.dumps(before))
+        self.assertEqual(runner.expected_comparison(before, after)['changes'], [])
+        after['services'][0]['volumes_from'] = ['other:rw']
+        with self.assertRaises(AssertionError):
+            runner.expected_comparison(before, after)
 
 
 def fake_docker(mode, args):
@@ -302,6 +379,46 @@ class LifecycleTests(unittest.TestCase):
         self.assertTrue(result['baseline_findings_retained'])
         self.assertEqual(json.loads((directory / 'workflows.json').read_text()), result)
         self.assertTrue((directory / 'reviewed.json').is_file())
+
+    def test_snapshot_offline_audit_captures_minimal_daemon_context(self):
+        (self.experiment.work / 'exact').mkdir()
+        (self.experiment.work / 'exact/token').write_text('token')
+        for index, operating_system in enumerate(['Docker Desktop', 'Ubuntu 24.04']):
+            with self.subTest(operating_system=operating_system):
+                metadata = {'OperatingSystem': operating_system}
+                with patch.object(self.experiment, 'own_containers', return_value=[{}] * 5), \
+                     patch.object(self.experiment, 'compose', return_value=subprocess.CompletedProcess([], 0, '{}', '')), \
+                     patch.object(self.experiment, 'tokens', return_value={'bind': 'token'}), \
+                     patch.object(self.experiment, 'docker', side_effect=[
+                         subprocess.CompletedProcess([], 0, '[]', ''),
+                         subprocess.CompletedProcess([], 0, json.dumps(metadata), '')]) as docker, \
+                     patch.object(self.experiment, 'call', side_effect=RuntimeError('offline audit captured')) as call:
+                    stage = f'daemon-context-{index}'
+                    with self.assertRaisesRegex(RuntimeError, 'offline audit captured'):
+                        self.experiment.snapshot(stage)
+                self.assertEqual([item.args for item in docker.call_args_list], [
+                    ('image', 'inspect', self.experiment.image),
+                    ('info', '--format', '{"OperatingSystem":{{json .OperatingSystem}}}')])
+                directory = self.experiment.art / stage
+                self.assertEqual(json.loads((directory / 'daemon-info.json').read_text()), metadata)
+                self.assertEqual(call.call_args.args[0], [str(self.experiment.audit),
+                    '--compose', str(directory / 'compose.json'), '--images', str(directory / 'images.json'),
+                    '--containers', str(directory / 'containers.json'),
+                    '--daemon-info', str(directory / 'daemon-info.json'), '--json'])
+
+    def test_snapshot_rejects_invalid_or_oversized_daemon_context(self):
+        for index, output in enumerate(['{}', '{"OperatingSystem":42}',
+                                        json.dumps({'OperatingSystem': 'x' * 65536})]):
+            with self.subTest(index=index), \
+                 patch.object(self.experiment, 'own_containers', return_value=[{}] * 5), \
+                 patch.object(self.experiment, 'compose', return_value=subprocess.CompletedProcess([], 0, '{}', '')), \
+                 patch.object(self.experiment, 'docker', side_effect=[
+                     subprocess.CompletedProcess([], 0, '[]', ''),
+                     subprocess.CompletedProcess([], 0, output, '')]), \
+                 patch.object(self.experiment, 'call') as call:
+                with self.assertRaises(AssertionError):
+                    self.experiment.snapshot(f'invalid-daemon-context-{index}')
+                call.assert_not_called()
 
     def test_timeout_stops_descendants(self):
         ready = self.directory / 'child-ready'

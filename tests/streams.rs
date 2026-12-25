@@ -152,9 +152,62 @@ fn oversized_stdin_is_rejected_before_a_report_is_written() {
 }
 
 #[cfg(unix)]
+fn bash_is_absent(path: Option<&std::ffi::OsStr>) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    std::env::split_paths(path).all(|directory| {
+        match fs::symlink_metadata(directory.join("bash")) {
+            Ok(_) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => panic!("could not check bash on PATH: {error}"),
+        }
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_guard_only_skips_absent_path_candidates() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let directory =
+        Temp(std::env::temp_dir().join(format!("storage-audit-bash-{}", std::process::id())));
+    fs::create_dir(&directory.0).unwrap();
+    let path = std::env::join_paths([directory.0.join("missing"), directory.0.clone()]).unwrap();
+    let bash = directory.0.join("bash");
+    assert!(!bash_is_absent(None));
+    assert!(bash_is_absent(Some(&path)));
+
+    fs::write(&bash, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&bash, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!bash_is_absent(Some(&path)));
+    fs::set_permissions(&bash, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(!bash_is_absent(Some(&path)));
+
+    let missing_interpreter = directory.0.join("missing-interpreter");
+    fs::write(&bash, format!("#!{}\n", missing_interpreter.display())).unwrap();
+    fs::set_permissions(&bash, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!bash_is_absent(Some(&path)));
+    fs::remove_file(&bash).unwrap();
+    symlink(missing_interpreter, &bash).unwrap();
+    assert!(!bash_is_absent(Some(&path)));
+
+    let loop_path = directory.0.join("loop");
+    symlink(&loop_path, &loop_path).unwrap();
+    assert!(std::panic::catch_unwind(|| bash_is_absent(Some(loop_path.as_os_str()))).is_err());
+}
+
+#[cfg(unix)]
 #[test]
 fn process_substitution_supplies_both_inputs_without_capture_files() {
-    let output = Command::new("bash")
+    let path = std::env::var_os("PATH");
+    let output = match Command::new("bash")
         .arg("-c")
         .arg("\"$1\" --compose <(cat \"$2\") --images <(cat \"$3\") --json --timeout 2")
         .arg("bash")
@@ -162,7 +215,16 @@ fn process_substitution_supplies_both_inputs_without_capture_files() {
         .arg(fixture("shadowed-compose.json"))
         .arg(fixture("images.json"))
         .output()
-        .unwrap();
+    {
+        Ok(output) => output,
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound && bash_is_absent(path.as_deref()) =>
+        {
+            eprintln!("skipping process substitution test: bash is absent from PATH");
+            return;
+        }
+        Err(error) => panic!("could not run bash for process substitution: {error}"),
+    };
     assert_eq!(
         output.status.code(),
         Some(1),
