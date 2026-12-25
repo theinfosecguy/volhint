@@ -1,9 +1,9 @@
 use serde_json::{Value, json};
-use volhint::{Report, compare::compare};
+use volhint::{Compose, Image, Report, audit, compare::compare};
 
 fn snapshot() -> Value {
     json!({"schema_version":1,"complete":true,"actual_mounts_requested":true,
-        "services":[{"service":"db","image":"fixture:1","image_volumes":["/data"],
+        "services":[{"service":"db","image":"fixture:1","image_id":"sha256:image-1","image_volumes":["/data"],
             "configured_mounts":[{"type":"volume","target":"/data","read_only":false}],
             "containers":[{"id":"old-id","name":"/fixture-db-1","image":"sha256:image-1","mounts":[
                 {"kind":"volume","source":"anonymous-1","target":"/data","classification":"anonymous_volume","read_only":false}]}]}],
@@ -264,6 +264,52 @@ fn older_optional_evidence_does_not_invent_an_upgrade_change() {
     }
 }
 
+fn offline_audit(image_id: &str, engine_volume_name: &str) -> Report {
+    let compose: Compose = serde_json::from_value(json!({"name":"fixture",
+        "services":{"db":{"image":"fixture:latest","volumes":[{"type":"volume","source":"db","target":"/data"}]}},
+        "volumes":{"db":{"name":engine_volume_name}}})).unwrap();
+    let images: Vec<Image> = serde_json::from_value(json!([{"Id":image_id,
+        "RepoTags":["fixture:latest"],"Config":{"Volumes":{"/data":{}}}}]))
+    .unwrap();
+    audit(&compose, &images, None)
+}
+
+#[test]
+fn mutable_target_images_and_expected_named_volume_sources_are_compared() {
+    let before = offline_audit("sha256:old", "old_data");
+    for (after, area) in [
+        (offline_audit("sha256:new", "old_data"), "service"),
+        (offline_audit("sha256:old", "new_data"), "configured_mount"),
+    ] {
+        assert_eq!(before.exit_code(), 0);
+        assert_eq!(after.exit_code(), 0);
+        let result = compare(&before, &after).unwrap();
+        assert_eq!(result.exit_code(), 1);
+        assert_eq!(result.changes.len(), 1);
+        assert_eq!(result.changes[0].area, area);
+    }
+}
+
+#[test]
+fn missing_expected_metadata_is_uncertainty_instead_of_an_upgrade_change() {
+    let current = offline_audit("sha256:known", "known_data");
+    let mut older = serde_json::to_value(&current).unwrap();
+    older["services"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("image_id");
+    older["services"][0]["configured_mounts"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("resolved_source");
+    let older = report(older);
+    for (before, after) in [(&older, &current), (&current, &older), (&older, &older)] {
+        let result = compare(before, after).unwrap();
+        assert_eq!(result.exit_code(), 2);
+        assert!(result.changes.is_empty());
+    }
+}
+
 #[test]
 fn duplicate_inputs_fail_without_exposing_names_and_escaped_values_round_trip() {
     let before = report(snapshot());
@@ -292,7 +338,7 @@ fn large_inventory_compares_every_target() {
     let mut before = snapshot();
     before["actual_mounts_requested"] = json!(false);
     before["services"][0]["containers"] = json!([]);
-    let mounts: Vec<_> = (0..20_000).map(|index| json!({"type":"volume","source":"old","target":format!("/data/{index}"),"read_only":false})).collect();
+    let mounts: Vec<_> = (0..20_000).map(|index| json!({"type":"volume","source":"old","resolved_source":"old_data","target":format!("/data/{index}"),"read_only":false})).collect();
     before["services"][0]["configured_mounts"] = json!(mounts);
     let mut after = before.clone();
     for mount in after["services"][0]["configured_mounts"]
@@ -300,6 +346,7 @@ fn large_inventory_compares_every_target() {
         .unwrap()
     {
         mount["source"] = json!("new");
+        mount["resolved_source"] = json!("new_data");
     }
     let result = compare(&report(before), &report(after)).unwrap();
     assert_eq!(result.exit_code(), 1);

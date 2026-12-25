@@ -27,6 +27,7 @@ class StressTests(unittest.TestCase):
         self.report = {
             'schema_version': 1, 'complete': True, 'actual_mounts_requested': True, 'findings': [],
             'services': [{'service': 'service-0', 'image': 'offline-stress:image-0',
+                          'image_id': self.inputs['containers'][0]['Image'],
                           'image_volumes': ['/data/p0'],
                           'configured_mounts': copy.deepcopy(self.inputs['compose']['services']['service-0']['volumes']),
                           'containers': [{'id': self.inputs['containers'][0]['Id'],
@@ -41,6 +42,7 @@ class StressTests(unittest.TestCase):
         self.assertEqual(stress.validate_report(self.report, self.inputs)['observed_mounts_verified'], 1)
         for mutate in [lambda r: r.update(schema_version=True), lambda r: r.update(complete=False),
                        lambda r: r['services'].clear(),
+                       lambda r: r['services'][0].update(image_id='wrong'),
                        lambda r: r['services'][0]['image_volumes'].clear(),
                        lambda r: r['services'][0]['configured_mounts'][0].update(source='/wrong'),
                        lambda r: r['services'][0]['configured_mounts'][0].update(read_only=0),

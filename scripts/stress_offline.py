@@ -89,6 +89,7 @@ def validate_report(report, supplied):
         service = services[name]
         expected_mounts = {mount["target"]: mount for mount in configured["volumes"]}
         require(service.get("image") == configured["image"], "service image differs")
+        require(service.get("image_id") == actual[name]["Image"], "inspected image identity differs")
         require(sorted(service["image_volumes"]) == sorted(expected_mounts),
                 "image volume inventory differs")
         require(unique_rows(service["configured_mounts"], "target") == expected_mounts,

@@ -90,8 +90,31 @@ fn source(kind: &str, value: &Option<String>, comparison: &mut Comparison) -> Op
 }
 
 fn configured(mount: &Mount, comparison: &mut Comparison) -> Value {
+    if mount.kind == "volume"
+        && mount
+            .source
+            .as_ref()
+            .is_some_and(|source| !source.is_empty())
+        && mount
+            .resolved_source
+            .as_ref()
+            .is_none_or(|source| source.is_empty())
+    {
+        comparison.uncertain("A configured named volume engine name is missing.");
+    }
     json!({"type":mount.kind,"source":source(&mount.kind, &mount.source, comparison),
-        "read_only":mount.read_only})
+        "resolved_source":mount.resolved_source,"read_only":mount.read_only})
+}
+
+fn service_state(service: &ServiceReport, comparison: &mut Comparison) -> Value {
+    if service
+        .image_id
+        .as_ref()
+        .is_none_or(|image| image.is_empty())
+    {
+        comparison.uncertain("An inspected target image identity is missing.");
+    }
+    json!({"image":service.image,"image_id":service.image_id})
 }
 
 fn observed(mount: &ObservedMount, comparison: &mut Comparison) -> Value {
@@ -275,14 +298,20 @@ pub fn compare(before: &Report, after: &Report) -> Result<Comparison, String> {
     for service in keys(&left, &right) {
         let before = left.get(service).copied();
         let after = right.get(service).copied();
-        comparison.change(
-            "service",
-            service,
-            None,
-            None,
-            before.map(|service| json!({"image":service.image})),
-            after.map(|service| json!({"image":service.image})),
-        );
+        let mut before_state = before.map(|service| service_state(service, &mut comparison));
+        let mut after_state = after.map(|service| service_state(service, &mut comparison));
+        if let (Some(before), Some(after), Some(before_state), Some(after_state)) =
+            (before, after, &mut before_state, &mut after_state)
+            && (before
+                .image_id
+                .as_ref()
+                .is_none_or(|image| image.is_empty())
+                || after.image_id.as_ref().is_none_or(|image| image.is_empty()))
+        {
+            before_state["image_id"] = Value::Null;
+            after_state["image_id"] = Value::Null;
+        }
+        comparison.change("service", service, None, None, before_state, after_state);
         let before_mounts: BTreeMap<_, _> = before
             .into_iter()
             .flat_map(|service| &service.configured_mounts)
@@ -294,12 +323,38 @@ pub fn compare(before: &Report, after: &Report) -> Result<Comparison, String> {
             .map(|mount| (mount.target.as_str(), mount))
             .collect();
         for target in keys(&before_mounts, &after_mounts) {
-            let before = before_mounts
+            let before_mount = before_mounts.get(target).copied();
+            let after_mount = after_mounts.get(target).copied();
+            let mut before = before_mounts
                 .get(target)
                 .map(|mount| configured(mount, &mut comparison));
-            let after = after_mounts
+            let mut after = after_mounts
                 .get(target)
                 .map(|mount| configured(mount, &mut comparison));
+            if let (Some(before_mount), Some(after_mount), Some(before), Some(after)) =
+                (before_mount, after_mount, &mut before, &mut after)
+                && before_mount.kind == "volume"
+                && after_mount.kind == "volume"
+                && before_mount
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| !source.is_empty())
+                && after_mount
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| !source.is_empty())
+                && (before_mount
+                    .resolved_source
+                    .as_ref()
+                    .is_none_or(|source| source.is_empty())
+                    || after_mount
+                        .resolved_source
+                        .as_ref()
+                        .is_none_or(|source| source.is_empty()))
+            {
+                before["resolved_source"] = Value::Null;
+                after["resolved_source"] = Value::Null;
+            }
             comparison.change(
                 "configured_mount",
                 service,
