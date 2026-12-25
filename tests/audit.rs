@@ -815,15 +815,11 @@ fn image_volume_aliases_do_not_hide_invalid_declarations() {
     );
     for target in ["/data/../other", "relative"] {
         assert!(report.findings.iter().any(|finding| {
-            finding.code == "CSA007" && finding.target.as_deref() == Some(target)
+            finding.code == "VH007" && finding.target.as_deref() == Some(target)
         }));
     }
     assert_eq!(
-        report
-            .findings
-            .iter()
-            .filter(|f| f.code == "CSA001")
-            .count(),
+        report.findings.iter().filter(|f| f.code == "VH001").count(),
         1
     );
 }

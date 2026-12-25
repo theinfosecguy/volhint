@@ -437,7 +437,7 @@ fn inherited_volume_origins_require_actual_links_while_direct_mounts_keep_their_
                         .findings
                         .iter()
                         .any(|finding| finding.service.as_deref() == Some("app")
-                            && finding.code == "CSA003")
+                            && finding.code == "VH003")
                 );
             }
             if links != "proved" {
@@ -446,7 +446,7 @@ fn inherited_volume_origins_require_actual_links_while_direct_mounts_keep_their_
                         .findings
                         .iter()
                         .any(|finding| finding.service.as_deref() == Some("app")
-                            && finding.code == "CSA006"
+                            && finding.code == "VH006"
                             && finding.target.as_deref() == Some("/data"))
                 );
             }
