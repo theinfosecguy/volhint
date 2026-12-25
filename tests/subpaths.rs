@@ -156,7 +156,7 @@ fn unsafe_or_ambiguous_subpaths_are_unknown_and_rejected_when_saved() {
 }
 
 #[test]
-fn subpath_changes_remain_in_diff_and_reviewed_warning_context() {
+fn unrelated_subpath_changes_remain_in_diff_without_reopening_warning() {
     let mut configured = desired("one");
     configured["services"]["app"]["volumes"]
         .as_array_mut()
@@ -176,7 +176,8 @@ fn subpath_changes_remain_in_diff_and_reviewed_warning_context() {
     );
     configured["services"]["app"]["volumes"][0]["volume"]["subpath"] = json!("two");
     let changed = inspect(configured, None);
-    assert_eq!(baseline.apply(&changed).unwrap().new_warnings, 1);
+    assert_eq!(baseline.apply(&changed).unwrap().new_warnings, 0);
+    assert_eq!(baseline.apply(&changed).unwrap().existing_warnings, 1);
     assert_eq!(
         compare(&original, &changed).unwrap().changes[0].area,
         "configured_mount"
@@ -237,8 +238,8 @@ fn observed_subpath_is_part_of_warning_baseline_context() {
     actual[0]["HostConfig"]["Mounts"][0]["VolumeOptions"]["Subpath"] = json!("two");
     let changed = inspect(desired, Some(actual));
     let summary = baseline.apply(&changed).unwrap();
-    assert_eq!(summary.existing_warnings, 0);
-    assert_eq!(summary.new_warnings, 2);
+    assert_eq!(summary.existing_warnings, 1);
+    assert_eq!(summary.new_warnings, 1);
 }
 
 #[test]

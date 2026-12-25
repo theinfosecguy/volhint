@@ -659,6 +659,7 @@ struct ContextIndex<'a> {
     context: &'a ServiceContext,
     configured: BTreeMap<&'a str, &'a ConfiguredMount>,
     observed: BTreeMap<&'a str, BTreeSet<&'a ObservedMount>>,
+    copied: BTreeMap<&'a str, &'a CopiedFile>,
 }
 
 impl<'a> ContextIndex<'a> {
@@ -679,11 +680,19 @@ impl<'a> ContextIndex<'a> {
             context,
             configured,
             observed,
+            copied: context
+                .copied_files
+                .iter()
+                .map(|entry| (entry.target.as_str(), entry))
+                .collect(),
         }
     }
 
     fn matches(&self, other: &Self, code: &str, target: &str) -> bool {
-        self.context.image == other.context.image
+        // shortcut: inherited references stay service-scoped until reports track declaration ownership.
+        self.context.volumes_from == other.context.volumes_from
+            && self.context.image == other.context.image
+            && covering(&self.copied, target) == covering(&other.copied, target)
             && self
                 .context
                 .image_volumes

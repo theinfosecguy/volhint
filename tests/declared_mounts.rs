@@ -393,7 +393,7 @@ fn invalid_logical_file_keys_keep_bind_evidence_without_invalid_declarations() {
 }
 
 #[test]
-fn declaration_identity_survives_baselines_and_requires_review_when_changed() {
+fn unrelated_declaration_identity_changes_preserve_review_and_appear_in_diff() {
     let mut desired = compose("secrets", json!(["entry"]), json!({"file":"/host/entry"}));
     desired["services"]["app"]["volumes"] = json!([{"type":"volume","target":"/data"}]);
     let original = inspect(desired, None);
@@ -415,7 +415,8 @@ fn declaration_identity_survives_baselines_and_requires_review_when_changed() {
         let mut changed = serde_json::to_value(&original).unwrap();
         changed["services"][0]["configured_mounts"][1]["declaration"] = declaration;
         let changed: Report = serde_json::from_value(changed).unwrap();
-        assert_eq!(baseline.apply(&changed).unwrap().new_warnings, 1);
+        assert_eq!(baseline.apply(&changed).unwrap().new_warnings, 0);
+        assert_eq!(baseline.apply(&changed).unwrap().existing_warnings, 1);
         let comparison = compare(&original, &changed).unwrap();
         assert_eq!(comparison.exit_code(), 1);
         assert_eq!(comparison.changes.len(), 1);
@@ -428,6 +429,31 @@ fn declaration_identity_survives_baselines_and_requires_review_when_changed() {
                 .get("declaration")
                 .is_some()
         );
+    }
+}
+
+#[test]
+fn declaration_identity_changes_reopen_drift_at_the_declared_target() {
+    let mut observed = actual("/run/secrets/entry");
+    observed[0]["Source"] = json!("/host/drift");
+    let original = inspect(
+        compose("secrets", json!(["entry"]), json!({"file":"/host/entry"})),
+        Some(observed),
+    );
+    assert_eq!(original.exit_code(), 1);
+    assert_eq!(original.findings.len(), 1);
+    assert_eq!(original.findings[0].code, "CSA005");
+    let baseline = Baseline::from_report(&original).unwrap();
+    for declaration in [
+        json!({"kind":"config","source":"entry"}),
+        json!({"kind":"secret","source":"renamed"}),
+        Value::Null,
+    ] {
+        let mut changed = serde_json::to_value(&original).unwrap();
+        changed["services"][0]["configured_mounts"][0]["declaration"] = declaration;
+        let changed: Report = serde_json::from_value(changed).unwrap();
+        assert_eq!(baseline.apply(&changed).unwrap().new_warnings, 1);
+        assert_eq!(baseline.apply(&changed).unwrap().existing_warnings, 0);
     }
 }
 

@@ -141,24 +141,34 @@ fn inline_copy_targets_do_not_replace_explicit_mount_intent_or_hide_source_drift
 }
 
 #[test]
-fn copied_intent_changes_require_review_and_appear_in_diff_without_payload_hashes() {
-    let mut compose = desired("configs", json!({"content":"PRIVATE_FIRST"}));
-    compose["services"]["app"]["volumes"] = json!([{"type":"volume","target":"/warning"}]);
-    let original = inspect(compose.clone(), json!({}), None);
-    let baseline = Baseline::from_report(&original).unwrap();
-    compose["configs"]["entry"]["content"] = json!("PRIVATE_SECOND");
-    let new_payload = inspect(compose, json!({}), None);
-    assert_eq!(compare(&original, &new_payload).unwrap().exit_code(), 0);
-    assert_eq!(baseline.apply(&new_payload).unwrap().existing_warnings, 1);
-    for (key, replacement) in [("source", "renamed"), ("kind", "secret")] {
-        let mut value = serde_json::to_value(&original).unwrap();
-        value["services"][0]["copied_files"][0]["declaration"][key] = json!(replacement);
-        let changed: Report = serde_json::from_value(value).unwrap();
-        assert_eq!(baseline.apply(&changed).unwrap().new_warnings, 1);
-        let comparison = compare(&original, &changed).unwrap();
-        assert_eq!(comparison.changes.len(), 1);
-        assert_eq!(comparison.changes[0].area, "copied_file");
-        assert_eq!(comparison.changes[0].target.as_deref(), Some("/entry"));
+fn copied_intent_changes_only_reopen_warnings_at_affected_targets() {
+    for target in ["/entry", "/warning"] {
+        let mut compose = desired("configs", json!({"content":"PRIVATE_FIRST"}));
+        compose["services"]["app"]["configs"] = json!([{"source":"entry","target":target}]);
+        compose["services"]["app"]["volumes"] = json!([{"type":"volume","target":"/warning"}]);
+        let original = inspect(compose.clone(), json!({}), None);
+        let baseline = Baseline::from_report(&original).unwrap();
+        compose["configs"]["entry"]["content"] = json!("PRIVATE_SECOND");
+        let new_payload = inspect(compose, json!({}), None);
+        assert_eq!(compare(&original, &new_payload).unwrap().exit_code(), 0);
+        assert_eq!(baseline.apply(&new_payload).unwrap().existing_warnings, 1);
+        for (key, replacement) in [("source", "renamed"), ("kind", "secret")] {
+            let mut value = serde_json::to_value(&original).unwrap();
+            value["services"][0]["copied_files"][0]["declaration"][key] = json!(replacement);
+            let changed: Report = serde_json::from_value(value).unwrap();
+            let summary = baseline.apply(&changed).unwrap();
+            assert_eq!(summary.new_warnings, usize::from(target == "/warning"));
+            assert_eq!(summary.existing_warnings, usize::from(target != "/warning"));
+            let comparison = compare(&original, &changed).unwrap();
+            assert_eq!(comparison.changes.len(), 1);
+            assert_eq!(comparison.changes[0].area, "copied_file");
+            assert_eq!(comparison.changes[0].target.as_deref(), Some(target));
+            assert!(
+                !serde_json::to_string(&comparison)
+                    .unwrap()
+                    .contains("PRIVATE_")
+            );
+        }
     }
 }
 

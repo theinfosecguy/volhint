@@ -103,7 +103,9 @@ fn renewed_inherited_anonymous_and_reused_storage_keeps_logical_warnings() {
     let original = inherited_warning_report("old-named", "named");
     let baseline = Baseline::from_report(&original).unwrap();
     let changed = inherited_warning_report("new-named", "named");
-    assert_eq!(baseline.apply(&changed).unwrap().new_warnings, 1);
+    assert_eq!(baseline.apply(&changed).unwrap().new_warnings, 0);
+    assert_eq!(baseline.apply(&changed).unwrap().existing_warnings, 1);
+    assert!(!compare(&original, &changed).unwrap().changes.is_empty());
 }
 
 #[test]
@@ -157,7 +159,11 @@ fn inherited_anonymous_review_requires_matching_sources_modes_subpaths_and_refer
         let changed: Report = serde_json::from_value(value).unwrap();
         assert_eq!(
             baseline.apply(&changed).unwrap().new_warnings,
-            2,
+            if matches!(change, "reference" | "unproved") {
+                2
+            } else {
+                1
+            },
             "{change}"
         );
     }
