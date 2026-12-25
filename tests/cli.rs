@@ -2837,3 +2837,44 @@ fn baseline_incomplete_distinct_exit_keeps_per_warning_markers() {
     assert!(statuses.contains(&("CSA002", "reviewed")));
     assert!(statuses.contains(&("CSA001", "new")));
 }
+
+#[test]
+fn baseline_json_partial_mount_distinct_exit_keeps_scoped_markers() {
+    let directory = Temp::new();
+    let (compose, images, containers) = baseline_partial_mount_inputs();
+    let original = baseline_cli_result(
+        &mut baseline_cli_audit(&directory, &compose, &images, Some(&containers), None),
+        1,
+    );
+    let baseline = baseline_cli_file(&directory, &original);
+    for index in [1, 0, 2] {
+        let mut partial = containers.clone();
+        partial[0]["Mounts"][index]
+            .as_object_mut()
+            .unwrap()
+            .remove("RW");
+        let report = baseline_cli_result(
+            baseline_cli_audit(
+                &directory,
+                &compose,
+                &images,
+                Some(&partial),
+                Some(&baseline),
+            )
+            .arg("--distinct-exit-codes"),
+            3,
+        );
+        assert_eq!(report["complete"], false);
+        let warning = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|finding| finding["code"] == "CSA002")
+            .unwrap();
+        assert_eq!(
+            warning["baseline_status"],
+            if index == 1 { "reviewed" } else { "new" }
+        );
+        baseline_warning_statuses(&report);
+    }
+}
