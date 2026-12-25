@@ -82,9 +82,31 @@ fn opt_in_distinguishes_emitted_incomplete_reports_without_changing_output() {
                 baseline.to_str().unwrap(),
                 "--distinct-exit-codes",
             ]);
-            assert_eq!(mixed.status.code(), Some(2));
-            assert!(mixed.stdout.is_empty());
-            assert!(String::from_utf8_lossy(&mixed.stderr).contains("incomplete"));
+            assert_eq!(mixed.status.code(), Some(3));
+            assert!(mixed.stderr.is_empty());
+            let report: Value = serde_json::from_slice(&mixed.stdout).unwrap();
+            assert_eq!(report["complete"], false);
+            assert_eq!(report["baseline_summary"]["existing_warnings"], 0);
+            assert_eq!(report["baseline_summary"]["new_warnings"], 1);
+            assert!(
+                report["findings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f["level"] == "unknown")
+            );
+            let default = run(&[
+                "--compose",
+                missing,
+                "--images",
+                images,
+                "--json",
+                "--baseline",
+                baseline.to_str().unwrap(),
+            ]);
+            assert_eq!(default.status.code(), Some(2));
+            assert_eq!(default.stdout, mixed.stdout);
+            assert!(default.stderr.is_empty());
         }
     }
     for arguments in [
