@@ -1156,15 +1156,15 @@ fn reports_never_include_environment_values() {
 }
 
 #[test]
-fn configured_and_observed_subpaths_require_manual_review() {
+fn observed_subpath_differs_from_configured_volume_root() {
     let mut desired = compose(json!([{"type":"volume","source":"db","target":"/data/db"}]));
     let actual = container(
         json!([{"Type":"volume","Name":"fixture_db","Destination":"/data/db","RW":true}]),
-        json!({"Mounts":[{"Source":"fixture_db","Target":"/data/db","VolumeOptions":{"Subpath":"different"}}]}),
+        json!({"Mounts":[{"Type":"volume","Source":"fixture_db","Target":"/data/db","VolumeOptions":{"Subpath":"different"}}]}),
     );
-    assert_eq!(inspect(desired.clone(), Some(actual)).exit_code(), 2);
+    assert_eq!(inspect(desired.clone(), Some(actual)).exit_code(), 1);
     desired["services"]["db"]["volumes"][0]["volume"] = json!({"subpath":"expected"});
-    assert_eq!(inspect(desired, None).exit_code(), 2);
+    assert_eq!(inspect(desired, None).exit_code(), 0);
 }
 
 #[test]

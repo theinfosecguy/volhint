@@ -200,7 +200,9 @@ retaining all findings. Incomplete evidence still exits 2. See the
   Drive-relative paths, device namespaces, dot navigation and trailing dot/space
   components are unsupported. Forward-slash-led paths retain Linux semantics.
   Docker Desktop path rewrites and symlink equivalence still require manual review.
-- Only bind, volume, and tmpfs mounts are assessed. Volume subpaths, `volumes_from`,
+- Only bind, volume, and tmpfs mounts are assessed. Named volume subpaths are
+  compared using relative paths and inspected `HostConfig.Mounts.VolumeOptions`;
+  missing deployed options remain unknown. `volumes_from`,
   missing image configurations, and services without an available referenced
   local image produce incomplete reports.
 - Missing `RW` evidence makes the report incomplete rather than assuming that

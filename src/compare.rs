@@ -133,6 +133,9 @@ fn configured(mount: &Mount, comparison: &mut Comparison) -> Value {
     if let Some(declaration) = &mount.declaration {
         value["declaration"] = json!(declaration);
     }
+    if let Some(subpath) = mount.subpath() {
+        value["subpath"] = json!(subpath);
+    }
     value
 }
 
@@ -155,8 +158,12 @@ fn observed(mount: &ObservedMount, comparison: &mut Comparison) -> Value {
     if mount.read_only.is_none() {
         comparison.uncertain("An observed mount read-only mode is missing.");
     }
-    json!({"type":mount.kind,"source":source,"classification":mount.classification,
-        "read_only":mount.read_only})
+    let mut value = json!({"type":mount.kind,"source":source,"classification":mount.classification,
+        "read_only":mount.read_only});
+    if let Some(subpath) = mount.subpath.as_ref().filter(|path| !path.is_empty()) {
+        value["subpath"] = json!(subpath);
+    }
+    value
 }
 
 fn compare_container(
@@ -213,6 +220,16 @@ fn compare_container(
             if left.read_only.is_none() || right.read_only.is_none() {
                 left_value["read_only"] = Value::Null;
                 right_value["read_only"] = Value::Null;
+            }
+            if left.kind == "volume"
+                && right.kind == "volume"
+                && (left.subpath.is_none() || right.subpath.is_none())
+                && (left.subpath.as_ref().is_some_and(|path| !path.is_empty())
+                    || right.subpath.as_ref().is_some_and(|path| !path.is_empty()))
+            {
+                comparison.uncertain("Observed volume subpath evidence is missing.");
+                left_value.as_object_mut().unwrap().remove("subpath");
+                right_value.as_object_mut().unwrap().remove("subpath");
             }
             if left.kind == right.kind
                 && matches!(left.kind.as_str(), "bind" | "volume")

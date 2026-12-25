@@ -44,6 +44,8 @@ struct ConfiguredMount {
     read_only: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     declaration: Option<FileDeclaration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subpath: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -61,6 +63,8 @@ struct ObservedMount {
     target: String,
     read_only: Option<bool>,
     classification: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subpath: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -438,6 +442,7 @@ impl ServiceContext {
                 target: mount.target.clone(),
                 read_only: mount.read_only,
                 declaration: mount.declaration.clone(),
+                subpath: mount.subpath().map(str::to_owned),
             })
             .collect();
         configured_mounts.sort();
@@ -461,6 +466,7 @@ impl ServiceContext {
                     target: mount.target.clone(),
                     read_only: mount.read_only,
                     classification: mount.classification.clone(),
+                    subpath: mount.subpath.clone().filter(|path| !path.is_empty()),
                 });
             }
             mounts.sort();
@@ -536,6 +542,10 @@ impl ConfiguredMount {
         self.read_only
             .ok_or("Configured read-only evidence is missing.")?;
         source(&self.kind, self.source.as_deref())?;
+        subpath(&self.kind, self.subpath.as_deref())?;
+        if self.subpath.is_some() && self.source.is_none() {
+            return Err("Baseline subpath requires a named volume.");
+        }
         if self.declaration.as_ref().is_some_and(|declaration| {
             !declaration.valid() || self.kind != "bind" || self.read_only != Some(true)
         }) {
@@ -562,6 +572,7 @@ impl ObservedMount {
         self.read_only
             .ok_or("Observed read-only evidence is missing.")?;
         source(&self.kind, self.source.as_deref())?;
+        subpath(&self.kind, self.subpath.as_deref())?;
         if !matches!(
             (self.kind.as_str(), self.classification.as_str()),
             ("bind", "bind")
@@ -668,6 +679,17 @@ fn identifier(value: &str) -> bool {
         .next()
         .is_some_and(|byte| byte.is_ascii_alphanumeric())
         && compose_key(value)
+}
+
+fn subpath(kind: &str, path: Option<&str>) -> Result<(), &'static str> {
+    if path.is_some_and(|path| {
+        kind != "volume"
+            || !crate::normalize_subpath(path).is_ok_and(|normalized| normalized == path)
+    }) {
+        Err("Invalid or noncanonical baseline volume subpath.")
+    } else {
+        Ok(())
+    }
 }
 
 fn compose_key(value: &str) -> bool {

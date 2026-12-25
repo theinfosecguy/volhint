@@ -47,7 +47,7 @@ pub struct Mount {
     resolved_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     declaration: Option<FileDeclaration>,
-    #[serde(skip_serializing)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     volume: Option<ComposeVolumeOptions>,
 }
 
@@ -113,9 +113,15 @@ impl std::fmt::Display for Mount {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct ComposeVolumeOptions {
     subpath: Option<String>,
+}
+
+impl Mount {
+    fn subpath(&self) -> Option<&str> {
+        self.volume.as_ref()?.subpath.as_deref()
+    }
 }
 
 #[derive(Deserialize)]
@@ -245,6 +251,8 @@ pub struct ObservedMount {
     pub classification: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subpath: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -398,6 +406,50 @@ pub fn normalize_bind_source(path: &str) -> Result<String, &'static str> {
     } else {
         Ok(format!(r"\\{}", parts.join(r"\")))
     }
+}
+
+fn normalize_subpath(path: &str) -> Result<String, &'static str> {
+    if path.len() > 4096 || path.starts_with('/') || path.contains(['\\', '\0']) {
+        return Err("Volume subpath must be a bounded relative Linux path.");
+    }
+    let parts: Vec<_> = path.split('/').filter(|part| !part.is_empty()).collect();
+    if parts.len() > 256 || parts.iter().any(|part| matches!(*part, "." | "..")) {
+        return Err("Volume subpath has ambiguous or excessive path components.");
+    }
+    Ok(parts.join("/"))
+}
+
+fn actual_subpaths(container: &Container) -> BTreeMap<String, Result<String, &'static str>> {
+    let mut paths = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for mount in container
+        .host_config
+        .as_ref()
+        .and_then(|host| host.mounts.as_ref())
+        .into_iter()
+        .flatten()
+    {
+        let Ok(target) = normalize_path(&mount.target) else {
+            continue;
+        };
+        if !seen.insert(target.clone()) {
+            paths.insert(
+                target,
+                Err("Duplicate volume subpath evidence in HostConfig."),
+            );
+            continue;
+        }
+        let Some(options) = &mount.volume_options else {
+            continue;
+        };
+        let subpath = if mount.kind.as_deref() == Some("volume") {
+            normalize_subpath(options.subpath.as_deref().unwrap_or(""))
+        } else {
+            Err("Volume subpath options do not belong to a volume mount.")
+        };
+        paths.insert(target, subpath);
+    }
+    paths
 }
 
 fn image_key(reference: &str) -> String {
@@ -718,8 +770,17 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
             if !matches!(mount.kind.as_str(), "bind" | "volume" | "tmpfs") {
                 report.finding("CSA007", "unknown", Some(name), None, Some(&mount.target), "Unsupported mount type; persistence was not assessed.");
             }
-            if mount.volume.as_ref().and_then(|v| v.subpath.as_ref()).is_some_and(|s| !s.is_empty()) {
-                report.finding("CSA007", "unknown", Some(name), None, Some(&mount.target), "Volume subpaths select different content within a volume and are not assessed by this prototype.");
+            if let Some(path) = mount.subpath() {
+                match normalize_subpath(path) {
+                    Ok(path) if path.is_empty() => mount.volume = None,
+                    Ok(path) if mount.kind == "volume" && mount.source.as_ref().is_some_and(|source| !source.is_empty()) => {
+                        mount.volume = Some(ComposeVolumeOptions { subpath: Some(path) });
+                    }
+                    Ok(_) => report.finding("CSA007", "unknown", Some(name), None, Some(&mount.target), "Volume subpaths require a named volume source."),
+                    Err(reason) => report.finding("CSA007", "unknown", Some(name), None, Some(&mount.target), reason),
+                }
+            } else {
+                mount.volume = None;
             }
             if mount.kind == "bind" {
                 match mount.source.as_deref().map(normalize_bind_source) {
@@ -902,26 +963,16 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
             if report.limited {
                 break;
             }
-            for mount in container
-                .host_config
-                .as_ref()
-                .and_then(|h| h.mounts.as_ref())
-                .into_iter()
-                .flatten()
-            {
-                if mount
-                    .volume_options
-                    .as_ref()
-                    .and_then(|v| v.subpath.as_ref())
-                    .is_some_and(|s| !s.is_empty())
-                {
+            let subpaths = actual_subpaths(container);
+            for (target, subpath) in &subpaths {
+                if let Err(reason) = subpath {
                     report.finding(
                         "CSA007",
                         "unknown",
                         Some(name),
                         Some(container_name),
-                        Some(&mount.target),
-                        "Observed volume subpath is not assessed by this prototype.",
+                        Some(target),
+                        *reason,
                     );
                 }
             }
@@ -1148,6 +1199,14 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                     } else {
                         actual.source.clone()
                     },
+                    subpath: (actual.kind == "volume")
+                        .then(|| {
+                            subpaths
+                                .get(&target)
+                                .and_then(|path| path.as_ref().ok())
+                                .cloned()
+                        })
+                        .flatten(),
                     target,
                     classification: classification.to_owned(),
                     read_only: actual.rw.map(|rw| !rw),
@@ -1182,14 +1241,25 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                     && configured.source.as_ref().is_some_and(|s| !s.is_empty())
                 {
                     if let Some(expected) = configured.resolved_source.as_ref() {
-                        mismatch |= actual.name.as_ref() != Some(expected);
+                        if let Some(actual) = actual.name.as_ref().filter(|name| !name.is_empty()) {
+                            mismatch |= actual != expected;
+                        } else {
+                            report.finding("CSA006", "unknown", Some(name), Some(container_name), Some(&configured.target), "Observed volume engine name is missing; the source could not be compared.");
+                        }
                     } else {
                         report.finding("CSA006", "unknown", Some(name), Some(container_name), Some(&configured.target), "Named volume's engine name could not be resolved from the Compose volume declarations and project name.");
                     }
                 }
+                if configured.kind == "volume" && actual.kind == "volume" {
+                    match subpaths.get(&configured.target) {
+                        Some(Ok(path)) => mismatch |= path != configured.subpath().unwrap_or(""),
+                        None if configured.subpath().is_some() => report.finding("CSA006", "unknown", Some(name), Some(container_name), Some(&configured.target), "Observed volume subpath options are missing; the selected content could not be compared."),
+                        _ => {}
+                    }
+                }
                 mismatch |= actual.rw.is_some_and(|rw| Some(rw) == configured.read_only);
                 if mismatch {
-                    report.finding("CSA005", "warning", Some(name), Some(container_name), Some(&configured.target), "Observed mount type, source, or read-only mode differs from Compose. Equivalent symlink or daemon paths require manual verification.");
+                    report.finding("CSA005", "warning", Some(name), Some(container_name), Some(&configured.target), "Observed mount type, source, subpath, or read-only mode differs from Compose. Equivalent symlink or daemon paths require manual verification.");
                 }
             }
             let container_report = ContainerReport {

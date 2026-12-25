@@ -65,8 +65,23 @@ impl Report {
                 }
             }
             let mut configured = BTreeSet::new();
+            let mut configured_subpaths = BTreeSet::new();
             for mount in &service.configured_mounts {
                 target(&mount.target)?;
+                if mount.subpath().is_some_and(|path| {
+                    mount.kind != "volume"
+                        || mount.source.as_ref().is_none_or(|source| source.is_empty())
+                        || path.is_empty()
+                        || !crate::normalize_subpath(path)
+                            .is_ok_and(|normalized| normalized == path)
+                }) {
+                    return Err(
+                        "Snapshot contains invalid configured volume subpath evidence.".to_owned(),
+                    );
+                }
+                if mount.subpath().is_some() {
+                    configured_subpaths.insert(mount.target.as_str());
+                }
                 if !configured.insert(&mount.target) {
                     return Err("Snapshot contains duplicate configured mount targets.".to_owned());
                 }
@@ -97,6 +112,26 @@ impl Report {
                 let mut observed = BTreeSet::new();
                 for mount in &container.mounts {
                     target(&mount.target)?;
+                    if mount.subpath.as_deref().is_some_and(|path| {
+                        mount.kind != "volume"
+                            || !crate::normalize_subpath(path)
+                                .is_ok_and(|normalized| normalized == path)
+                    }) {
+                        return Err(
+                            "Snapshot contains invalid observed volume subpath evidence."
+                                .to_owned(),
+                        );
+                    }
+                    if self.complete
+                        && mount.kind == "volume"
+                        && configured_subpaths.contains(mount.target.as_str())
+                        && mount.subpath.is_none()
+                    {
+                        return Err(
+                            "Complete snapshot is missing observed volume subpath evidence."
+                                .to_owned(),
+                        );
+                    }
                     if !observed.insert(&mount.target) && self.complete {
                         return Err(
                             "Snapshot contains duplicate observed mount targets.".to_owned()
