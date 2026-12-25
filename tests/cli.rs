@@ -55,7 +55,7 @@ fn offline_cli_json_and_human_reports_warn_without_environment_secrets() {
     let output = offline().arg("--json").output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(json["findings"][0]["code"], "CSA002");
+    assert_eq!(json["findings"][0]["code"], "VH002");
     assert_eq!(json["complete"], true);
     assert_eq!(json["schema_version"], 4);
     assert_eq!(json["tool_version"], env!("CARGO_PKG_VERSION"));
@@ -201,7 +201,7 @@ fn replica_findings_escape_names_in_text_and_preserve_raw_json_identity() {
         } else {
             let text = String::from_utf8(output.stdout).unwrap();
             assert!(text.contains(&format!(
-                "[warning CSA005] db container {} /data/db:",
+                "[warning VH005] db container {} /data/db:",
                 name.escape_debug()
             )));
             assert!(!text.contains('\x1b'));
@@ -679,7 +679,7 @@ fn offline_file_options_accept_unusual_filenames() {
                     "{selected} {name:?} {equals}"
                 );
                 let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-                assert_eq!(report["findings"][0]["code"], "CSA002");
+                assert_eq!(report["findings"][0]["code"], "VH002");
                 assert!(output.stderr.is_empty());
             }
         }
@@ -1023,7 +1023,7 @@ else:
                         .as_array()
                         .unwrap()
                         .iter()
-                        .any(|finding| finding["code"] == "CSA006")
+                        .any(|finding| finding["code"] == "VH006")
                 );
             }
             let calls: Vec<Value> = log
@@ -1539,7 +1539,7 @@ esac
     });
     assert_eq!(output.status.code(), Some(1));
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(json["findings"][0]["code"], "CSA002");
+    assert_eq!(json["findings"][0]["code"], "VH002");
     assert_eq!(json["daemon_id"], "fixture-daemon");
     assert_eq!(json["project_name"], "fixture");
     assert_eq!(json["tool_version"], env!("CARGO_PKG_VERSION"));
@@ -1799,7 +1799,7 @@ esac
         if case == "missing" {
             assert_eq!(report["complete"], false);
             assert!(report["services"][0]["image_id"].is_null());
-            assert_eq!(report["findings"][0]["code"], "CSA004");
+            assert_eq!(report["findings"][0]["code"], "VH004");
             assert!(
                 report["findings"][0]["message"]
                     .as_str()
@@ -1810,7 +1810,7 @@ esac
             assert_eq!(report["complete"], true);
             assert_eq!(report["services"][0]["image_id"], "sha256:built");
             assert_eq!(report["services"][0]["image_volumes"], json!(["/built"]));
-            assert_eq!(report["findings"][0]["code"], "CSA001");
+            assert_eq!(report["findings"][0]["code"], "VH001");
         }
         if case == "stale" {
             assert_eq!(
@@ -1818,7 +1818,7 @@ esac
                 "sha256:old-build"
             );
             assert!(report["findings"].as_array().unwrap().iter().any(|f| {
-                f["code"] == "CSA005"
+                f["code"] == "VH005"
                     && f["message"]
                         .as_str()
                         .unwrap()
@@ -1914,7 +1914,7 @@ fn offline_build_only_image_names_are_not_inferred() {
     assert!(report["services"][0]["image"].is_null());
     assert!(report["services"][0]["image_id"].is_null());
     assert!(report["services"][0]["image_volumes"].is_null());
-    assert_eq!(report["findings"][0]["code"], "CSA004");
+    assert_eq!(report["findings"][0]["code"], "VH004");
 }
 
 #[cfg(unix)]
@@ -1974,13 +1974,13 @@ esac
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|f| f["code"] == "CSA001" && f["service"] == "db")
+                .any(|f| f["code"] == "VH001" && f["service"] == "db")
         );
         let unknowns: Vec<_> = report["findings"]
             .as_array()
             .unwrap()
             .iter()
-            .filter(|f| f["code"] == "CSA004")
+            .filter(|f| f["code"] == "VH004")
             .collect();
         assert_eq!(unknowns.len(), usize::from(missing));
         if missing {
@@ -2039,7 +2039,7 @@ esac
     assert_eq!(report["complete"], false);
     assert!(report["services"][0]["image_id"].is_null());
     assert!(report["services"][0]["image_volumes"].is_null());
-    assert_eq!(report["findings"][0]["code"], "CSA004");
+    assert_eq!(report["findings"][0]["code"], "VH004");
     assert!(
         !report["findings"]
             .as_array()
@@ -2307,7 +2307,7 @@ esac
         TestProcess::spawn(command, Some(&pids)).output()
     });
     assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stdout).contains("CSA002"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("VH002"));
 }
 
 #[cfg(target_os = "linux")]

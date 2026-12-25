@@ -202,12 +202,10 @@ impl Report {
             return Err("Complete snapshot contains no services.".to_owned());
         }
         for finding in &self.findings {
-            let expected = match finding.code.as_str() {
-                "CSA001" | "CSA002" | "CSA003" | "CSA005" => "warning",
-                "CSA004" | "CSA006" | "CSA007" => "unknown",
-                "CSA100" => "info",
-                _ => return Err("Snapshot contains an unsupported finding code.".to_owned()),
-            };
+            let expected = crate::findings::lookup(&finding.code)
+                .filter(|metadata| metadata.code == finding.code)
+                .ok_or("Snapshot contains an unsupported finding code.")?
+                .level;
             if finding.level != expected || (self.complete && finding.level == "unknown") {
                 return Err("Snapshot finding level is inconsistent with its evidence.".to_owned());
             }

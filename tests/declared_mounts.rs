@@ -199,7 +199,7 @@ fn file_target_aliases_and_duplicate_explicit_volumes_stay_unknown() {
                 report
                     .findings
                     .iter()
-                    .any(|finding| finding.code == "CSA007"
+                    .any(|finding| finding.code == "VH007"
                         && finding.message == "Duplicate mount target.")
             );
             assert_eq!(report.services[0].configured_mounts.len(), 1);
@@ -216,7 +216,7 @@ fn file_target_aliases_and_duplicate_explicit_volumes_stay_unknown() {
         );
         assert_eq!(report.exit_code(), 2);
         assert_eq!(report.findings.len(), 1);
-        assert_eq!(report.findings[0].code, "CSA007");
+        assert_eq!(report.findings[0].code, "VH007");
         assert_eq!(report.findings[0].message, "Duplicate mount target.");
     }
 }
@@ -241,7 +241,7 @@ fn covered_file_declarations_still_validate_definitions_and_identities() {
             let report = inspect(desired, None);
             assert_eq!(report.exit_code(), 2, "{kind}");
             assert_eq!(report.findings.len(), 1);
-            assert_eq!(report.findings[0].code, "CSA006");
+            assert_eq!(report.findings[0].code, "VH006");
             assert!(!serde_json::to_string(&report).unwrap().contains("PRIVATE_"));
         }
         let mut desired = compose(
@@ -255,7 +255,7 @@ fn covered_file_declarations_still_validate_definitions_and_identities() {
         let report = inspect(desired, None);
         assert_eq!(report.exit_code(), 2);
         assert_eq!(report.findings.len(), 1);
-        assert_eq!(report.findings[0].code, "CSA007");
+        assert_eq!(report.findings[0].code, "VH007");
         assert_eq!(
             report.findings[0].message,
             "Invalid secret or config declaration identity."
@@ -286,14 +286,14 @@ fn declared_files_still_compare_source_type_mode_missing_and_extra_mounts() {
             assert_eq!(report.exit_code(), exit, "{kind} {field}");
             assert!(report.findings.iter().any(|finding| finding.code
                 == if field == "RW" && exit == 2 {
-                    "CSA006"
+                    "VH006"
                 } else {
-                    "CSA005"
+                    "VH005"
                 }));
         }
         let report = inspect(desired.clone(), Some(json!([])));
         assert_eq!(report.exit_code(), 1);
-        assert_eq!(report.findings[0].code, "CSA005");
+        assert_eq!(report.findings[0].code, "VH005");
         for mount in [
             json!({"Type":"bind","Source":"/private","Destination":"/run/secrets/undeclared","RW":false}),
             json!({"Type":"tmpfs","Destination":"/run/secrets/undeclared","RW":false}),
@@ -322,7 +322,7 @@ fn unsupported_definitions_remain_unknown_without_exposing_values() {
             let report = inspect(desired, None);
             assert_eq!(report.exit_code(), 2);
             assert!(report.services[0].configured_mounts.is_empty());
-            assert_eq!(report.findings[0].code, "CSA006");
+            assert_eq!(report.findings[0].code, "VH006");
             assert!(!serde_json::to_string(&report).unwrap().contains("PRIVATE_"));
         }
         let report = inspect(
@@ -375,7 +375,7 @@ fn invalid_logical_file_keys_keep_bind_evidence_without_invalid_declarations() {
                 assert!(report.findings.is_empty());
             } else {
                 assert_eq!(report.findings.len(), 1);
-                assert_eq!(report.findings[0].code, "CSA007");
+                assert_eq!(report.findings[0].code, "VH007");
                 assert_eq!(report.findings[0].level, "unknown");
                 assert!(Baseline::from_report(&report).is_err());
             }

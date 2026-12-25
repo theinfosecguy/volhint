@@ -74,7 +74,7 @@ The resulting report records the resolved reference and inspected image ID.
 This does not establish that the local image matches the current build context.
 
 Each distinct local image is inspected separately. Unavailable image metadata
-produces a service-level `CSA004` naming the image; other services are still
+produces a service-level `VH004` naming the image; other services are still
 audited, and the report exits 2. Failed inspection output is discarded and daemon
 identity is checked again and must match. Collection ends with another matching
 identity check, so switching Docker daemons discards the collected evidence. Malformed output, collection failures, and timeouts
@@ -134,16 +134,20 @@ option name.
 
 | Code | Meaning |
 | --- | --- |
-| `CSA001` | Image-declared volume has no exact explicit mount. |
-| `CSA002` | Image-declared child volume hides part of a parent mount. |
-| `CSA003` | Compose requests an anonymous volume, or container evidence proves one is deployed. |
-| `CSA004` | Required image metadata is unavailable. |
-| `CSA005` | Observed mount or image differs from the supplied desired configuration. |
-| `CSA006` | Evidence is missing, unassociated, or insufficient to assess a mount. |
-| `CSA007` | Unsupported or ambiguous configuration. |
-| `CSA100` | Explicit tmpfs is intentionally transient. |
+| `VH001` | Image-declared volume has no exact explicit mount. |
+| `VH002` | Image-declared child volume hides part of a parent mount. |
+| `VH003` | Compose requests an anonymous volume, or container evidence proves one is deployed. |
+| `VH004` | Required image metadata is unavailable. |
+| `VH005` | Observed mount or image differs from the supplied desired configuration. |
+| `VH006` | Evidence is missing, unassociated, or insufficient to assess a mount. |
+| `VH007` | Unsupported or ambiguous configuration. |
+| `VH100` | Explicit tmpfs is intentionally transient. |
 
-When an image volume lacks an exact or parent mount, `CSA001` also names one
+Saved reports and baselines using the earlier `CSA001`–`CSA007` and `CSA100` codes
+still load. They are normalized to `VH` codes before validation, comparison and
+baseline matching; new output always uses `VH` codes.
+
+When an image volume lacks an exact or parent mount, `VH001` also names one
 configured child mount, if present. That child does not cover the image volume;
 the report chooses the first child target in lexical order.
 
@@ -318,7 +322,7 @@ and 2 means unknown or failed evidence. See the [lineage workflow](workflows.md#
 - **Docker daemon access failed:** the read-only daemon-identity check could not
   reach the daemon. Check the Docker context, connection environment, and socket
   permissions before checking whether images exist locally.
-- **Image metadata unavailable (`CSA004`):** check `docker image inspect IMAGE`
+- **Image metadata unavailable (`VH004`):** check `docker image inspect IMAGE`
   for the named image. Images must already exist locally. A successful daemon
   check does not prove that each image can be inspected with your permissions.
 - **Exit 2 with a JSON report:** read the `unknown` findings and `complete` field.

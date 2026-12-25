@@ -149,7 +149,7 @@ def run_case(binary, name, service_count, mounts_per_service):
     started = None
     try:
         supplied = inputs(service_count, mounts_per_service)
-        with tempfile.TemporaryDirectory(prefix="compose-storage-stress-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="volhint-offline-stress-") as temporary:
             directory = Path(temporary)
             command = [str(binary)]
             for kind, value in supplied.items():

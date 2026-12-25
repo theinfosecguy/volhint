@@ -88,7 +88,7 @@ fn one_stdin_input_matches_a_regular_file_and_never_echoes_bad_json() {
         let value: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(value, expected);
         assert_eq!(value["complete"], true);
-        assert_eq!(value["findings"][0]["code"], "CSA002");
+        assert_eq!(value["findings"][0]["code"], "VH002");
         assert!(output.stderr.is_empty());
     }
     let mut process = consumer(Path::new("-"), &fixture("images.json"));

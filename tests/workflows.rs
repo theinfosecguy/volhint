@@ -132,7 +132,7 @@ fn baseline_changes_exit_status_without_hiding_findings_or_changed_storage() {
     let output = audit(None, Some(&baseline));
     assert_eq!(output.status.code(), Some(0));
     let assessed: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(assessed["findings"][0]["code"], "CSA002");
+    assert_eq!(assessed["findings"][0]["code"], "VH002");
     assert_eq!(assessed["baseline_summary"]["existing_warnings"], 1);
     assert_eq!(assessed["baseline_summary"]["new_warnings"], 0);
     let mut containers: Value =
@@ -149,7 +149,7 @@ fn baseline_changes_exit_status_without_hiding_findings_or_changed_storage() {
     assert_eq!(output.status.code(), Some(1));
     let assessed: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(assessed["baseline_summary"]["new_warnings"], 1);
-    assert_eq!(assessed["findings"][0]["code"], "CSA002");
+    assert_eq!(assessed["findings"][0]["code"], "VH002");
 }
 
 #[test]

@@ -226,9 +226,9 @@ fn empty_container_names_fall_back_to_ids_and_service_findings_stay_service_wide
         Some(actual),
     );
     assert_eq!(report.findings.len(), 2);
-    assert_eq!(report.findings[0].code, "CSA003");
+    assert_eq!(report.findings[0].code, "VH003");
     assert!(report.findings[0].container.is_none());
-    assert_eq!(report.findings[1].code, "CSA005");
+    assert_eq!(report.findings[1].code, "VH005");
     assert_eq!(
         report.findings[1].container.as_deref(),
         Some("aaaaaaaaaaaa")
@@ -287,7 +287,7 @@ fn missing_false_or_unrecognized_oneoff_labels_keep_container_evidence() {
         assert_eq!(report.exit_code(), 2, "{oneoff:?}");
         assert_eq!(report.services[0].containers.len(), 1);
         assert!(report.findings.iter().any(
-            |finding| finding.code == "CSA006" && finding.target.as_deref() == Some("/scratch")
+            |finding| finding.code == "VH006" && finding.target.as_deref() == Some("/scratch")
         ));
     }
 }
@@ -338,7 +338,7 @@ fn shadowed_parent_fixture_reports_the_implicit_child() {
     let report = audit(&compose, &images, Some(&containers));
     assert_eq!(report.exit_code(), 1);
     assert_eq!(report.findings.len(), 1);
-    assert_eq!(report.findings[0].code, "CSA002");
+    assert_eq!(report.findings[0].code, "VH002");
     assert_eq!(
         report.services[0].containers[0].mounts[1].classification,
         "anonymous_volume"
@@ -364,7 +364,7 @@ fn explicit_anonymous_is_a_warning_but_exact_tmpfs_is_an_intentional_control() {
         None,
     );
     assert_eq!(anonymous.exit_code(), 1);
-    assert_eq!(anonymous.findings[0].code, "CSA003");
+    assert_eq!(anonymous.findings[0].code, "VH003");
     let tmpfs = inspect(compose(json!([{"type":"tmpfs","target":"/data/db"}])), None);
     assert_eq!(tmpfs.exit_code(), 0);
     assert_eq!(tmpfs.findings[0].level, "info");
@@ -376,8 +376,8 @@ fn distinct_path_prefixes_are_not_parent_mounts() {
         compose(json!([{"type":"bind","source":"/host","target":"/database"}])),
         None,
     );
-    assert_eq!(report.findings[0].code, "CSA001");
-    assert!(!report.findings.iter().any(|f| f.code == "CSA002"));
+    assert_eq!(report.findings[0].code, "VH001");
+    assert!(!report.findings.iter().any(|f| f.code == "VH002"));
 }
 
 #[test]
@@ -410,7 +410,7 @@ fn uncovered_image_volumes_name_one_configured_child_at_a_component_boundary() {
             let report = audit(&desired, &images, None);
             assert_eq!(report.findings.len(), 1);
             let finding = &report.findings[0];
-            assert_eq!(finding.code, "CSA001");
+            assert_eq!(finding.code, "VH001");
             assert_eq!(finding.target.as_deref(), Some(path));
             if let Some(child) = child {
                 assert!(
@@ -574,14 +574,14 @@ fn image_volumes_use_the_nearest_component_ancestor_and_exact_mounts() {
     let findings: Vec<_> = report
         .findings
         .iter()
-        .filter(|f| f.code == "CSA002")
+        .filter(|f| f.code == "VH002")
         .collect();
     assert_eq!(findings.len(), 2);
     assert_eq!(findings[0].target.as_deref(), Some("/data/db/log"));
     assert!(findings[0].message.contains("tmpfs mount at /data/db."));
     assert_eq!(findings[1].target.as_deref(), Some("/database"));
     assert!(findings[1].message.contains("bind mount at /."));
-    assert!(!report.findings.iter().any(|f| f.code == "CSA001"));
+    assert!(!report.findings.iter().any(|f| f.code == "VH001"));
 }
 
 #[test]
@@ -617,14 +617,14 @@ fn image_volume_ancestors_skip_sibling_mounts_at_component_boundaries() {
         let finding = &report.findings[0];
         assert_eq!(finding.target.as_deref(), Some(path));
         if let Some(parent) = parent {
-            assert_eq!(finding.code, "CSA002");
+            assert_eq!(finding.code, "VH002");
             assert!(
                 finding
                     .message
                     .contains(&format!("bind mount at {parent}."))
             );
         } else {
-            assert_eq!(finding.code, "CSA001");
+            assert_eq!(finding.code, "VH001");
         }
     }
 }
@@ -644,7 +644,7 @@ fn image_volume_ancestors_handle_deep_paths_with_long_sibling_mounts() {
     .unwrap();
     let report = audit(&desired, &images, None);
     assert_eq!(report.findings.len(), 1);
-    assert_eq!(report.findings[0].code, "CSA002");
+    assert_eq!(report.findings[0].code, "VH002");
     assert_eq!(report.findings[0].target.as_deref(), Some(path.as_str()));
     assert!(report.findings[0].message.contains("bind mount at /dir."));
 }
@@ -850,7 +850,7 @@ fn actual_wrong_source_type_mode_or_missing_mount_is_reported() {
     ] {
         let report = inspect(desired.clone(), Some(container(actual, json!({}))));
         assert_eq!(report.exit_code(), 1);
-        assert!(report.findings.iter().any(|f| f.code == "CSA005"));
+        assert!(report.findings.iter().any(|f| f.code == "VH005"));
     }
 }
 
@@ -870,9 +870,9 @@ fn missing_or_empty_container_image_identity_is_incomplete() {
         assert!(!report.complete);
         assert_eq!(report.exit_code(), 2);
         assert!(report.findings.iter().any(|f| {
-            f.code == "CSA006" && f.level == "unknown" && f.service.as_deref() == Some("db")
+            f.code == "VH006" && f.level == "unknown" && f.service.as_deref() == Some("db")
         }));
-        assert!(!report.findings.iter().any(|f| f.code == "CSA005"));
+        assert!(!report.findings.iter().any(|f| f.code == "VH005"));
     }
 }
 
@@ -895,9 +895,9 @@ fn missing_or_empty_target_image_identity_is_incomplete_only_for_deployed_compar
         assert!(!report.complete);
         assert_eq!(report.exit_code(), 2);
         assert!(report.findings.iter().any(|f| {
-            f.code == "CSA006" && f.level == "unknown" && f.service.as_deref() == Some("db")
+            f.code == "VH006" && f.level == "unknown" && f.service.as_deref() == Some("db")
         }));
-        assert!(!report.findings.iter().any(|f| f.code == "CSA005"));
+        assert!(!report.findings.iter().any(|f| f.code == "VH005"));
         for containers in [None, Some(&[][..])] {
             let report = audit(&desired, &images, containers);
             assert!(report.complete);
@@ -920,7 +920,7 @@ fn known_container_image_identities_are_compared() {
         assert!(report.complete);
         assert_eq!(report.exit_code(), exit_code);
         assert_eq!(
-            report.findings.iter().any(|f| f.code == "CSA005"),
+            report.findings.iter().any(|f| f.code == "VH005"),
             exit_code == 1
         );
     }
@@ -945,7 +945,7 @@ fn duplicate_observed_targets_are_incomplete_after_normalization() {
         assert_eq!(report.exit_code(), 2, "{target} from {source}");
         assert!(!report.complete);
         assert!(report.findings.iter().any(|f| {
-            f.code == "CSA007"
+            f.code == "VH007"
                 && f.level == "unknown"
                 && f.target.as_deref() == Some("/data/db")
                 && f.message.contains("Duplicate observed mount target")
@@ -1008,10 +1008,10 @@ fn configured_named_volume_does_not_override_a_different_deployed_origin() {
             report.services[0].containers[0].mounts[0].classification,
             classification
         );
-        assert!(report.findings.iter().any(|f| f.code == "CSA005"));
+        assert!(report.findings.iter().any(|f| f.code == "VH005"));
         assert_eq!(report.complete, classification != "volume_origin_unknown");
         assert_eq!(
-            report.findings.iter().any(|f| f.code == "CSA003"),
+            report.findings.iter().any(|f| f.code == "VH003"),
             classification == "anonymous_volume"
         );
     }
@@ -1031,7 +1031,7 @@ fn named_volume_classification_requires_a_resolved_engine_name() {
         report.services[0].containers[0].mounts[0].classification,
         "explicit_or_reused_volume"
     );
-    assert!(!report.findings.iter().any(|f| f.code == "CSA003"));
+    assert!(!report.findings.iter().any(|f| f.code == "VH003"));
 }
 
 #[test]
@@ -1055,14 +1055,14 @@ fn proven_anonymous_volumes_warn_with_missing_or_build_only_image_metadata() {
             "anonymous_volume"
         );
         assert!(report.findings.iter().any(|f| {
-            f.code == "CSA003" && f.level == "warning" && f.target.as_deref() == Some("/extra")
+            f.code == "VH003" && f.level == "warning" && f.target.as_deref() == Some("/extra")
         }));
-        assert!(report.findings.iter().any(|f| f.code == "CSA004"));
+        assert!(report.findings.iter().any(|f| f.code == "VH004"));
         assert!(
             report
                 .findings
                 .iter()
-                .any(|f| { f.code == "CSA006" && f.target.as_deref() == Some("/extra") })
+                .any(|f| { f.code == "VH006" && f.target.as_deref() == Some("/extra") })
         );
     }
 }
@@ -1074,8 +1074,8 @@ fn observed_anonymous_warning_does_not_duplicate_a_configured_or_image_warning()
         json!({}),
     );
     for (volumes, code) in [
-        (json!([{"type":"volume","target":"/data/db"}]), "CSA003"),
-        (json!([]), "CSA001"),
+        (json!([{"type":"volume","target":"/data/db"}]), "VH003"),
+        (json!([]), "VH001"),
     ] {
         let report = inspect(compose(volumes), Some(actual.clone()));
         assert_eq!(report.exit_code(), 1);
@@ -1092,12 +1092,12 @@ fn unknown_actual_origin_and_extra_mounts_are_incomplete() {
     );
     let report = inspect(compose(json!([])), Some(actual.clone()));
     assert_eq!(report.exit_code(), 2);
-    assert!(!report.findings.iter().any(|f| f.code == "CSA003"));
+    assert!(!report.findings.iter().any(|f| f.code == "VH003"));
     actual[0]["Mounts"] =
         json!([{"Type":"bind","Source":"/secret","Destination":"/run/secrets/config","RW":false}]);
     let report = inspect(compose(json!([])), Some(actual));
     assert_eq!(report.exit_code(), 2);
-    assert!(!report.findings.iter().any(|f| f.code == "CSA003"));
+    assert!(!report.findings.iter().any(|f| f.code == "VH003"));
     assert!(
         report
             .findings
@@ -1136,7 +1136,7 @@ fn short_and_long_tmpfs_read_only_modes_are_preserved_and_compared() {
                 assert!(report.complete);
                 assert_eq!(report.exit_code(), i32::from(desired_ro != actual_ro));
                 assert_eq!(
-                    report.findings.iter().any(|f| f.code == "CSA005"),
+                    report.findings.iter().any(|f| f.code == "VH005"),
                     desired_ro != actual_ro
                 );
                 let json = serde_json::to_value(report).unwrap();
@@ -1324,6 +1324,6 @@ fn missing_actual_access_mode_is_not_assumed_to_match() {
         report
             .findings
             .iter()
-            .any(|f| f.code == "CSA006" && f.message.contains("RW"))
+            .any(|f| f.code == "VH006" && f.message.contains("RW"))
     );
 }

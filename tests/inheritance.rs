@@ -351,13 +351,13 @@ fn anonymous_and_reused_origins_follow_source_creation_evidence() {
         report
             .findings
             .iter()
-            .any(|finding| finding.code == "CSA003" && finding.service.as_deref() == Some("app"))
+            .any(|finding| finding.code == "VH003" && finding.service.as_deref() == Some("app"))
     );
     assert!(
         !report
             .findings
             .iter()
-            .any(|finding| finding.code == "CSA001")
+            .any(|finding| finding.code == "VH001")
     );
     actual[0]["HostConfig"]["Mounts"][0]["Source"] = json!("created-data");
     let report = inspect(desired, Some(actual));
@@ -521,7 +521,7 @@ fn missing_external_sources_and_ambiguous_service_replicas_stay_unknown() {
         assert_eq!(report.exit_code(), 2, "{reference}");
         assert!(
             !report.findings.iter().any(
-                |finding| finding.code == "CSA001" && finding.service.as_deref() == Some("app")
+                |finding| finding.code == "VH001" && finding.service.as_deref() == Some("app")
             )
         );
     }
@@ -621,7 +621,7 @@ fn direct_mounts_override_inheritance_and_mode_changes_still_warn() {
         report
             .findings
             .iter()
-            .any(|finding| finding.code == "CSA005" && finding.service.as_deref() == Some("app"))
+            .any(|finding| finding.code == "VH005" && finding.service.as_deref() == Some("app"))
     );
 }
 

@@ -26,7 +26,7 @@ fn storage_warning_names_the_exact_fix_and_preserves_the_machine_report() {
     let machine = run(true);
     assert_eq!(machine.status.code(), Some(1));
     let report: serde_json::Value = serde_json::from_slice(&machine.stdout).unwrap();
-    assert_eq!(report["findings"][0]["code"], "CSA002");
+    assert_eq!(report["findings"][0]["code"], "VH002");
     assert_eq!(report["findings"][0]["target"], "/data/db");
     assert!(report["findings"][0].get("hint").is_none());
 }

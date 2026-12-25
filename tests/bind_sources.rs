@@ -81,7 +81,7 @@ fn windows_host_replays_compare_and_apply_baselines_across_drive_slashes() {
         assert!(original.complete);
         original.validate_snapshot().unwrap();
         assert_eq!(original.findings.len(), 1);
-        assert_eq!(original.findings[0].code, "CSA002");
+        assert_eq!(original.findings[0].code, "VH002");
         let current = replay(equivalent, equivalent, false);
         assert!(current.complete);
         assert_eq!(compare(&original, &current).unwrap().exit_code(), 0);
@@ -115,7 +115,7 @@ fn windows_source_ambiguity_stays_incomplete_in_either_evidence_side() {
                 report
                     .findings
                     .iter()
-                    .any(|finding| finding.code == "CSA007")
+                    .any(|finding| finding.code == "VH007")
             );
             assert!(Baseline::from_report(&report).is_err());
         }

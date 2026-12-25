@@ -76,6 +76,7 @@ struct ObservedMount {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct WarningAllowance {
+    #[serde(deserialize_with = "crate::findings::deserialize_code")]
     code: String,
     target: Option<String>,
     count: usize,
@@ -188,11 +189,10 @@ impl Baseline {
             }
             let mut warnings = BTreeSet::new();
             for warning in &service.warnings {
-                if !matches!(
-                    warning.code.as_str(),
-                    "CSA001" | "CSA002" | "CSA003" | "CSA005"
-                ) || warning.count == 0
-                    || warning.target.is_none() && warning.code != "CSA005"
+                if crate::findings::lookup(&warning.code).is_none_or(|metadata| {
+                    metadata.code != warning.code || metadata.level != "warning"
+                }) || warning.count == 0
+                    || warning.target.is_none() && warning.code != "VH005"
                     || !warnings.insert((&warning.code, &warning.target))
                 {
                     return Err("Invalid or duplicate baseline warning.");

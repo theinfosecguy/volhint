@@ -20,7 +20,7 @@ spec.loader.exec_module(runner)
 
 def workflow_report():
     services, findings = [], []
-    for name, code in [('anonymous', 'CSA003'), ('shadow', 'CSA002')]:
+    for name, code in [('anonymous', 'VH003'), ('shadow', 'VH002')]:
         mount = {'type': 'volume', 'source': f'{name}-volume', 'target': '/data/db',
                  'classification': 'anonymous_volume', 'read_only': False}
         services.append({'service': name, 'image': 'fixture:1', 'image_id': 'sha256:fixture',

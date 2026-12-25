@@ -71,7 +71,7 @@ fn content_changes_warn_but_missing_options_and_identity_remain_unknown() {
             report
                 .findings
                 .iter()
-                .any(|finding| finding.code == "CSA005")
+                .any(|finding| finding.code == "VH005")
         );
     }
     let report = inspect(desired("tree/child"), Some(container(Value::Null)));
@@ -80,7 +80,7 @@ fn content_changes_warn_but_missing_options_and_identity_remain_unknown() {
         !report
             .findings
             .iter()
-            .any(|finding| finding.code == "CSA005")
+            .any(|finding| finding.code == "VH005")
     );
     let mut actual = container(json!({"Subpath":"tree/child"}));
     actual[0]["Mounts"][0]
@@ -93,7 +93,7 @@ fn content_changes_warn_but_missing_options_and_identity_remain_unknown() {
         !report
             .findings
             .iter()
-            .any(|finding| finding.code == "CSA005")
+            .any(|finding| finding.code == "VH005")
     );
     for (field, value) in [
         ("Name", json!("different")),
@@ -106,7 +106,7 @@ fn content_changes_warn_but_missing_options_and_identity_remain_unknown() {
             inspect(desired("tree/child"), Some(actual))
                 .findings
                 .iter()
-                .any(|finding| finding.code == "CSA005")
+                .any(|finding| finding.code == "VH005")
         );
     }
 }
@@ -300,7 +300,7 @@ fn subpath_options_cannot_prove_content_for_a_different_volume() {
             report
                 .findings
                 .iter()
-                .any(|finding| finding.code == "CSA007")
+                .any(|finding| finding.code == "VH007")
         );
         assert!(
             serde_json::to_value(&report).unwrap()["services"][0]["containers"][0]["mounts"][0]
