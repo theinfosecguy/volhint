@@ -79,6 +79,193 @@ fn file_backed_secrets_and_configs_keep_defaults_and_custom_targets() {
 }
 
 #[test]
+fn file_mounts_follow_volume_then_secret_then_config_precedence() {
+    for target in ["/entry", "/run/secrets/entry"] {
+        for (volume, secret, config, source, declaration) in [
+            (true, true, true, "/host/volume", None),
+            (true, true, false, "/host/volume", None),
+            (true, false, true, "/host/volume", None),
+            (false, true, true, "/host/secret", Some("secret")),
+            (false, true, false, "/host/secret", Some("secret")),
+            (false, false, true, "/host/config", Some("config")),
+        ] {
+            let mut desired = json!({"name":"fixture","services":{"app":{"image":"fixture:1"}},
+                "secrets":{"entry":{"file":"/host/secret"}},
+                "configs":{"entry":{"file":"/host/config"}}});
+            if volume {
+                desired["services"]["app"]["volumes"] =
+                    json!([{"type":"bind","source":source,"target":target}]);
+            }
+            for (kind, enabled, default) in [
+                ("secrets", secret, "/run/secrets/entry"),
+                ("configs", config, "/entry"),
+            ] {
+                if enabled {
+                    desired["services"]["app"][kind] = if target == default {
+                        json!(["entry"])
+                    } else {
+                        json!([{"source":"entry","target":target}])
+                    };
+                }
+            }
+            let read_only = !volume;
+            let report = inspect(
+                desired,
+                Some(json!([{
+                    "Type":"bind","Source":source,"Destination":target,"RW":!read_only
+                }])),
+            );
+            assert_eq!(
+                report.exit_code(),
+                0,
+                "{target}: {volume} {secret} {config}"
+            );
+            assert!(report.findings.is_empty());
+            let mut expected = json!({"type":"bind","source":source,
+                "target":target,"read_only":read_only});
+            if let Some(kind) = declaration {
+                expected["declaration"] = json!({"kind":kind,"source":"entry"});
+            }
+            let value = serde_json::to_value(&report).unwrap();
+            assert_eq!(value["services"][0]["configured_mounts"], json!([expected]));
+            let saved: Report = serde_json::from_value(value).unwrap();
+            saved.validate_snapshot().unwrap();
+            assert_eq!(compare(&report, &saved).unwrap().exit_code(), 0);
+            assert_eq!(
+                Baseline::from_report(&saved)
+                    .unwrap()
+                    .apply(&report)
+                    .unwrap()
+                    .new_warnings,
+                0
+            );
+        }
+    }
+}
+
+#[test]
+fn repeated_file_targets_keep_the_last_declaration_of_each_kind() {
+    for (kind, base, declaration) in [
+        ("secrets", "/run/secrets/entry", "secret"),
+        ("configs", "/entry", "config"),
+    ] {
+        let mut desired = compose(
+            kind,
+            json!(["entry",{"source":"last","target":base},{"source":"last","target":base}]),
+            json!({"file":"/host/first"}),
+        );
+        desired[kind]["last"] = json!({"file":"/host/last"});
+        let report = inspect(
+            desired,
+            Some(json!([{
+                "Type":"bind","Source":"/host/last","Destination":base,"RW":false
+            }])),
+        );
+        assert_eq!(report.exit_code(), 0, "{kind}");
+        assert!(report.findings.is_empty());
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            value["services"][0]["configured_mounts"],
+            json!([{
+                "type":"bind","source":"/host/last","target":base,"read_only":true,
+                "declaration":{"kind":declaration,"source":"last"}
+            }])
+        );
+        report.validate_snapshot().unwrap();
+    }
+}
+
+#[test]
+fn file_target_aliases_and_duplicate_explicit_volumes_stay_unknown() {
+    for kind in ["secrets", "configs"] {
+        for volume in [false, true] {
+            let mut desired = compose(
+                kind,
+                json!([{"source":"entry","target":"//entry/"}]),
+                json!({"file":"/host/entry"}),
+            );
+            if volume {
+                desired["services"]["app"]["volumes"] =
+                    json!([{"type":"bind","source":"/host/data","target":"/entry"}]);
+            } else {
+                desired["services"]["app"][kind]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"source":"entry","target":"/entry"}));
+            }
+            let report = inspect(desired, None);
+            assert_eq!(report.exit_code(), 2, "{kind} {volume}");
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|finding| finding.code == "CSA007"
+                        && finding.message == "Duplicate mount target.")
+            );
+            assert_eq!(report.services[0].configured_mounts.len(), 1);
+            assert!(Baseline::from_report(&report).is_err());
+            report.validate_snapshot().unwrap();
+        }
+    }
+    for target in ["/entry", "//entry/"] {
+        let report = inspect(
+            json!({"name":"fixture","services":{"app":{"image":"fixture:1",
+            "volumes":[{"type":"bind","source":"/host/first","target":"/entry"},
+                {"type":"bind","source":"/host/second","target":target}]}}}),
+            None,
+        );
+        assert_eq!(report.exit_code(), 2);
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].code, "CSA007");
+        assert_eq!(report.findings[0].message, "Duplicate mount target.");
+    }
+}
+
+#[test]
+fn covered_file_declarations_still_validate_definitions_and_identities() {
+    for kind in ["secrets", "configs"] {
+        for definition in [
+            json!({"external":true}),
+            json!({"environment":"PRIVATE_ENV"}),
+            json!({"content":"PRIVATE_CONTENT"}),
+            json!({"file":"/host/entry","driver":"PRIVATE_DRIVER"}),
+            json!({"file":"/host/entry","template_driver":"PRIVATE_TEMPLATE"}),
+        ] {
+            let mut desired = compose(
+                kind,
+                json!([{"source":"entry","target":"/entry"}]),
+                definition,
+            );
+            desired["services"]["app"]["volumes"] =
+                json!([{"type":"bind","source":"/host/data","target":"/entry"}]);
+            let report = inspect(desired, None);
+            assert_eq!(report.exit_code(), 2, "{kind}");
+            assert_eq!(report.findings.len(), 1);
+            assert_eq!(report.findings[0].code, "CSA006");
+            assert!(!serde_json::to_string(&report).unwrap().contains("PRIVATE_"));
+        }
+        let mut desired = compose(
+            kind,
+            json!([{"source":"PRIVATE_SOURCE/name","target":"/entry"}]),
+            json!({"file":"/host/entry"}),
+        );
+        desired[kind] = json!({"PRIVATE_SOURCE/name":{"file":"/host/entry"}});
+        desired["services"]["app"]["volumes"] =
+            json!([{"type":"bind","source":"/host/data","target":"/entry"}]);
+        let report = inspect(desired, None);
+        assert_eq!(report.exit_code(), 2);
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].code, "CSA007");
+        assert_eq!(
+            report.findings[0].message,
+            "Invalid secret or config declaration identity."
+        );
+        assert!(!serde_json::to_string(&report).unwrap().contains("PRIVATE_"));
+        report.validate_snapshot().unwrap();
+    }
+}
+
+#[test]
 fn declared_files_still_compare_source_type_mode_missing_and_extra_mounts() {
     for kind in ["secrets", "configs"] {
         let desired = compose(

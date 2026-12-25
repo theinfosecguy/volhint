@@ -706,7 +706,8 @@ fn configured_mounts(
         ),
         ("config", &service.configs, &compose.configs, "/"),
     ] {
-        for reference in references {
+        // Compose keeps the last secret or config at each raw target.
+        for reference in references.iter().rev() {
             let (source, target) = match reference {
                 FileReference::Short(source) => (source, None),
                 FileReference::Long { source, target } => (source, target.as_deref()),
@@ -750,7 +751,7 @@ fn configured_mounts(
             });
         }
     }
-    let mut seen = BTreeSet::new();
+    let mut seen = BTreeMap::new();
     let mut anonymous_warning_targets = BTreeSet::new();
     mounts.retain_mut(|mount| {
         if report.limited {
@@ -767,17 +768,29 @@ fn configured_mounts(
         if !report.reserve(&mount.resolved_source) {
             return false;
         }
-        match normalize_path(&mount.target) {
-            Ok(target) => mount.target = target,
+        let target = match normalize_path(&mount.target) {
+            Ok(target) => target,
             Err(reason) => {
                 report.finding("CSA007", "unknown", Some(name), None, Some(&mount.target), reason);
                 return false;
             }
+        };
+        let raw_target = std::mem::replace(&mut mount.target, target);
+        let declared_file = mount.declaration.is_some();
+        if mount.declaration.as_ref().is_some_and(|declaration| !declaration.valid()) {
+            report.finding("CSA007", "unknown", Some(name), None, Some(&mount.target), "Invalid secret or config declaration identity.");
+            mount.declaration = None;
         }
-        if !seen.insert(mount.target.clone()) {
-            report.finding("CSA007", "unknown", Some(name), None, Some(&mount.target), "Duplicate mount target.");
+        if let Some(previous) = seen.get(&mount.target) {
+            if !declared_file || previous != &raw_target {
+                report.finding("CSA007", "unknown", Some(name), None, Some(&mount.target), "Duplicate mount target.");
+            }
             return false;
         }
+        if !report.reserve(&raw_target) {
+            return false;
+        }
+        seen.insert(mount.target.clone(), raw_target);
         if !matches!(mount.kind.as_str(), "bind" | "volume" | "tmpfs") {
             report.finding("CSA007", "unknown", Some(name), None, Some(&mount.target), "Unsupported mount type; persistence was not assessed.");
         }
@@ -804,13 +817,9 @@ fn configured_mounts(
         } else if mount.kind == "tmpfs" {
             report.finding("CSA100", "info", Some(name), None, Some(&mount.target), "Explicit tmpfs: this storage is intentionally transient.");
         }
-        if mount.declaration.as_ref().is_some_and(|declaration| !declaration.valid()) {
-            report.finding("CSA007", "unknown", Some(name), None, Some(&mount.target), "Invalid secret or config declaration identity.");
-            mount.declaration = None;
-        }
         true
     });
-    let direct_targets = seen;
+    let direct_targets = seen.into_keys().collect();
     (mounts, direct_targets, anonymous_warning_targets)
 }
 

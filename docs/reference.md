@@ -178,6 +178,9 @@ Compose input retain Compose's read-write default.
 File-backed Compose secrets and configs appear as read-only configured bind
 mounts, with optional `declaration` containing their `kind` (`secret` or `config`)
 and Compose `source` key. Snapshots, comparisons and baselines retain that identity.
+At an identical raw target, volumes take precedence over secrets, then configs.
+Repeated secret or config declarations use the last entry. Equivalent target
+spellings and duplicate explicit volume targets remain unknown.
 
 `volhint diff BEFORE.json AFTER.json [--json]` compares saved reports. Exit 1
 means changes and exit 2 means invalid or incomparable evidence.
