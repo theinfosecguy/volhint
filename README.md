@@ -37,9 +37,11 @@ volumes:
 
 Changing mounts does not migrate existing data. Back up and migrate an existing
 service's data before recreating its containers.
+See the [PostgreSQL 18 example](docs/postgresql.md) for a version-specific case.
 
 ## Quick start
 
+Published binary archives are listed under [Releases](https://github.com/theinfosecguy/volhint/releases).
 From a checkout, with Rust 1.88 or newer:
 
 ```sh
@@ -49,7 +51,8 @@ volhint --live -f compose.yaml
 
 Ensure Cargo's bin directory is on `PATH`. Live inspection needs Docker with
 the Compose plugin and images already present locally. Add `--json` for machine
-output, or repeat `-f` to include overrides. Omit `-f` to use Compose discovery
+output ([schema](docs/report.schema.json)), or `--sarif` for SARIF 2.1.0. Use
+`--explain VH002` to explain a finding without Docker. Repeat `-f` to include overrides. Omit `-f` to use Compose discovery
 and `COMPOSE_FILE`; pass the same project/profile options used for deployment. Volhint never pulls images or starts
 containers.
 
@@ -67,16 +70,23 @@ See [capture, comparison and CI recipes](docs/workflows.md).
 
 ## Try it without Docker
 
-This included fixture reproduces the anonymous child volume:
+With `volhint` on `PATH`, run this included fixture from the checkout or extracted
+archive root to reproduce the anonymous child volume:
 
 ```sh
-cargo run --locked -- \
+volhint \
   --compose tests/fixtures/shadowed-compose.json \
   --images tests/fixtures/images.json \
   --containers tests/fixtures/shadowed-containers.json
 ```
 
-Expect `VH002` and exit **1**. An exact named volume or bind at `/data/db` is
+Output excerpt, with synthetic fixture names and no environment values:
+
+```text
+[warning VH002] db /data/db: The image declares a volume here, inside the bind mount at /data. Docker creates a separate anonymous child volume, hiding this part of the parent mount; writes here do not reach the parent source.
+```
+
+Expect exit **1**. An exact named volume or bind at `/data/db` is
 the clean control; explicit tmpfs is reported as intentionally transient.
 
 ## Results and scope
@@ -86,10 +96,10 @@ the clean control; explicit tmpfs is reported as intentionally transient.
 | `0` | No warning found within the supported checks. |
 | `1` | At least one warning. |
 | `2` | Invalid input, command failure, or incomplete evidence. |
+| `130` | Live inspection interrupted. |
 
 Use `--distinct-exit-codes` with audit or `diff` to give emitted incomplete reports
 exit **3**, keeping errors at **2**. Findings remain visible.
-| `130` | Live inspection interrupted. |
 
 Use `volhint orphans before.json` after replacement to check proven anonymous
 volume names captured in an earlier live report. It checks all current container
