@@ -156,6 +156,52 @@ fn distinct_path_prefixes_are_not_parent_mounts() {
 }
 
 #[test]
+fn uncovered_image_volumes_name_one_configured_child_at_a_component_boundary() {
+    for (path, targets, child) in [
+        (
+            "/var/lib/postgresql",
+            vec!["/var/lib/postgresql/data"],
+            Some("/var/lib/postgresql/data"),
+        ),
+        (
+            "/data",
+            vec!["/data-a", "/data/z", "/data/a/nested"],
+            Some("/data/a/nested"),
+        ),
+        ("/", vec!["/z", "/a/data"], Some("/a/data")),
+        ("/data", vec!["/database", "/data-a"], None),
+        ("/data", vec!["/data-a", "/elsewhere/child"], None),
+    ] {
+        for targets in [targets.clone(), targets.into_iter().rev().collect()] {
+            let mounts: Vec<_> = targets
+                .iter()
+                .map(|target| json!({"type":"bind", "source":"/host", "target":target}))
+                .collect();
+            let desired = serde_json::from_value(compose(json!(mounts))).unwrap();
+            let images: Vec<Image> = serde_json::from_value(json!([
+                {"RepoTags":["audit-fixture:1"], "Config":{"Volumes":{path:{}}}}
+            ]))
+            .unwrap();
+            let report = audit(&desired, &images, None);
+            assert_eq!(report.findings.len(), 1);
+            let finding = &report.findings[0];
+            assert_eq!(finding.code, "CSA001");
+            assert_eq!(finding.target.as_deref(), Some(path));
+            if let Some(child) = child {
+                assert!(
+                    finding
+                        .message
+                        .contains(&format!("bind mount at {child} is below"))
+                );
+                assert_eq!(finding.message.matches("is below this volume").count(), 1);
+            } else {
+                assert!(!finding.message.contains("is below this volume"));
+            }
+        }
+    }
+}
+
+#[test]
 fn image_indexes_preserve_aliases_and_first_matching_inspection() {
     let images: Vec<Image> = serde_json::from_value(json!([
         {"Id":"sha256:first", "RepoTags":["redis:7", "sha256:conflict", "odd-id:latest"],

@@ -124,6 +124,10 @@ option name.
 | `CSA007` | Unsupported or ambiguous configuration. |
 | `CSA100` | Explicit tmpfs is intentionally transient. |
 
+When an image volume lacks an exact or parent mount, `CSA001` also names one
+configured child mount, if present. That child does not cover the image volume;
+the report chooses the first child target in lexical order.
+
 Exit **0** means no warning was observed in the supported checks. Exit **1**
 means at least one warning. Exit **2** means invalid input, a command/I/O error,
 or incomplete evidence; incomplete evidence takes precedence over warnings.

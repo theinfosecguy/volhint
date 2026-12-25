@@ -796,7 +796,17 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
             if let Some(parent) = parent {
                 report.finding("CSA002", "warning", Some(name), Some(path), format!("The image declares a volume here, inside the {} mount at {}. Docker creates a separate anonymous child volume, hiding this part of the parent mount; writes here do not reach the parent source.", parent.kind, parent.target));
             } else {
-                report.finding("CSA001", "warning", Some(name), Some(path), "The image declares this volume, but Compose supplies no exact mount. Docker creates an anonymous volume; a later down/up will not automatically reattach it.");
+                let prefix = format!("{}/", path.trim_end_matches('/'));
+                let child = mounts_by_target
+                    .range(prefix.as_str()..)
+                    .next()
+                    .filter(|(target, _)| target.starts_with(&prefix))
+                    .map(|(_, mount)| mount);
+                let mut message = "The image declares this volume, but Compose supplies no exact mount. Docker creates an anonymous volume; a later down/up will not automatically reattach it.".to_owned();
+                if let Some(child) = child {
+                    message.push_str(&format!(" The configured {} mount at {} is below this volume and does not cover it.", child.kind, child.target));
+                }
+                report.finding("CSA001", "warning", Some(name), Some(path), message);
             }
         }
         let mut container_reports = Vec::new();
