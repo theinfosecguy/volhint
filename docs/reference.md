@@ -141,7 +141,7 @@ Findings from deployed evidence name the affected container, using its ID when
 the name is empty. Their optional JSON `container` field preserves the raw
 identity. Service and image findings omit it; older saved reports still load.
 
-The JSON schema has `schema_version: 3`, `tool_version`, `project_name`, `daemon_id`, `complete`,
+The JSON schema has `schema_version: 4`, `tool_version`, `project_name`, `daemon_id`, `complete`,
 `actual_mounts_requested`, `services`, and `findings`. `complete` describes this
 check's evidence, not overall persistence safety. No deployed containers is a
 valid preflight state, and appears as an empty `containers` list. Without
@@ -156,14 +156,16 @@ are checked. Missing, false or unrecognized one-off labels retain normal auditin
 normalized Compose name and can be null when unknown offline. Live reports record
 the Docker daemon ID; offline reports have a null `daemon_id`. Observed mounts use
 `type`, matching configured mounts. Legacy schema 1 and 2 reports still load
-without provenance metadata and accept observed `kind`; supplying both names is
-rejected. Schema 3 validates provenance metadata. Known different daemon or
+without provenance metadata. Saved reports accept observed `kind`; supplying
+both names is rejected. Schemas 3 and 4 validate provenance metadata. Known different daemon or
 project identities cannot be compared when both reports requested deployed
 evidence. Preflight-only reports can compare configuration across daemons; a
 known project name change is reported as a `project` change with an empty service
 field.
 
-New baselines retain known project and daemon context. A known project change
+New schema 2 baselines retain known project and daemon context and optional
+copied-file declarations. Schema 1 baselines still load with empty copied-file
+context. A known project change
 requires reviewing warnings again. A known daemon change also requires review
 when both collections requested deployed evidence. Preflight and deployed reports
 can share reviewed logical warnings when their storage intent matches. Legacy
@@ -178,8 +180,13 @@ Compose input retain Compose's read-write default.
 File-backed Compose secrets and configs appear as read-only configured bind
 mounts, with optional `declaration` containing their `kind` (`secret` or `config`)
 and Compose `source` key. Snapshots, comparisons and baselines retain that identity.
-At an identical raw target, volumes take precedence over secrets, then configs.
-Repeated secret or config declarations use the last entry. Equivalent target
+Schema 4 adds optional `services[].copied_files` entries containing only a
+`declaration` (`kind` and logical `source` key) and canonical `target`. These record
+inline config and environment config/secret copy intent. They establish no bind
+mount and do not verify copied-file presence, contents, ownership or mode.
+Nonempty copied-file metadata requires report schema 4 and baseline schema 2.
+For file-backed mounts at an identical raw target, volumes take precedence over
+secrets, then configs. Repeated file-backed secret or config declarations use the last entry. Equivalent target
 spellings and duplicate explicit volume targets remain unknown.
 
 `volhint diff BEFORE.json AFTER.json [--json]` compares saved reports. Exit 1
@@ -237,9 +244,11 @@ and 2 means unknown or failed evidence. See the [lineage workflow](workflows.md#
 - File-backed Compose secrets and configs are compared by source path, target
   and read-only mode. Linux defaults are `/run/secrets/<source>` for secrets and
   `/<source>` for configs; relative custom targets use the same directories.
-  File contents, ownership and file permission bits are not inspected. External,
-  environment, content and driver definitions remain unknown because their
-  physical source cannot be established. Additional undeclared mounts remain
+  File contents, ownership and file permission bits are not inspected. Inline
+  configs and environment configs/secrets record copy intent separately; they do
+  not cover image volumes or become inherited mounts. External, driver and
+  ambiguous definitions remain unknown because their storage cannot be established.
+  Additional undeclared mounts remain
   unassessed, including mounts under `/run/secrets`.
 - A volume's name shape never determines its origin. Actual `HostConfig` and
   `Config.Volumes` evidence distinguish anonymous storage from an explicit or

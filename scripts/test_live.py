@@ -81,8 +81,11 @@ def review_context(service, code, target):
             if not same:
                 source = None if observed_type(mount) == 'volume' and mount['classification'] == 'anonymous_volume' else mount.get('source') or None
                 drift.add((mount['target'], observed_type(mount), source, mount['classification'], mount['read_only'], mount.get('subpath') or None))
+    copied = max(((entry['target'], entry['declaration']['kind'], entry['declaration']['source'])
+                  for entry in service.get('copied_files', []) if covers(entry['target'])),
+                 key=lambda entry: len(entry[0]), default=None)
     return (service['image'], target in service['image_volumes'],
-            tuple(m for m in service_storage(service)[3] if m[0] == parent), tuple(sorted(drift)), tuple(service.get('volumes_from', [])))
+            tuple(m for m in service_storage(service)[3] if m[0] == parent), tuple(sorted(drift)), tuple(service.get('volumes_from', [])), copied)
 
 
 def expected_baseline_summary(before, after):
@@ -126,6 +129,7 @@ def expected_comparison(before, after):
         previous, current = left[name], right[name]
         assert service_storage(previous)[:4] == service_storage(current)[:4], name
         assert previous.get('volumes_from', []) == current.get('volumes_from', []), name
+        assert previous.get('copied_files', []) == current.get('copied_files', []), name
         assert len(previous['containers']) == len(current['containers']) == 1, name
         old, new = previous['containers'][0], current['containers'][0]
         assert old['image'] == new['image'], name
@@ -352,7 +356,7 @@ class Experiment:
             assert f'stress-sentinel-{self.run_id}' not in result.stdout + result.stderr
             assert result.returncode == 1, f'{stage} {mode}: expected warning status, got {result.returncode}'
             report = json.loads(result.stdout)
-            assert report['schema_version'] == 3 and type(report['schema_version']) is int
+            assert report['schema_version'] == 4 and type(report['schema_version']) is int
             assert report['tool_version'] == self.result['tool_version']
             assert report['project_name'] == self.project
             assert report['daemon_id'] == (self.result['daemon_id'] if mode == 'live' else None)

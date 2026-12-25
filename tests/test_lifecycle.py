@@ -30,12 +30,22 @@ def workflow_report():
                                          'image': 'sha256:fixture', 'mounts': [mount]}]})
         findings.append({'service': name, 'code': code, 'level': 'warning',
                          'target': '/data/db', 'message': 'Fixture warning'})
-    return {'schema_version': 3, 'tool_version': '0.2.0', 'project_name': 'fixture',
+    return {'schema_version': 4, 'tool_version': '0.2.0', 'project_name': 'fixture',
             'daemon_id': 'fixture-daemon', 'complete': True, 'actual_mounts_requested': True,
             'services': services, 'findings': findings}
 
 
 class WorkflowOracleUnitTests(unittest.TestCase):
+    def test_unit_copied_file_intent_requires_review(self):
+        before = workflow_report()
+        before['services'][0]['copied_files'] = [{
+            'declaration': {'kind': 'config', 'source': 'entry'}, 'target': '/entry'}]
+        after = json.loads(json.dumps(before))
+        after['services'][0]['copied_files'][0]['declaration']['source'] = 'renamed'
+        self.assertEqual(runner.expected_baseline_summary(before, after)['new_warnings'], 1)
+        with self.assertRaises(AssertionError):
+            runner.expected_comparison(before, after)
+
     def test_unit_container_identity_changes_do_not_change_storage(self):
         before = workflow_report()
         after = json.loads(json.dumps(before))
