@@ -150,9 +150,10 @@ fn offline_file_options_accept_unusual_filenames() {
     ];
     let names = [
         std::ffi::OsString::from("file with spaces.json"),
+        "non-ascii-é.json".into(),
         "-input.json".into(),
         "./--json".into(),
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         {
             use std::os::unix::ffi::OsStringExt;
             std::ffi::OsString::from_vec(b"non-utf8-\xff.json".to_vec())
