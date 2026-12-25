@@ -240,8 +240,12 @@ impl Baseline {
         };
         if report.validate_snapshot().is_err()
             || unknown_services.contains(&None)
-            || (self.actual_mounts_requested && report.actual_mounts_requested
-                && self.daemon_id.as_ref().is_some_and(|id| report.daemon_id.as_ref() != Some(id)))
+            || (self.actual_mounts_requested
+                && report.actual_mounts_requested
+                && self
+                    .daemon_id
+                    .as_ref()
+                    .is_some_and(|id| report.daemon_id.as_ref() != Some(id)))
             || self
                 .project_name
                 .as_ref()

@@ -31,7 +31,10 @@ impl Report {
                 return Err("Snapshot is missing a valid tool version.".to_owned());
             }
             if self.complete
-                && self.services.iter().any(|service| !service.containers.is_empty())
+                && self
+                    .services
+                    .iter()
+                    .any(|service| !service.containers.is_empty())
                 && self.project_name.is_none()
             {
                 return Err("Snapshot is missing a valid Compose project name.".to_owned());

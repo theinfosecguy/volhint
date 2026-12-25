@@ -2811,3 +2811,29 @@ fn timeout_stops_a_ready_descendant_from_writing_after_return() {
         });
     }
 }
+
+#[test]
+fn baseline_incomplete_distinct_exit_keeps_per_warning_markers() {
+    let directory = Temp::new();
+    let (compose, images) = baseline_scope_inputs();
+    let original = baseline_cli_result(
+        &mut baseline_cli_audit(&directory, &compose, &images, None, None),
+        1,
+    );
+    let baseline = baseline_cli_file(&directory, &original);
+    let mut partial_images = json!([images[0].clone()]);
+    partial_images[0]["Config"]["Volumes"]["/extra"] = json!({});
+    let report = baseline_cli_result(
+        baseline_cli_audit(&directory, &compose, &partial_images, None, Some(&baseline))
+            .arg("--distinct-exit-codes"),
+        3,
+    );
+    assert_eq!(report["complete"], false);
+    assert_eq!(
+        report["baseline_summary"],
+        json!({"existing_warnings":1,"new_warnings":1,"stale_warnings":0})
+    );
+    let statuses = baseline_warning_statuses(&report);
+    assert!(statuses.contains(&("CSA002", "reviewed")));
+    assert!(statuses.contains(&("CSA001", "new")));
+}
