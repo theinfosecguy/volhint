@@ -55,20 +55,38 @@ fn arguments() -> Result<Option<Args>, String> {
                     return Err("--timeout can only be supplied once.".into());
                 }
             }
-            Some("--compose" | "--images" | "--containers" | "-f") => {
-                let path = input.next().ok_or("A file option is missing its value.")?;
-                match arg.to_str() {
-                    Some("--compose") => {
+            Some(option @ ("--compose" | "--images" | "--containers" | "-f")) => {
+                let path = input
+                    .next()
+                    .filter(|value| {
+                        !matches!(
+                            value.to_str(),
+                            Some(
+                                "--help"
+                                    | "-h"
+                                    | "--live"
+                                    | "--json"
+                                    | "--timeout"
+                                    | "--compose"
+                                    | "--images"
+                                    | "--containers"
+                                    | "-f"
+                            )
+                        )
+                    })
+                    .ok_or_else(|| format!("{option} requires a file path."))?;
+                match option {
+                    "--compose" => {
                         if args.compose.replace(path.into()).is_some() {
                             return Err("--compose can only be supplied once.".into());
                         }
                     }
-                    Some("--images") => {
+                    "--images" => {
                         if args.images.replace(path.into()).is_some() {
                             return Err("--images can only be supplied once.".into());
                         }
                     }
-                    Some("--containers") => {
+                    "--containers" => {
                         if args.containers.replace(path.into()).is_some() {
                             return Err("--containers can only be supplied once.".into());
                         }

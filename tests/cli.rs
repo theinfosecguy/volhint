@@ -95,6 +95,90 @@ fn malformed_inputs_and_arguments_exit_two_without_echoing_values() {
     );
 }
 
+#[test]
+fn file_options_require_a_path_before_the_next_option() {
+    for option in ["--compose", "--images", "--containers", "-f"] {
+        for next in [
+            Some("--json"),
+            Some("--help"),
+            Some("-h"),
+            Some("--live"),
+            Some("--timeout"),
+            Some("--compose"),
+            Some("--images"),
+            Some("--containers"),
+            Some("-f"),
+            None,
+        ] {
+            let mut cmd = command();
+            if option == "-f" {
+                cmd.arg("--live");
+            } else {
+                if option != "--compose" {
+                    cmd.arg("--compose").arg(fixture("shadowed-compose.json"));
+                }
+                if option != "--images" {
+                    cmd.arg("--images").arg(fixture("images.json"));
+                }
+            }
+            cmd.arg(option);
+            if let Some(next) = next {
+                cmd.arg(next);
+            }
+            let output = cmd.output().unwrap();
+            assert_eq!(output.status.code(), Some(2), "{option} {next:?}");
+            assert!(output.stdout.is_empty(), "{option} {next:?}");
+            assert_eq!(
+                String::from_utf8(output.stderr).unwrap(),
+                format!(
+                    "{}: {option} requires a file path.\n",
+                    env!("CARGO_PKG_NAME")
+                ),
+                "{option} {next:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn offline_file_options_accept_unusual_filenames() {
+    let dir = Temp::new();
+    let inputs = [
+        ("--compose", fixture("shadowed-compose.json")),
+        ("--images", fixture("images.json")),
+        ("--containers", fixture("shadowed-containers.json")),
+    ];
+    let names = [
+        std::ffi::OsString::from("file with spaces.json"),
+        "-input.json".into(),
+        "./--json".into(),
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(b"non-utf8-\xff.json".to_vec())
+        },
+    ];
+    for (selected, source) in &inputs {
+        for name in &names {
+            fs::copy(source, dir.0.join(name)).unwrap();
+            let mut cmd = command();
+            cmd.current_dir(&dir.0).arg("--json");
+            for (option, source) in &inputs {
+                cmd.arg(option).arg(if option == selected {
+                    Path::new(name)
+                } else {
+                    source
+                });
+            }
+            let output = cmd.output().unwrap();
+            assert_eq!(output.status.code(), Some(1), "{selected} {name:?}");
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["findings"][0]["code"], "CSA002");
+            assert!(output.stderr.is_empty());
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn closed_diagnostic_stream_keeps_error_exit_status() {
@@ -144,6 +228,31 @@ fn fake_docker(script: &str, test: impl FnOnce(&mut Command, &Path) -> Output) -
     let output = test(&mut command, &compose);
     let log = fs::read_to_string(log).unwrap_or_default();
     (output, log)
+}
+
+#[cfg(unix)]
+#[test]
+fn live_file_option_accepts_unusual_filenames() {
+    for name in ["file with spaces.yaml", "-input.yaml", "./--json"] {
+        let (output, log) = fake_docker(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$AUDIT_TEST_LOG\"\nexit 3\n",
+            |command, compose| {
+                let dir = compose.parent().unwrap();
+                fs::copy(compose, dir.join(name)).unwrap();
+                command
+                    .current_dir(dir)
+                    .args(["--live", "-f", name])
+                    .output()
+                    .unwrap()
+            },
+        );
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Docker failed"));
+        assert!(log.ends_with(&format!(
+            "{} config --format json\n",
+            name.trim_start_matches("./")
+        )));
+    }
 }
 
 #[cfg(unix)]
