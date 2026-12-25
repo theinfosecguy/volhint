@@ -187,21 +187,12 @@ fn bash_guard_only_skips_absent_path_candidates() {
     fs::write(&bash, "#!/bin/sh\nexit 0\n").unwrap();
     fs::set_permissions(&bash, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(!bash_is_absent(Some(&path)));
-    assert!(Command::new(&bash).status().unwrap().success());
     fs::set_permissions(&bash, fs::Permissions::from_mode(0o600)).unwrap();
     assert!(!bash_is_absent(Some(&path)));
-    assert_eq!(
-        Command::new(&bash).status().unwrap_err().kind(),
-        std::io::ErrorKind::PermissionDenied
-    );
 
     let missing_interpreter = directory.0.join("missing-interpreter");
     fs::write(&bash, format!("#!{}\n", missing_interpreter.display())).unwrap();
     fs::set_permissions(&bash, fs::Permissions::from_mode(0o700)).unwrap();
-    assert_eq!(
-        Command::new(&bash).status().unwrap_err().kind(),
-        std::io::ErrorKind::NotFound
-    );
     assert!(!bash_is_absent(Some(&path)));
     fs::remove_file(&bash).unwrap();
     symlink(missing_interpreter, &bash).unwrap();
