@@ -44,15 +44,52 @@ def service_storage(service):
             configured, observed)
 
 
+def review_context(service):
+    configured = {m['target']: m for m in service['configured_mounts']}
+    drift = set()
+    for container in service['containers']:
+        changed_mounts = []
+        for mount in container['mounts']:
+            desired = configured.get(mount['target'])
+            anonymous = mount['kind'] == 'volume' and mount['classification'] in (
+                'anonymous_volume', 'explicit_or_reused_volume')
+            if desired:
+                same = desired['type'] == mount['kind'] and desired['read_only'] == mount['read_only']
+                if mount['kind'] == 'bind':
+                    same &= desired.get('source') == mount.get('source')
+                elif mount['kind'] == 'volume' and desired.get('source'):
+                    same &= desired.get('resolved_source') == mount.get('source') and mount['classification'] == 'named_volume'
+                elif mount['kind'] == 'volume':
+                    same &= anonymous
+            else:
+                same = anonymous and mount['target'] in service['image_volumes'] and not mount['read_only']
+            if not same:
+                changed_mounts.append((mount['target'], mount['kind'], mount.get('source') or None,
+                                       mount['classification'], mount['read_only']))
+        if changed_mounts:
+            drift.add(tuple(sorted(changed_mounts)))
+    return (service['image'], tuple(sorted(service['image_volumes'])),
+            service_storage(service)[3], tuple(sorted(drift)))
+
+
 def expected_baseline_summary(before, after):
-    reviewed = {s['service']: service_storage(s) for s in before['services']}
-    current = {s['service']: service_storage(s) for s in after['services']}
+    left = {s['service']: s for s in before['services']}
+    right = {s['service']: s for s in after['services']}
     warnings = lambda report: Counter((f['service'], f['code'], f['target'])
                                       for f in report['findings'] if f['level'] == 'warning')
     previous, present = warnings(before), warnings(after)
-    existing = sum(min(count, previous[key]) for key, count in present.items()
-                   if before['actual_mounts_requested'] == after['actual_mounts_requested']
-                   and reviewed.get(key[0]) == current[key[0]])
+    existing = 0
+    if before['complete'] and after['complete']:
+        reviewed = {name: review_context(s) for name, s in left.items()}
+        for key, count in present.items():
+            name, code, target = key
+            if name not in left or reviewed[name] != review_context(right[name]):
+                continue
+            if code == 'CSA005' and target is None:
+                identities = lambda s: (s['image_id'], frozenset(c['image'] for c in s['containers']))
+                if identities(left[name]) != identities(right[name]):
+                    continue
+            existing += min(count, previous[key])
     return {'existing_warnings': existing, 'new_warnings': sum(present.values()) - existing,
             'stale_warnings': sum(previous.values()) - existing}
 

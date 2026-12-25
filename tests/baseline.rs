@@ -19,7 +19,7 @@ fn offline_baselines_also_require_the_resolved_image_identity() {
     let baseline = Baseline::from_report(&report).unwrap();
     report.services[0].image_id = None;
     assert!(Baseline::from_report(&report).is_err());
-    assert!(baseline.apply(&report).is_err());
+    assert_eq!(baseline.apply(&report).unwrap().exit_code(&report), 2);
 }
 
 fn baseline_value(report: &Report) -> Value {
@@ -41,13 +41,12 @@ fn reviewed_warning_stays_visible_and_no_longer_fails_ci() {
     let baseline = Baseline::from_report(&report).unwrap();
     let summary = baseline.apply(&report).unwrap();
     assert_eq!(
-        summary,
-        BaselineSummary {
-            existing_warnings: 1,
-            new_warnings: 0,
-            stale_warnings: 0,
-        }
+        serde_json::to_value(&summary).unwrap(),
+        json!({
+            "existing_warnings":1,"new_warnings":0,"stale_warnings":0
+        })
     );
+    assert!(summary.is_reviewed(0));
     assert_eq!(summary.exit_code(&report), 0);
     assert_eq!(report.exit_code(), 1);
     assert_eq!(serde_json::to_value(&report).unwrap(), before);
@@ -69,9 +68,6 @@ fn changed_same_code_and_target_evidence_requires_review() {
     cases.push(changed);
     let mut changed = original.clone();
     changed.services[0].containers[0].mounts[0].read_only = Some(true);
-    cases.push(changed);
-    let mut changed = original.clone();
-    changed.services[0].containers[0].image = Some("sha256:other".into());
     cases.push(changed);
     let mut changed = original.clone();
     changed.services[0].image = Some("audit-fixture:2".into());
@@ -96,12 +92,10 @@ fn changed_same_code_and_target_evidence_requires_review() {
         assert_eq!(changed.findings[0].target, original.findings[0].target);
         let summary = baseline.apply(&changed).unwrap();
         assert_eq!(
-            summary,
-            BaselineSummary {
-                existing_warnings: 0,
-                new_warnings: 1,
-                stale_warnings: 1,
-            }
+            serde_json::to_value(&summary).unwrap(),
+            json!({
+                "existing_warnings":0,"new_warnings":1,"stale_warnings":1
+            })
         );
         assert_eq!(summary.exit_code(&changed), 1);
     }
@@ -112,7 +106,7 @@ fn observed_type_and_classification_changes_require_review() {
     let original = report();
     let baseline = Baseline::from_report(&original).unwrap();
     for (kind, source, classification) in [
-        ("volume", Some("replacement"), "explicit_or_reused_volume"),
+        ("volume", Some("replacement"), "named_volume"),
         ("tmpfs", None, "tmpfs"),
     ] {
         let mut changed = original.clone();
@@ -156,22 +150,30 @@ fn incomplete_evidence_cannot_be_baselined_or_suppressed() {
     let mut incomplete = original.clone();
     incomplete.complete = false;
     assert!(Baseline::from_report(&incomplete).is_err());
-    assert!(baseline.apply(&incomplete).is_err());
+    let summary = baseline.apply(&incomplete).unwrap();
+    assert_eq!(summary.new_warnings, 1);
+    assert!(!summary.is_reviewed(0));
+    assert_eq!(summary.exit_code(&incomplete), 2);
     let summary = baseline.apply(&original).unwrap();
     assert_eq!(summary.exit_code(&incomplete), 2);
     let mut dishonest = original.clone();
     dishonest.findings[0].code = "CSA006".into();
     dishonest.findings[0].level = "unknown".into();
     assert!(Baseline::from_report(&dishonest).is_err());
-    assert!(baseline.apply(&dishonest).is_err());
+    assert_eq!(baseline.apply(&dishonest).unwrap().exit_code(&dishonest), 2);
     assert_eq!(summary.exit_code(&dishonest), 2);
-    for missing in ["image", "read_only"] {
+    for missing in ["image", "read_only", "configured_mode"] {
         let mut older = serde_json::to_value(&original).unwrap();
         if missing == "image" {
             older["services"][0]["containers"][0]
                 .as_object_mut()
                 .unwrap()
                 .remove(missing);
+        } else if missing == "configured_mode" {
+            older["services"][0]["configured_mounts"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("read_only");
         } else {
             older["services"][0]["containers"][0]["mounts"][0]
                 .as_object_mut()
@@ -180,7 +182,7 @@ fn incomplete_evidence_cannot_be_baselined_or_suppressed() {
         }
         let older: Report = serde_json::from_value(older).unwrap();
         assert!(Baseline::from_report(&older).is_err());
-        assert!(baseline.apply(&older).is_err());
+        assert_eq!(baseline.apply(&older).unwrap().exit_code(&older), 2);
     }
 }
 
@@ -342,26 +344,24 @@ fn deleted_warnings_become_stale_and_info_is_not_recorded() {
     });
     let summary = baseline.apply(&changed).unwrap();
     assert_eq!(
-        summary,
-        BaselineSummary {
-            existing_warnings: 0,
-            new_warnings: 0,
-            stale_warnings: 1,
-        }
+        serde_json::to_value(&summary).unwrap(),
+        json!({
+            "existing_warnings":0,"new_warnings":0,"stale_warnings":1
+        })
     );
     assert_eq!(summary.exit_code(&changed), 0);
     assert_eq!(baseline_value(&changed)["services"], json!([]));
 }
 
 #[test]
-fn offline_only_reports_are_supported_and_deployed_scope_changes_require_review() {
+fn preflight_warnings_remain_reviewed_when_deployed_storage_matches() {
     let mut original = report();
     original.actual_mounts_requested = false;
     original.services[0].containers.clear();
     let baseline = Baseline::from_report(&original).unwrap();
     assert_eq!(baseline.apply(&original).unwrap().existing_warnings, 1);
     let deployed = report();
-    assert_eq!(baseline.apply(&deployed).unwrap().new_warnings, 1);
+    assert_eq!(baseline.apply(&deployed).unwrap().existing_warnings, 1);
     let mut value = baseline_value(&deployed);
     value["actual_mounts_requested"] = json!(false);
     assert!(
@@ -395,7 +395,7 @@ fn named_mismatch(engine_name: &str, image_id: &str) -> Report {
 }
 
 #[test]
-fn changed_expected_engine_source_and_target_image_identity_require_review() {
+fn source_drift_and_image_mismatch_changes_require_review() {
     let original = named_mismatch("approved", "sha256:expected-a");
     let baseline = Baseline::from_report(&original).unwrap();
     assert!(
@@ -404,9 +404,9 @@ fn changed_expected_engine_source_and_target_image_identity_require_review() {
             .contains("never-print-this")
     );
     assert_eq!(original.findings.len(), 2);
-    for changed in [
-        named_mismatch("changed", "sha256:expected-a"),
-        named_mismatch("approved", "sha256:expected-b"),
+    for (changed, new_warnings) in [
+        (named_mismatch("changed", "sha256:expected-a"), 2),
+        (named_mismatch("approved", "sha256:expected-b"), 1),
     ] {
         assert!(changed.complete);
         assert_eq!(changed.findings.len(), original.findings.len());
@@ -416,8 +416,8 @@ fn changed_expected_engine_source_and_target_image_identity_require_review() {
             assert_eq!(before.message, after.message);
         }
         let summary = baseline.apply(&changed).unwrap();
-        assert_eq!(summary.existing_warnings, 0);
-        assert_eq!(summary.new_warnings, 2);
+        assert_eq!(summary.existing_warnings, 2 - new_warnings);
+        assert_eq!(summary.new_warnings, new_warnings);
     }
 }
 
@@ -433,7 +433,7 @@ fn missing_expected_evidence_and_malformed_resolved_sources_cannot_be_suppressed
         *value.pointer_mut(pointer).unwrap() = Value::Null;
         let report = serde_json::from_value(value).unwrap();
         assert!(Baseline::from_report(&report).is_err());
-        assert!(baseline.apply(&report).is_err());
+        assert_eq!(baseline.apply(&report).unwrap().exit_code(&report), 2);
     }
     let mut value = baseline_value(&original);
     value["services"][0]["context"]["configured_mounts"][0]["resolved_source"] =
@@ -507,4 +507,39 @@ fn invalid_compose_keys_and_volume_engine_names_remain_rejected() {
             assert!(baseline.apply(&report).is_err(), "{pointer}: {name}");
         }
     }
+}
+
+#[test]
+fn logical_anonymous_warnings_survive_reuse_renewal_and_metadata_rebuilds() {
+    let original = report();
+    let baseline = Baseline::from_report(&original).unwrap();
+    for classification in ["anonymous_volume", "explicit_or_reused_volume"] {
+        let mut changed = original.clone();
+        changed.services[0].image_id = Some("sha256:rebuilt".into());
+        changed.services[0].containers[0].image = Some("sha256:rebuilt".into());
+        let mount = &mut changed.services[0].containers[0].mounts[1];
+        mount.source = Some("renewed-cache-volume".into());
+        mount.classification = classification.into();
+        let summary = baseline.apply(&changed).unwrap();
+        assert_eq!(summary.existing_warnings, 1);
+        assert_eq!(summary.new_warnings, 0);
+        assert_eq!(summary.exit_code(&changed), 0);
+        changed.services[0].containers[0].mounts[1].read_only = Some(true);
+        let summary = baseline.apply(&changed).unwrap();
+        assert_eq!(summary.new_warnings, 1);
+        assert_eq!(summary.exit_code(&changed), 1);
+    }
+}
+
+#[test]
+fn reviewed_indices_respect_duplicate_warning_allowance_counts() {
+    let original = report();
+    let baseline = Baseline::from_report(&original).unwrap();
+    let mut changed = original.clone();
+    changed.findings.push(changed.findings[0].clone());
+    let summary = baseline.apply(&changed).unwrap();
+    assert_eq!(summary.existing_warnings, 1);
+    assert_eq!(summary.new_warnings, 1);
+    assert!(summary.is_reviewed(0));
+    assert!(!summary.is_reviewed(1));
 }

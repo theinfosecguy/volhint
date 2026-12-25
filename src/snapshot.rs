@@ -1,27 +1,5 @@
-use crate::{Mount, Report, normalize_path};
-use serde::{Deserialize, Deserializer};
+use crate::{Report, normalize_path};
 use std::collections::BTreeSet;
-
-pub(crate) fn configured_mounts<'de, D>(deserializer: D) -> Result<Vec<Mount>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    struct SavedMount {
-        read_only: bool,
-        #[serde(flatten)]
-        mount: Mount,
-    }
-
-    // Compose defaults an omitted mode; saved reports must carry the evidence.
-    Ok(Vec::<SavedMount>::deserialize(deserializer)?
-        .into_iter()
-        .map(|mut saved| {
-            saved.mount.read_only = saved.read_only;
-            saved.mount
-        })
-        .collect())
-}
 
 fn target(path: &str) -> Result<(), String> {
     if normalize_path(path).is_ok_and(|normalized| normalized == path) {
@@ -35,7 +13,7 @@ impl Report {
     /// Checks saved-report structure, including incomplete reports. Raw malformed
     /// audit evidence may be reported, but is not suitable for a saved snapshot.
     pub fn validate_snapshot(&self) -> Result<(), String> {
-        if self.schema_version != 1 {
+        if !matches!(self.schema_version, 1 | 2) {
             return Err("Unsupported report schema version.".to_owned());
         }
         let mut services = BTreeSet::new();
@@ -74,7 +52,7 @@ impl Report {
                 let mut observed = BTreeSet::new();
                 for mount in &container.mounts {
                     target(&mount.target)?;
-                    if !observed.insert(&mount.target) {
+                    if !observed.insert(&mount.target) && self.complete {
                         return Err(
                             "Snapshot contains duplicate observed mount targets.".to_owned()
                         );
@@ -129,7 +107,10 @@ impl Report {
             {
                 return Err("Snapshot finding references an unknown service.".to_owned());
             }
-            if let Some(path) = &finding.target {
+            // Incomplete audits preserve rejected raw targets in their findings.
+            if let Some(path) = &finding.target
+                && self.complete
+            {
                 target(path)?;
             }
         }

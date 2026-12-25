@@ -65,17 +65,26 @@ means incomplete evidence or an error. A stale allowance means its warning or
 matching service context is no longer present; review it before regenerating
 the file.
 
-Matching includes the service's image reference and inspected identity, volume
-declarations, configured sources (including resolved engine volume names), modes,
-and observed mount sources, modes and origins. It ignores mere container IDs,
-names and input ordering. Changed context requires reviewing all warnings for
-that service again. Reattaching an anonymous volume explicitly can change its
-reported origin even when its data survives; that also requires review.
+Matching includes the service's image reference, volume declarations, configured
+sources (including resolved engine volume names), and read-only modes. Bind and
+named-volume source changes require review. For a configured anonymous volume or
+an uncovered image-declared volume, generated volume names and the transition to
+`explicit_or_reused_volume` do not change the logical warning. A preflight warning
+can remain reviewed after deployment when the observed mounts agree with that
+intent. Unexpected mount types, sources, modes, or targets require review.
 
-Incomplete evidence, unknown findings and malformed baselines cannot be approved.
-Warnings with missing image or mount metadata cannot be approved by a baseline. Regenerate older captures with
-the current version. Baseline application errors produce exit 2 without a
-report; rerun without `--baseline` to inspect the audit findings.
+Inspected image IDs changing alone do not invalidate storage warnings when the
+image reference and declarations stay the same. Reviewed image mismatch warnings
+(`CSA005` without a target) still require the same inspected image identities.
+Container IDs, names and input ordering do not affect matching. `diff` continues
+to show physical image, source and origin changes. Text audits mark each warning
+as `reviewed` or `new`; the JSON findings remain unchanged.
+
+Creating a baseline requires complete evidence. Unknown findings and warnings
+with missing image or mount metadata cannot be approved. Applying an existing
+baseline to incomplete evidence retains the full audit report, marks all warnings
+as new, and exits 2. Regenerate older captures with the current version when
+metadata is missing. Malformed baseline files remain errors.
 
 Commit a baseline only after reviewing it. It contains local paths, image and
 volume names, though it omits environment values and finding messages. CI should

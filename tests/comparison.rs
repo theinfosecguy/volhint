@@ -420,3 +420,43 @@ fn comparison_count_limit_preserves_changes_and_marks_the_result_incomplete() {
     assert!(result.changes.iter().all(|change| change.kind == "changed"));
     assert_eq!(result.uncertainties.len(), 1);
 }
+
+#[test]
+fn legacy_configured_modes_remain_unknown_without_invented_upgrade_changes() {
+    let current = report(snapshot());
+    let mut legacy = snapshot();
+    legacy["services"][0]["configured_mounts"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("read_only");
+    let legacy = report(legacy);
+    for (before, after) in [(&legacy, &current), (&current, &legacy), (&legacy, &legacy)] {
+        let diff = compare(before, after).unwrap();
+        assert_eq!(diff.exit_code(), 2);
+        assert!(diff.changes.is_empty());
+        assert!(
+            diff.uncertainties
+                .iter()
+                .any(|r| r.contains("configured mount read-only"))
+        );
+    }
+}
+
+#[test]
+fn incomplete_duplicate_observations_do_not_hide_known_configuration_changes() {
+    let mut before = snapshot();
+    before["complete"] = json!(false);
+    let mount = before["services"][0]["containers"][0]["mounts"][0].clone();
+    before["services"][0]["containers"][0]["mounts"]
+        .as_array_mut()
+        .unwrap()
+        .push(mount);
+    before["findings"] = json!([{"code":"CSA007","level":"unknown","service":"db",
+        "target":"relative-rejected-target","message":"Ambiguous evidence."}]);
+    let mut after = before.clone();
+    after["services"][0]["configured_mounts"][0]["read_only"] = json!(true);
+    let diff = compare(&report(before), &report(after)).unwrap();
+    assert_eq!(diff.exit_code(), 2);
+    assert_eq!(diff.changes.len(), 1);
+    assert_eq!(diff.changes[0].area, "configured_mount");
+}

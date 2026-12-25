@@ -167,7 +167,7 @@ fn normalized_image_volume_aliases_emit_one_warning_per_target() {
 }
 
 #[test]
-fn comparison_text_escapes_json_string_controls_without_changing_json_values() {
+fn comparison_text_describes_values_and_escapes_controls_without_changing_json_values() {
     let dir = Temp::new();
     let left = dir.0.join("before.json");
     let right = dir.0.join("after.json");
@@ -193,9 +193,10 @@ fn comparison_text_escapes_json_string_controls_without_changing_json_values() {
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stderr.is_empty());
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.contains("\"source\":\"/h/資料-é/'quoted'/\\u{202e}\\u{2066}\\u{2069}"));
-    assert!(text.contains("\\u001b[31m\\r\\n\\t\\u{85}before\""));
-    assert!(text.contains("\\u001b[31m\\r\\n\\t\\u{85}after\""));
+    assert!(text.contains("before: bind /h/資料-é/\\'quoted\\'/\\u{202e}\\u{2066}\\u{2069}"));
+    assert!(text.contains("\\u{1b}[31m\\r\\n\\t\\u{85}before (read-write)"));
+    assert!(text.contains("\\u{1b}[31m\\r\\n\\t\\u{85}after (read-write)"));
+    assert!(!text.contains("{\""));
     for character in [
         '\u{202e}', '\u{2066}', '\u{2069}', '\x1b', '\r', '\t', '\u{85}',
     ] {

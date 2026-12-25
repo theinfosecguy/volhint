@@ -68,15 +68,21 @@ pub struct BaselineSummary {
     pub existing_warnings: usize,
     pub new_warnings: usize,
     pub stale_warnings: usize,
+    #[serde(skip)]
+    reviewed: BTreeSet<usize>,
 }
 
 impl BaselineSummary {
     pub fn exit_code(&self, report: &Report) -> i32 {
-        if !report.complete || report.validate_snapshot().is_err() {
+        if Baseline::from_report(report).is_err() {
             2
         } else {
             i32::from(self.new_warnings != 0)
         }
+    }
+
+    pub fn is_reviewed(&self, finding_index: usize) -> bool {
+        self.reviewed.contains(&finding_index)
     }
 }
 
@@ -104,12 +110,14 @@ impl Baseline {
         }
         let mut services = Vec::with_capacity(warnings.len());
         for service in &report.services {
+            let context = ServiceContext::from_report(service)?;
+            context.validate(report.actual_mounts_requested)?;
             let Some(allowances) = warnings.remove(service.service.as_str()) else {
                 continue;
             };
             services.push(BaselineService {
                 service: service.service.clone(),
-                context: ServiceContext::from_report(service)?,
+                context,
                 warnings: allowances
                     .into_iter()
                     .map(|((code, target), count)| WarningAllowance {
@@ -171,7 +179,6 @@ impl Baseline {
 
     pub fn apply(&self, report: &Report) -> Result<BaselineSummary, &'static str> {
         self.validate()?;
-        let current = Self::from_report(report)?;
         let accepted: BTreeMap<_, _> = self
             .services
             .iter()
@@ -186,13 +193,21 @@ impl Baseline {
                 .flat_map(|s| &s.warnings)
                 .map(|w| w.count)
                 .sum(),
+            reviewed: BTreeSet::new(),
         };
+        let Ok(current) = Self::from_report(report) else {
+            summary.new_warnings = report
+                .findings
+                .iter()
+                .filter(|f| f.level == "warning")
+                .count();
+            return Ok(summary);
+        };
+        let mut reviewed = BTreeMap::new();
         for service in &current.services {
-            // shortcut: storage changes require reviewing all service warnings; narrow this if review noise becomes a problem.
-            let previous = accepted.get(service.service.as_str()).filter(|previous| {
-                self.actual_mounts_requested == current.actual_mounts_requested
-                    && previous.context.canonical() == service.context
-            });
+            let previous = accepted
+                .get(service.service.as_str())
+                .filter(|previous| previous.context.canonical() == service.context.canonical());
             let allowances: BTreeMap<_, _> = previous
                 .into_iter()
                 .flat_map(|s| &s.warnings)
@@ -203,10 +218,40 @@ impl Baseline {
                     .get(&(warning.code.as_str(), warning.target.as_deref()))
                     .copied()
                     .unwrap_or(0)
+                    .min(
+                        if warning.code == "CSA005"
+                            && warning.target.is_none()
+                            && !previous
+                                .is_some_and(|p| p.context.same_image_identities(&service.context))
+                        {
+                            0
+                        } else {
+                            usize::MAX
+                        },
+                    )
                     .min(warning.count);
                 summary.existing_warnings += existing;
                 summary.new_warnings += warning.count - existing;
                 summary.stale_warnings -= existing;
+                reviewed.insert(
+                    (
+                        service.service.as_str(),
+                        warning.code.as_str(),
+                        warning.target.as_deref(),
+                    ),
+                    existing,
+                );
+            }
+        }
+        for (index, finding) in report.findings.iter().enumerate() {
+            if finding.level == "warning"
+                && let Some(remaining) = finding.service.as_deref().and_then(|service| {
+                    reviewed.get_mut(&(service, finding.code.as_str(), finding.target.as_deref()))
+                })
+                && *remaining != 0
+            {
+                summary.reviewed.insert(index);
+                *remaining -= 1;
             }
         }
         Ok(summary)
@@ -214,15 +259,81 @@ impl Baseline {
 }
 
 impl ServiceContext {
+    fn same_image_identities(&self, other: &Self) -> bool {
+        self.image_id == other.image_id
+            && self
+                .observed_containers
+                .iter()
+                .map(|c| &c.image)
+                .collect::<BTreeSet<_>>()
+                == other
+                    .observed_containers
+                    .iter()
+                    .map(|c| &c.image)
+                    .collect::<BTreeSet<_>>()
+    }
+
     fn canonical(&self) -> Self {
         let mut context = self.clone();
+        // Review logical storage intent; diff separately retains physical identities.
+        context.image_id = None;
         context.image_volumes.sort();
         context.configured_mounts.sort();
+        let configured: BTreeMap<_, _> = self
+            .configured_mounts
+            .iter()
+            .map(|m| (m.target.as_str(), m))
+            .collect();
+        let declarations: BTreeSet<_> = self.image_volumes.iter().map(String::as_str).collect();
         for container in &mut context.observed_containers {
+            container.image = context.image.clone();
+            container.mounts.retain(|mount| {
+                !Self::matches_intent(
+                    mount,
+                    configured.get(mount.target.as_str()).copied(),
+                    declarations.contains(mount.target.as_str()),
+                )
+            });
             container.mounts.sort();
         }
-        context.observed_containers.sort();
         context
+            .observed_containers
+            .retain(|container| !container.mounts.is_empty());
+        context.observed_containers.sort();
+        context.observed_containers.dedup();
+        context
+    }
+
+    fn matches_intent(
+        mount: &ObservedMount,
+        configured: Option<&ConfiguredMount>,
+        image_declared: bool,
+    ) -> bool {
+        if let Some(configured) = configured {
+            if configured.kind != mount.kind || configured.read_only != mount.read_only {
+                return false;
+            }
+            return match configured.kind.as_str() {
+                "bind" => configured.source == mount.source,
+                "tmpfs" => true,
+                "volume" if configured.source.is_some() => {
+                    configured.resolved_source == mount.source
+                        && mount.classification == "named_volume"
+                }
+                "volume" => matches!(
+                    mount.classification.as_str(),
+                    "anonymous_volume" | "explicit_or_reused_volume"
+                ),
+                _ => false,
+            };
+        }
+        image_declared
+            && mount.kind == "volume"
+            && !mount.read_only
+            && matches!(
+                mount.classification.as_str(),
+                "anonymous_volume" | "explicit_or_reused_volume"
+            )
     }
 
     fn from_report(service: &ServiceReport) -> Result<Self, &'static str> {
@@ -234,14 +345,18 @@ impl ServiceContext {
         let mut configured_mounts: Vec<_> = service
             .configured_mounts
             .iter()
-            .map(|mount| ConfiguredMount {
-                kind: mount.kind.clone(),
-                source: mount.source.clone().filter(|source| !source.is_empty()),
-                resolved_source: mount.resolved_source.clone(),
-                target: mount.target.clone(),
-                read_only: mount.read_only,
+            .map(|mount| {
+                Ok(ConfiguredMount {
+                    kind: mount.kind.clone(),
+                    source: mount.source.clone().filter(|source| !source.is_empty()),
+                    resolved_source: mount.resolved_source.clone(),
+                    target: mount.target.clone(),
+                    read_only: mount
+                        .read_only
+                        .ok_or("Configured read-only evidence is missing.")?,
+                })
             })
-            .collect();
+            .collect::<Result<_, &'static str>>()?;
         configured_mounts.sort();
         let mut observed_containers = Vec::with_capacity(service.containers.len());
         for container in &service.containers {

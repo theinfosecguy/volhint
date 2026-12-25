@@ -39,6 +39,7 @@ fn current_audits_preserve_new_observed_evidence() {
         serde_json::from_str(include_str!("fixtures/shadowed-containers.json")).unwrap();
     let report = audit(&compose, &images, Some(&containers));
     assert!(report.validate_snapshot().is_ok());
+    assert_eq!(serde_json::to_value(&report).unwrap()["schema_version"], 2);
     let container = &report.services[0].containers[0];
     assert_eq!(container.image.as_deref(), Some("sha256:fixture"));
     assert_eq!(container.mounts[0].read_only, Some(false));
@@ -47,14 +48,14 @@ fn current_audits_preserve_new_observed_evidence() {
 }
 
 #[test]
-fn saved_mount_access_modes_are_required_and_preserved() {
+fn saved_mount_access_modes_are_preserved_and_legacy_missing_modes_stay_unknown() {
     for mode in [json!(false), json!(true)] {
         let mut value = snapshot();
         value["services"][0]["configured_mounts"][0]["read_only"] = mode;
         let loaded: Report = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(serde_json::to_value(loaded).unwrap(), value);
     }
-    for mode in [None, Some(Value::Null), Some(json!("false"))] {
+    for mode in [None, Some(Value::Null)] {
         let mut value = snapshot();
         let mount = value["services"][0]["configured_mounts"][0]
             .as_object_mut()
@@ -63,8 +64,17 @@ fn saved_mount_access_modes_are_required_and_preserved() {
         if let Some(mode) = mode {
             mount.insert("read_only".into(), mode);
         }
-        assert!(serde_json::from_value::<Report>(value).is_err());
+        let loaded: Report = serde_json::from_value(value).unwrap();
+        assert!(loaded.validate_snapshot().is_ok());
+        assert!(
+            serde_json::to_value(loaded).unwrap()["services"][0]["configured_mounts"][0]
+                .get("read_only")
+                .is_none()
+        );
     }
+    let mut invalid = snapshot();
+    invalid["services"][0]["configured_mounts"][0]["read_only"] = json!("false");
+    assert!(serde_json::from_value::<Report>(invalid).is_err());
     let duplicate = serde_json::to_string(&snapshot()).unwrap().replace(
         "\"read_only\":false",
         "\"read_only\":false,\"read_only\":true",
@@ -125,7 +135,7 @@ fn duplicate_inventory_and_noncanonical_targets_are_rejected_privately() {
 #[test]
 fn unsupported_and_inconsistent_snapshot_fields_are_rejected() {
     for (field, replacement) in [
-        ("schema_version", json!(2)),
+        ("schema_version", json!(3)),
         ("actual_mounts_requested", json!(false)),
     ] {
         let mut value = snapshot();
@@ -147,5 +157,37 @@ fn unsupported_and_inconsistent_snapshot_fields_are_rejected() {
         value["services"][0]["containers"][0]["mounts"][0]["classification"] =
             json!(classification);
         assert!(validate(value).is_err());
+    }
+}
+
+#[test]
+fn owned_incomplete_audits_preserve_rejected_targets_and_duplicate_observations() {
+    let images: Vec<Image> = serde_json::from_str(include_str!("fixtures/images.json")).unwrap();
+    for duplicate in [false, true] {
+        let mut compose: Value =
+            serde_json::from_str(include_str!("fixtures/shadowed-compose.json")).unwrap();
+        let mut containers: Value =
+            serde_json::from_str(include_str!("fixtures/shadowed-containers.json")).unwrap();
+        if duplicate {
+            let mount = containers[0]["Mounts"][0].clone();
+            containers[0]["Mounts"].as_array_mut().unwrap().push(mount);
+        } else {
+            compose["services"]["db"]["volumes"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"type":"volume","target":"relative-private-path"}));
+        }
+        let report = audit(
+            &serde_json::from_value(compose).unwrap(),
+            &images,
+            Some(&serde_json::from_value::<Vec<Container>>(containers).unwrap()),
+        );
+        assert!(!report.complete);
+        assert!(report.validate_snapshot().is_ok());
+        let saved: Report = serde_json::from_value(serde_json::to_value(report).unwrap()).unwrap();
+        assert!(saved.validate_snapshot().is_ok());
+        let diff = volhint::compare::compare(&saved, &saved).unwrap();
+        assert_eq!(diff.exit_code(), 2);
+        assert!(diff.changes.is_empty());
     }
 }

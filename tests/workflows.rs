@@ -140,6 +140,12 @@ fn baseline_changes_exit_status_without_hiding_findings_or_changed_storage() {
     containers[0]["Mounts"][1]["Name"] = json!("replacement-volume");
     let changed = temp.save("containers.json", &containers);
     let output = audit(Some(&changed), Some(&baseline));
+    assert_eq!(output.status.code(), Some(0));
+    let assessed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(assessed["baseline_summary"]["existing_warnings"], 1);
+    containers[0]["Mounts"][1]["RW"] = json!(false);
+    let changed = temp.save("containers-mode.json", &containers);
+    let output = audit(Some(&changed), Some(&baseline));
     assert_eq!(output.status.code(), Some(1));
     let assessed: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(assessed["baseline_summary"]["new_warnings"], 1);
@@ -201,4 +207,79 @@ fn saved_reports_use_the_existing_bounded_regular_file_reader() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("64 MiB"));
         assert!(output.stdout.is_empty());
     }
+}
+
+#[test]
+fn incomplete_baseline_audits_retain_the_full_report_and_unknown_exit() {
+    let temp = Temp::new();
+    let report = temp.save("report.json", &original());
+    let output = command().arg("baseline").arg(report).output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let baseline = temp.save(
+        "reviewed.json",
+        &serde_json::from_slice(&output.stdout).unwrap(),
+    );
+    let mut containers: Value =
+        serde_json::from_slice(&fs::read(fixture("shadowed-containers.json")).unwrap()).unwrap();
+    containers[0]["Mounts"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("RW");
+    let incomplete = temp.save("incomplete.json", &containers);
+    let output = audit(Some(&incomplete), Some(&baseline));
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stderr.is_empty());
+    let assessed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(assessed["complete"], false);
+    assert_eq!(assessed["baseline_summary"]["existing_warnings"], 0);
+    assert!(
+        assessed["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["level"] == "unknown")
+    );
+    let output = command()
+        .args(["--compose"])
+        .arg(fixture("shadowed-compose.json"))
+        .arg("--images")
+        .arg(fixture("images.json"))
+        .arg("--containers")
+        .arg(incomplete)
+        .arg("--baseline")
+        .arg(baseline)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("[warning CSA002 new]"));
+    assert!(text.contains("[unknown CSA006]"));
+}
+
+#[test]
+fn human_baseline_audits_mark_each_reviewed_warning() {
+    let temp = Temp::new();
+    let report = temp.save("report.json", &original());
+    let output = command().arg("baseline").arg(report).output().unwrap();
+    let baseline = temp.save(
+        "reviewed.json",
+        &serde_json::from_slice(&output.stdout).unwrap(),
+    );
+    let output = command()
+        .arg("--compose")
+        .arg(fixture("shadowed-compose.json"))
+        .arg("--images")
+        .arg(fixture("images.json"))
+        .arg("--containers")
+        .arg(fixture("shadowed-containers.json"))
+        .arg("--baseline")
+        .arg(baseline)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("[warning CSA002 reviewed]")
+    );
 }

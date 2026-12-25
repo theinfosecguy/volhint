@@ -45,14 +45,14 @@ class WorkflowOracleUnitTests(unittest.TestCase):
         self.assertEqual(runner.expected_comparison(before, after), {
             'schema_version': 1, 'complete': True, 'changes': [], 'uncertainties': []})
 
-    def test_unit_reused_volume_classification_requires_review(self):
+    def test_unit_reused_volume_classification_preserves_logical_review(self):
         before = workflow_report()
         after = json.loads(json.dumps(before))
         for service in after['services']:
             service['containers'][0]['id'] = f"new-{service['service']}"
             service['containers'][0]['mounts'][0]['classification'] = 'explicit_or_reused_volume'
         self.assertEqual(runner.expected_baseline_summary(before, after), {
-            'existing_warnings': 0, 'new_warnings': 2, 'stale_warnings': 2})
+            'existing_warnings': 2, 'new_warnings': 0, 'stale_warnings': 0})
         expected = []
         for name in ['anonymous', 'shadow']:
             old = {'type': 'volume', 'source': f'{name}-volume',
@@ -65,7 +65,7 @@ class WorkflowOracleUnitTests(unittest.TestCase):
 
     def test_unit_changed_source_or_expected_metadata_requires_review(self):
         before = workflow_report()
-        for field, value in [('source', 'new-volume'), ('read_only', True),
+        for field, value in [('read_only', True),
                              ('kind', 'bind'), ('target', '/new')]:
             with self.subTest(field=field):
                 after = json.loads(json.dumps(before))
@@ -73,13 +73,49 @@ class WorkflowOracleUnitTests(unittest.TestCase):
                 self.assertEqual(runner.expected_baseline_summary(before, after), {
                     'existing_warnings': 1, 'new_warnings': 1, 'stale_warnings': 1})
                 self.assertTrue(runner.expected_comparison(before, after)['changes'])
-        for field, value in [('image_id', 'sha256:replacement'), ('image', 'fixture:2')]:
+        for field, value in [('image', 'fixture:2')]:
             with self.subTest(field=field):
                 after = json.loads(json.dumps(before))
                 after['services'][0][field] = value
                 self.assertEqual(runner.expected_baseline_summary(before, after)['new_warnings'], 1)
                 with self.assertRaises(AssertionError):
                     runner.expected_comparison(before, after)
+
+
+    def test_unit_renewal_rebuild_and_preflight_preserve_logical_warnings(self):
+        before = workflow_report()
+        after = json.loads(json.dumps(before))
+        for service in after['services']:
+            service['image_id'] = 'sha256:rebuilt'
+            service['containers'][0]['image'] = 'sha256:rebuilt'
+            service['containers'][0]['mounts'][0]['source'] = 'renewed-cache'
+        self.assertEqual(runner.expected_baseline_summary(before, after), {
+            'existing_warnings': 2, 'new_warnings': 0, 'stale_warnings': 0})
+        before['actual_mounts_requested'] = False
+        for service in before['services']:
+            service['containers'] = []
+        self.assertEqual(runner.expected_baseline_summary(before, after)['existing_warnings'], 2)
+        after['complete'] = False
+        self.assertEqual(runner.expected_baseline_summary(before, after)['existing_warnings'], 0)
+
+    def test_unit_named_bind_and_image_mismatch_drift_requires_review(self):
+        before = workflow_report()
+        for kind, source, classification in [('bind', '/host/data', 'bind'),
+                                               ('volume', 'named_data', 'named_volume')]:
+            with self.subTest(kind=kind):
+                left = json.loads(json.dumps(before))
+                service = left['services'][0]
+                service['configured_mounts'][0].update(type=kind, source=source)
+                if kind == 'volume':
+                    service['configured_mounts'][0]['resolved_source'] = source
+                service['containers'][0]['mounts'][0].update(kind=kind, source=source, classification=classification)
+                after = json.loads(json.dumps(left))
+                after['services'][0]['containers'][0]['mounts'][0]['source'] = source + '-changed'
+                self.assertEqual(runner.expected_baseline_summary(left, after)['new_warnings'], 1)
+        before['findings'][0].update(code='CSA005', target=None)
+        after = json.loads(json.dumps(before))
+        after['services'][0]['containers'][0]['image'] = 'sha256:new-drift'
+        self.assertEqual(runner.expected_baseline_summary(before, after)['new_warnings'], 1)
 
 
 def fake_docker(mode, args):
@@ -165,8 +201,8 @@ class LifecycleTests(unittest.TestCase):
         directory.mkdir()
         runner.write_json(directory / 'audit-live.json', current)
         self.experiment.audit_env = {'UNIT': 'fixture'}
-        summary = {'existing_warnings': 0, 'new_warnings': 2, 'stale_warnings': 2}
-        outputs = [({}, 0), (dict(current, baseline_summary=summary), 1),
+        summary = {'existing_warnings': 2, 'new_warnings': 0, 'stale_warnings': 0}
+        outputs = [({}, 0), (dict(current, baseline_summary=summary), 0),
                    (runner.expected_comparison(previous, current), 1)]
 
         def command_result(command, **kwargs):

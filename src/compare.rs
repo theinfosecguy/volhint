@@ -113,6 +113,9 @@ fn source(kind: &str, value: &Option<String>, comparison: &mut Comparison) -> Op
 }
 
 fn configured(mount: &Mount, comparison: &mut Comparison) -> Value {
+    if mount.read_only.is_none() {
+        comparison.uncertain("A configured mount read-only mode is missing.");
+    }
     if mount.kind == "volume"
         && mount
             .source
@@ -371,6 +374,13 @@ pub fn compare(before: &Report, after: &Report) -> Result<Comparison, String> {
             let mut after = after_mounts
                 .get(target)
                 .map(|mount| configured(mount, &mut comparison));
+            if let (Some(left), Some(right), Some(before), Some(after)) =
+                (before_mount, after_mount, &mut before, &mut after)
+                && (left.read_only.is_none() || right.read_only.is_none())
+            {
+                before["read_only"] = Value::Null;
+                after["read_only"] = Value::Null;
+            }
             if let (Some(before_mount), Some(after_mount), Some(before), Some(after)) =
                 (before_mount, after_mount, &mut before, &mut after)
                 && before_mount.kind == "volume"

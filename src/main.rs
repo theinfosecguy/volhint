@@ -247,7 +247,7 @@ fn live(args: &Args) -> Result<Report, String> {
     Ok(report)
 }
 
-fn display(report: &Report) -> String {
+fn display(report: &Report, baseline: Option<&BaselineSummary>) -> String {
     let mut out = String::from("Volhint storage audit\n");
     for service in &report.services {
         out.push_str(&format!("\n{}\n", service.service.escape_debug()));
@@ -275,11 +275,18 @@ fn display(report: &Report) -> String {
             out.push_str("  no deployed container supplied; actual mounts were not compared\n");
         }
     }
-    for finding in &report.findings {
+    for (index, finding) in report.findings.iter().enumerate() {
         out.push_str(&format!(
-            "\n[{} {}] {}{}: {}\n",
+            "\n[{} {}{}] {}{}: {}\n",
             finding.level,
             finding.code,
+            baseline
+                .filter(|_| finding.level == "warning")
+                .map_or("", |summary| if summary.is_reviewed(index) {
+                    " reviewed"
+                } else {
+                    " new"
+                }),
             finding
                 .service
                 .as_deref()
@@ -328,6 +335,48 @@ fn write_text(text: &str, stdout: &mut impl Write) -> Result<(), String> {
         .map_err(|_| "Could not write report.".into())
 }
 
+fn display_change_value(area: &str, value: &serde_json::Value) -> String {
+    let text = |key: &str| {
+        value[key]
+            .as_str()
+            .unwrap_or("<unknown>")
+            .escape_debug()
+            .to_string()
+    };
+    match area {
+        "service" => format!("image {} (inspected {})", text("image"), text("image_id")),
+        "configured_mount" | "observed_mount" => {
+            let mode = match value["read_only"].as_bool() {
+                Some(true) => "read-only",
+                Some(false) => "read-write",
+                None => "unknown mode",
+            };
+            let kind = text("type");
+            let source = value["source"]
+                .as_str()
+                .map(|s| s.escape_debug().to_string())
+                .unwrap_or_else(|| match kind.as_str() {
+                    "volume" => "<anonymous>".into(),
+                    "tmpfs" => "<memory>".into(),
+                    _ => "<unknown>".into(),
+                });
+            let mut description = format!("{kind} {source} ({mode})");
+            if value["resolved_source"].is_string() {
+                description.push_str(&format!("; engine source {}", text("resolved_source")));
+            }
+            if value["classification"].is_string() {
+                description.push_str(&format!("; origin {}", text("classification")));
+            }
+            description
+        }
+        _ => value
+            .as_str()
+            .unwrap_or("<unknown>")
+            .escape_debug()
+            .to_string(),
+    }
+}
+
 fn display_comparison(comparison: &Comparison) -> String {
     let mut out = String::from("Storage comparison\n");
     for change in &comparison.changes {
@@ -348,18 +397,13 @@ fn display_comparison(comparison: &Comparison) -> String {
                 .unwrap_or_default()
         ));
         for (label, value) in [("before", &change.before), ("after", &change.after)] {
-            if let Some(value) = value {
-                out.push_str(&format!("  {label}: "));
-                // JSON escapes ASCII controls but leaves bidirectional controls literal.
-                for character in value.to_string().chars() {
-                    if matches!(character, '"' | '\\' | '\'') {
-                        out.push(character);
-                    } else {
-                        out.extend(character.escape_debug());
-                    }
-                }
-                out.push('\n');
-            }
+            out.push_str(&format!(
+                "  {label}: {}\n",
+                value.as_ref().map_or_else(
+                    || "<absent>".into(),
+                    |value| display_change_value(change.area, value)
+                )
+            ));
         }
     }
     if comparison.complete && comparison.changes.is_empty() {
@@ -474,7 +518,7 @@ fn run() -> Result<i32, String> {
             write_json(&report, &mut stdout)?;
         }
     } else {
-        let mut text = display(&report);
+        let mut text = display(&report, assessment.as_ref());
         if let Some(summary) = &assessment {
             text.push_str(&format!(
                 "\nBaseline: {} reviewed warning(s), {} new warning(s), {} stale warning(s).",

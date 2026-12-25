@@ -80,16 +80,17 @@ Text reports show configured mount paths and `ro`/`rw` modes, with
 `<anonymous>`, `<memory>`, or `<missing>` for absent sources. Terminal control
 characters in text reports and comparisons are escaped.
 
-The JSON schema has `schema_version: 1`, `complete`,
+The JSON schema has `schema_version: 2`, `complete`,
 `actual_mounts_requested`, `services`, and `findings`. `complete` describes this
 check's evidence, not overall persistence safety. No deployed containers is a
 valid preflight state, and appears as an empty `containers` list. Without
 `--containers`, only the image/configuration comparison runs.
 
-Schema 1 also carries optional inspected `services[].image_id`, configured
-`resolved_source` for named engine volumes, deployed `containers[].image`, and
-observed `mounts[].read_only`. Older reports without these fields still load,
-but comparison and baselines treat missing evidence conservatively.
+Schema 2 carries inspected `services[].image_id`, configured `resolved_source`
+for named engine volumes, deployed `containers[].image`, and configured/observed
+`mounts[].read_only`. Schema 1 reports still load. Missing image identities or
+mount modes remain unknown evidence: comparisons exit 2 and baselines cannot
+approve them. Omitted modes in Compose input retain Compose's read-write default.
 
 `volhint diff BEFORE.json AFTER.json [--json]` compares saved reports. Exit 1
 means changes and exit 2 means invalid or incomparable evidence.

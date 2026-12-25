@@ -32,8 +32,8 @@ pub struct Mount {
     kind: String,
     source: Option<String>,
     target: String,
-    #[serde(default)]
-    read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    read_only: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resolved_source: Option<String>,
     #[serde(skip_serializing)]
@@ -54,7 +54,11 @@ impl std::fmt::Display for Mount {
             self.kind.escape_debug(),
             source.escape_debug(),
             self.target.escape_debug(),
-            if self.read_only { "ro" } else { "rw" }
+            match self.read_only {
+                Some(true) => "ro",
+                Some(false) => "rw",
+                None => "unknown mode",
+            }
         )
     }
 }
@@ -163,7 +167,6 @@ pub struct ServiceReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_id: Option<String>,
     pub image_volumes: Option<Vec<String>>,
-    #[serde(deserialize_with = "snapshot::configured_mounts")]
     pub configured_mounts: Vec<Mount>,
     pub containers: Vec<ContainerReport>,
 }
@@ -388,7 +391,7 @@ fn tmpfs_read_only(options: &str) -> bool {
 
 pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container]>) -> Report {
     let mut report = Report {
-        schema_version: 1,
+        schema_version: 2,
         complete: true,
         actual_mounts_requested: containers.is_some(),
         services: Vec::new(),
@@ -453,9 +456,11 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 source: None,
                 resolved_source: None,
                 target: target.split(':').next().unwrap_or(target).to_owned(),
-                read_only: target
-                    .split_once(':')
-                    .is_some_and(|(_, options)| tmpfs_read_only(options)),
+                read_only: Some(
+                    target
+                        .split_once(':')
+                        .is_some_and(|(_, options)| tmpfs_read_only(options)),
+                ),
                 volume: None,
             }
         }));
@@ -465,6 +470,8 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
             if report.limited {
                 return false;
             }
+            // Compose defaults omitted modes; saved reports retain missing evidence.
+            mount.read_only = Some(mount.read_only.unwrap_or(false));
             mount.resolved_source = if mount.kind == "volume" {
                 mount.source.as_deref().filter(|source| !source.is_empty())
                     .and_then(|source| volume_name(compose, source))
@@ -909,7 +916,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                         report.finding("CSA006", "unknown", Some(name), Some(&configured.target), "Named volume's engine name could not be resolved from the Compose volume declarations and project name.");
                     }
                 }
-                mismatch |= actual.rw.is_some_and(|rw| rw == configured.read_only);
+                mismatch |= actual.rw.is_some_and(|rw| Some(rw) == configured.read_only);
                 if mismatch {
                     report.finding("CSA005", "warning", Some(name), Some(&configured.target), "Observed mount type, source, or read-only mode differs from Compose. Equivalent symlink or daemon paths require manual verification.");
                 }
