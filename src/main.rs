@@ -195,7 +195,7 @@ fn live(args: &Args) -> Result<Report, String> {
         "--format".to_owned(),
         "json".to_owned(),
     ]);
-    let compose: Compose = parse(
+    let mut compose: Compose = parse(
         &docker.checked(&config_args, "Compose configuration")?,
         "Compose",
     )?;
@@ -203,13 +203,35 @@ fn live(args: &Args) -> Result<Report, String> {
         &["version", "--format", "{{.Server.Version}}"].map(str::to_owned),
         "Docker daemon access",
     )?;
+    let mut image_bytes_remaining = input::MAX_BYTES;
+    for (name, service) in &mut compose.services {
+        if service.image.as_ref().is_none_or(String::is_empty)
+            && service.build.as_ref().is_some_and(|build| !build.is_null())
+        {
+            let mut resolve = compose_args.clone();
+            resolve.extend(["config", "--images", "--", name].map(str::to_owned));
+            let bytes = docker.checked(&resolve, "Compose build image resolution")?;
+            image_bytes_remaining = image_bytes_remaining
+                .checked_sub(bytes.len() as u64)
+                .ok_or("Combined image inspection output exceeds the 64 MiB limit.")?;
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|_| "Invalid Compose image reference output.")?;
+            let mut references = text.split_whitespace();
+            let reference = references
+                .next()
+                .ok_or("Expected one image reference from Compose.")?;
+            if references.next().is_some() {
+                return Err("Expected one image reference from Compose.".into());
+            }
+            service.image = Some(reference.to_owned());
+        }
+    }
     let references: std::collections::BTreeSet<_> = compose
         .services
         .values()
         .filter_map(|s| s.image.clone())
         .collect();
     let mut images = Vec::new();
-    let mut image_bytes_remaining = input::MAX_BYTES;
     for reference in references {
         let inspect = ["image", "inspect", "--", &reference].map(str::to_owned);
         let (status, bytes) = docker.output(&inspect, "local image inspection")?;

@@ -19,6 +19,7 @@ pub struct Compose {
 #[derive(Deserialize)]
 pub struct Service {
     pub image: Option<String>,
+    pub build: Option<Value>,
     #[serde(default)]
     volumes: Vec<Mount>,
     #[serde(default)]
@@ -587,7 +588,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
             _ => {
                 let message = match service.image.as_deref() {
                     Some(reference) => format!("Image metadata for {} is unavailable. Supply a locally available image inspection.", reference.escape_debug()),
-                    None => "Image metadata is missing. Supply a locally available image inspection; custom builds without an image reference cannot be checked.".to_owned(),
+                    None => "Image metadata is missing. Supply an explicit image reference and its locally available image inspection.".to_owned(),
                 };
                 report.finding("CSA004", "unknown", Some(name), None, message);
                 None

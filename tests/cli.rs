@@ -694,6 +694,204 @@ esac
 
 #[cfg(unix)]
 #[test]
+fn live_build_only_images_use_compose_resolved_references() {
+    let script = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$AUDIT_TEST_LOG"
+case "$1 $2" in
+  'compose -f')
+    case "$4 $5" in
+      'config --format') cat "$AUDIT_TEST_COMPOSE" ;;
+      'config --images')
+        test "$6" = -- && test "$7" = app && test "$#" = 7 || exit 99
+        printf '%s\n' "$AUDIT_TEST_REFERENCE" ;;
+      'ps --all') if test "$AUDIT_TEST_STALE" = yes; then printf 'aaaaaaaaaaaa\n'; fi ;;
+      *) exit 99 ;;
+    esac ;;
+  'version --format') printf '28.0.0\n' ;;
+  'image inspect')
+    test "$3" = -- && test "$4" = "$AUDIT_TEST_REFERENCE" && test "$#" = 4 || exit 99
+    if test "$AUDIT_TEST_MISSING" = yes; then printf 'untrusted-partial-output\n'; exit 1; fi
+    printf '[{"Id":"sha256:built","RepoTags":["%s"],"Os":"linux","Config":{"Volumes":{"/built":{}}}}]' "$4" ;;
+  'container inspect')
+    printf '[{"Id":"aaaaaaaaaaaa","Name":"/fixture-app-1","Image":"sha256:old-build","Config":{"Labels":{"com.docker.compose.project":"fixture","com.docker.compose.service":"app"},"Volumes":{}},"HostConfig":{"Mounts":[]},"Mounts":[]}]' ;;
+  *) exit 99 ;;
+esac
+"#;
+    for (case, project, reference) in [
+        ("default", "fixture", "fixture-app"),
+        ("custom", "custom-project", "custom-project-app"),
+        ("compatibility", "fixture", "fixture_app"),
+        ("explicit", "fixture", "explicit:1"),
+        ("missing", "fixture", "fixture-app"),
+        ("stale", "fixture", "fixture-app"),
+    ] {
+        let (output, log) = fake_docker(script, |command, compose| {
+            let config = compose.with_extension("json");
+            let mut service = json!({"build":{"context":"expanded-build-secret"}});
+            if case == "explicit" {
+                service["image"] = json!(reference);
+            }
+            fs::write(
+                &config,
+                serde_json::to_vec(&json!({"name":project,"services":{"app":service}})).unwrap(),
+            )
+            .unwrap();
+            command
+                .env("AUDIT_TEST_COMPOSE", config)
+                .env("AUDIT_TEST_REFERENCE", reference)
+                .env(
+                    "AUDIT_TEST_STALE",
+                    if case == "stale" { "yes" } else { "no" },
+                )
+                .env(
+                    "AUDIT_TEST_MISSING",
+                    if case == "missing" { "yes" } else { "no" },
+                )
+                .env(
+                    "COMPOSE_COMPATIBILITY",
+                    if case == "compatibility" {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                )
+                .args(["--live", "-f"])
+                .arg(compose)
+                .arg("--json")
+                .output()
+                .unwrap()
+        });
+        assert_eq!(
+            output.status.code(),
+            Some(if case == "missing" { 2 } else { 1 }),
+            "{case}"
+        );
+        assert!(output.stderr.is_empty(), "{case}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["services"][0]["image"], reference, "{case}");
+        if case == "missing" {
+            assert_eq!(report["complete"], false);
+            assert!(report["services"][0]["image_id"].is_null());
+            assert_eq!(report["findings"][0]["code"], "CSA004");
+            assert!(
+                report["findings"][0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(reference)
+            );
+        } else {
+            assert_eq!(report["complete"], true);
+            assert_eq!(report["services"][0]["image_id"], "sha256:built");
+            assert_eq!(report["services"][0]["image_volumes"], json!(["/built"]));
+            assert_eq!(report["findings"][0]["code"], "CSA001");
+        }
+        if case == "stale" {
+            assert_eq!(
+                report["services"][0]["containers"][0]["image"],
+                "sha256:old-build"
+            );
+            assert!(report["findings"].as_array().unwrap().iter().any(|f| {
+                f["code"] == "CSA005"
+                    && f["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("different image ID")
+            }));
+        }
+        assert_eq!(
+            log.lines()
+                .filter(|line| line.ends_with("config --images -- app"))
+                .count(),
+            usize::from(case != "explicit")
+        );
+        assert!(
+            log.lines()
+                .any(|line| line == format!("image inspect -- {reference}"))
+        );
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("expanded-build-secret"));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("untrusted-partial-output"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn live_build_image_resolution_requires_unambiguous_successful_output() {
+    let script = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$AUDIT_TEST_LOG"
+case "$1 $2" in
+  'compose -f')
+    case "$4 $5" in
+      'config --format') cat "$AUDIT_TEST_COMPOSE" ;;
+      'config --images') printf '%s' "$AUDIT_TEST_REPLY"; exit "$AUDIT_TEST_EXIT" ;;
+      *) exit 99 ;;
+    esac ;;
+  'version --format') printf '28.0.0\n' ;;
+  *) exit 99 ;;
+esac
+"#;
+    for (reply, status) in [
+        ("", "0"),
+        ("expanded-secret-value another", "0"),
+        ("expanded-secret-value\nanother\n", "0"),
+        ("expanded-secret-value", "1"),
+    ] {
+        let (output, log) = fake_docker(script, |command, compose| {
+            let config = compose.with_extension("json");
+            fs::write(
+                &config,
+                br#"{"name":"fixture","services":{"app":{"build":{"context":"."}}}}"#,
+            )
+            .unwrap();
+            command
+                .env("AUDIT_TEST_COMPOSE", config)
+                .env("AUDIT_TEST_REPLY", reply)
+                .env("AUDIT_TEST_EXIT", status)
+                .args(["--live", "-f"])
+                .arg(compose)
+                .arg("--json")
+                .output()
+                .unwrap()
+        });
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("expanded-secret-value"));
+        assert!(!log.contains("image inspect"));
+    }
+}
+
+#[test]
+fn offline_build_only_image_names_are_not_inferred() {
+    let dir = Temp::new();
+    let compose = dir.0.join("compose.json");
+    let images = dir.0.join("images.json");
+    fs::write(
+        &compose,
+        br#"{"name":"fixture","services":{"app":{"build":{"context":"."}}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        &images,
+        br#"[{"Id":"sha256:built","RepoTags":["fixture-app"],"Config":{"Volumes":{"/built":{}}}}]"#,
+    )
+    .unwrap();
+    let output = command()
+        .arg("--compose")
+        .arg(compose)
+        .arg("--images")
+        .arg(images)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report["services"][0]["image"].is_null());
+    assert!(report["services"][0]["image_id"].is_null());
+    assert!(report["services"][0]["image_volumes"].is_null());
+    assert_eq!(report["findings"][0]["code"], "CSA004");
+}
+
+#[cfg(unix)]
+#[test]
 fn live_missing_image_keeps_available_image_evidence() {
     let script = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$AUDIT_TEST_LOG"

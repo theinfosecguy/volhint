@@ -19,6 +19,7 @@ these read operations:
 ```text
 docker compose -f FILE [...] config --format json
 docker version --format '{{.Server.Version}}'
+docker compose -f FILE [...] config --images -- SERVICE
 docker image inspect -- IMAGE
 docker compose -f FILE [...] ps --all --quiet
 docker container inspect -- ID [...]
@@ -27,11 +28,17 @@ docker container inspect -- ID [...]
 It never pulls, builds, creates, starts, stops, removes, or modifies containers
 or volumes. Compose normalization can read environment variables and files
 referenced by the configuration, just as `docker compose config` does.
+For build-only services, Compose resolves the image reference through
+`config --images -- SERVICE`, including project-name and compatibility settings.
+Only that already-local image is inspected; Volhint never builds or pulls it.
+The resulting report records the resolved reference and inspected image ID.
+This does not establish that the local image matches the current build context.
+
 Each distinct local image is inspected separately. Unavailable image metadata
 produces a service-level `CSA004` naming the image; other services are still
 audited, and the report exits 2. Failed inspection output is discarded and daemon
 access is checked again. Malformed output, collection failures, and timeouts
-abort collection. Image inspection outputs share a 64 MiB total budget, and all
+abort collection. Image-reference and inspection outputs share a 64 MiB total budget, and all
 commands share the live deadline.
 
 ## Offline inspection
@@ -58,6 +65,9 @@ SHA-256 IDs also accept bare full hashes and lowercase hexadecimal abbreviations
 of at least four characters, matching modern Docker/containerd. Shorter legacy
 store abbreviations are unsupported. Tags take precedence over abbreviated IDs;
 prefixes shared by distinct IDs in the supplied inspections remain incomplete.
+Offline build-only captures need an explicit `image` reference in the supplied
+Compose JSON to associate the supplied image inspection. Offline inspection does
+not infer default image names from project and service names.
 
 With `--compose` and `--images` only, the report compares configuration and image
 declarations without checking deployed mounts. File options require a path;
@@ -115,9 +125,9 @@ retaining all findings. Incomplete evidence still exits 2. See the
 - Linux container paths only. Path comparison uses components (`/data` is not
   `/database`); repeated separators and trailing slashes are normalized. `.` and
   `..` components are reported as unknown rather than guessed across symlinks.
-- Only bind, volume, and tmpfs mounts are assessed. Volume subpaths, `volumes_from`, missing
-  image configurations, and build-only services without a referenced local
-  image produce incomplete reports.
+- Only bind, volume, and tmpfs mounts are assessed. Volume subpaths, `volumes_from`,
+  missing image configurations, and services without an available referenced
+  local image produce incomplete reports.
 - Missing `RW` evidence makes the report incomplete rather than assuming that
   access modes match. For tmpfs, mode evidence can also come from Docker's
   `HostConfig.Tmpfs` options or long mount `ReadOnly` field; conflicting evidence
