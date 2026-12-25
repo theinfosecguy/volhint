@@ -18,6 +18,70 @@ runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
 
 
+def workflow_report():
+    services, findings = [], []
+    for name, code in [('anonymous', 'CSA003'), ('shadow', 'CSA002')]:
+        mount = {'kind': 'volume', 'source': f'{name}-volume', 'target': '/data/db',
+                 'classification': 'anonymous_volume', 'read_only': False}
+        services.append({'service': name, 'image': 'fixture:1', 'image_id': 'sha256:fixture',
+                         'image_volumes': ['/data/db'],
+                         'configured_mounts': [{'type': 'volume', 'target': '/data/db', 'read_only': False}],
+                         'containers': [{'id': f'old-{name}', 'name': f'/fixture-{name}-1',
+                                         'image': 'sha256:fixture', 'mounts': [mount]}]})
+        findings.append({'service': name, 'code': code, 'level': 'warning',
+                         'target': '/data/db', 'message': 'Fixture warning'})
+    return {'schema_version': 1, 'complete': True, 'actual_mounts_requested': True,
+            'services': services, 'findings': findings}
+
+
+class WorkflowOracleUnitTests(unittest.TestCase):
+    def test_unit_container_identity_changes_do_not_change_storage(self):
+        before = workflow_report()
+        after = json.loads(json.dumps(before))
+        for service in after['services']:
+            service['containers'][0].update(id='new-id', name='/renamed-container')
+        self.assertEqual(runner.expected_baseline_summary(before, after), {
+            'existing_warnings': 2, 'new_warnings': 0, 'stale_warnings': 0})
+        self.assertEqual(runner.expected_comparison(before, after), {
+            'schema_version': 1, 'complete': True, 'changes': [], 'uncertainties': []})
+
+    def test_unit_reused_volume_classification_requires_review(self):
+        before = workflow_report()
+        after = json.loads(json.dumps(before))
+        for service in after['services']:
+            service['containers'][0]['id'] = f"new-{service['service']}"
+            service['containers'][0]['mounts'][0]['classification'] = 'explicit_or_reused_volume'
+        self.assertEqual(runner.expected_baseline_summary(before, after), {
+            'existing_warnings': 0, 'new_warnings': 2, 'stale_warnings': 2})
+        expected = []
+        for name in ['anonymous', 'shadow']:
+            old = {'type': 'volume', 'source': f'{name}-volume',
+                   'classification': 'anonymous_volume', 'read_only': False}
+            expected.append({'kind': 'changed', 'area': 'observed_mount', 'service': name,
+                             'container': f'/fixture-{name}-1', 'target': '/data/db',
+                             'before': old, 'after': dict(old, classification='explicit_or_reused_volume')})
+        self.assertEqual(runner.expected_comparison(before, after), {
+            'schema_version': 1, 'complete': True, 'changes': expected, 'uncertainties': []})
+
+    def test_unit_changed_source_or_expected_metadata_requires_review(self):
+        before = workflow_report()
+        for field, value in [('source', 'new-volume'), ('read_only', True),
+                             ('kind', 'bind'), ('target', '/new')]:
+            with self.subTest(field=field):
+                after = json.loads(json.dumps(before))
+                after['services'][0]['containers'][0]['mounts'][0][field] = value
+                self.assertEqual(runner.expected_baseline_summary(before, after), {
+                    'existing_warnings': 1, 'new_warnings': 1, 'stale_warnings': 1})
+                self.assertTrue(runner.expected_comparison(before, after)['changes'])
+        for field, value in [('image_id', 'sha256:replacement'), ('image', 'fixture:2')]:
+            with self.subTest(field=field):
+                after = json.loads(json.dumps(before))
+                after['services'][0][field] = value
+                self.assertEqual(runner.expected_baseline_summary(before, after)['new_warnings'], 1)
+                with self.assertRaises(AssertionError):
+                    runner.expected_comparison(before, after)
+
+
 def fake_docker(mode, args):
     if args[:2] == ['volume', 'rm']:
         return 1
@@ -88,6 +152,40 @@ class LifecycleTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'Command failed with 7'):
             self.experiment.call(command)
         self.assertEqual(self.experiment.call(command, check=False).returncode, 7)
+
+    def test_unit_workflows_use_saved_previous_report_and_live_baseline(self):
+        previous, current = workflow_report(), workflow_report()
+        for service in current['services']:
+            service['containers'][0]['mounts'][0]['classification'] = 'explicit_or_reused_volume'
+        previous_directory = self.experiment.art / 'previous'
+        previous_directory.mkdir()
+        runner.write_json(previous_directory / 'audit-live.json', previous)
+        self.experiment.result['stages'].append({'stage': 'previous'})
+        directory = self.experiment.art / 'current'
+        directory.mkdir()
+        runner.write_json(directory / 'audit-live.json', current)
+        self.experiment.audit_env = {'UNIT': 'fixture'}
+        summary = {'existing_warnings': 0, 'new_warnings': 2, 'stale_warnings': 2}
+        outputs = [({}, 0), (dict(current, baseline_summary=summary), 1),
+                   (runner.expected_comparison(previous, current), 1)]
+
+        def command_result(command, **kwargs):
+            self.assertEqual(kwargs, {'check': False, 'timeout': 20, 'env': {'UNIT': 'fixture'}})
+            output, status = outputs.pop(0)
+            return subprocess.CompletedProcess(command, status, json.dumps(output), '')
+
+        with patch.object(self.experiment, 'call', side_effect=command_result) as call:
+            result = self.experiment.workflows(directory, current)
+        self.assertEqual([item.args[0][1:] for item in call.call_args_list], [
+            ['baseline', str(previous_directory / 'audit-live.json')],
+            ['--live', '-f', str(self.experiment.work / 'compose.json'), '--baseline',
+             str(directory / 'reviewed.json'), '--json'],
+            ['diff', str(previous_directory / 'audit-live.json'),
+             str(directory / 'audit-live.json'), '--json']])
+        self.assertEqual(result['baseline_summary'], summary)
+        self.assertTrue(result['baseline_findings_retained'])
+        self.assertEqual(json.loads((directory / 'workflows.json').read_text()), result)
+        self.assertTrue((directory / 'reviewed.json').is_file())
 
     def test_timeout_stops_descendants(self):
         ready = self.directory / 'child-ready'

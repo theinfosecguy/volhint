@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Real, bounded Docker lifecycle checks using only this run's labeled resources."""
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -29,6 +30,56 @@ def canonical_report(report):
         for container in service['containers']:
             container['mounts'].sort(key=lambda m: (m['target'], m['kind'], m.get('source') or ''))
     return value
+
+
+def service_storage(service):
+    configured = tuple(sorted(
+        (m['target'], m['type'], m.get('source') or None, m.get('resolved_source'), m['read_only'])
+        for m in service['configured_mounts']))
+    observed = tuple(sorted({
+        (c['image'], tuple(sorted(
+            (m['target'], m['kind'], m.get('source') or None, m['classification'], m['read_only'])
+            for m in c['mounts']))) for c in service['containers']}))
+    return (service['image'], service['image_id'], tuple(sorted(service['image_volumes'])),
+            configured, observed)
+
+
+def expected_baseline_summary(before, after):
+    reviewed = {s['service']: service_storage(s) for s in before['services']}
+    current = {s['service']: service_storage(s) for s in after['services']}
+    warnings = lambda report: Counter((f['service'], f['code'], f['target'])
+                                      for f in report['findings'] if f['level'] == 'warning')
+    previous, present = warnings(before), warnings(after)
+    existing = sum(min(count, previous[key]) for key, count in present.items()
+                   if before['actual_mounts_requested'] == after['actual_mounts_requested']
+                   and reviewed.get(key[0]) == current[key[0]])
+    return {'existing_warnings': existing, 'new_warnings': sum(present.values()) - existing,
+            'stale_warnings': sum(previous.values()) - existing}
+
+
+def expected_comparison(before, after):
+    left = {s['service']: s for s in before['services']}
+    right = {s['service']: s for s in after['services']}
+    assert left.keys() == right.keys(), 'Lifecycle service inventory changed'
+    changes = []
+    for name in sorted(left):
+        previous, current = left[name], right[name]
+        assert service_storage(previous)[:4] == service_storage(current)[:4], name
+        assert len(previous['containers']) == len(current['containers']) == 1, name
+        old, new = previous['containers'][0], current['containers'][0]
+        assert old['image'] == new['image'], name
+        mounts = lambda container: {m['target']: {
+            'type': m['kind'], 'source': m.get('source') or None,
+            'classification': m['classification'], 'read_only': m['read_only']}
+            for m in container['mounts']}
+        old_mounts, new_mounts = mounts(old), mounts(new)
+        for target in sorted(old_mounts.keys() | new_mounts.keys()):
+            old_mount, new_mount = old_mounts.get(target), new_mounts.get(target)
+            if old_mount != new_mount:
+                changes.append({'kind': 'added' if old_mount is None else 'removed' if new_mount is None else 'changed',
+                                'area': 'observed_mount', 'service': name, 'container': new['name'],
+                                'target': target, 'before': old_mount, 'after': new_mount})
+    return {'schema_version': 1, 'complete': True, 'changes': changes, 'uncertainties': []}
 
 
 class Experiment:
@@ -172,6 +223,43 @@ class Experiment:
         assert len(tokens) == len(SERVICES), f'Tokens unavailable for {set(SERVICES) - tokens.keys()}'
         return tokens
 
+    def workflows(self, directory, report):
+        previous_stage = self.result['stages'][-1]['stage'] if self.result['stages'] else directory.name
+        previous_path = self.art / previous_stage / 'audit-live.json'
+        previous = json.loads(previous_path.read_text())
+        reviewed_path = directory / 'reviewed.json'
+        commands = {
+            'baseline': ['baseline', str(previous_path)],
+            'audit-baseline': ['--live', '-f', str(self.work / 'compose.json'),
+                               '--baseline', str(reviewed_path), '--json'],
+            'diff': ['diff', str(previous_path), str(directory / 'audit-live.json'), '--json'],
+        }
+        summary = expected_baseline_summary(previous, report)
+        comparison = expected_comparison(previous, report)
+        expected_statuses = {'baseline': 0, 'audit-baseline': int(summary['new_warnings'] != 0),
+                             'diff': int(bool(comparison['changes']))}
+        statuses = {}
+        for mode, arguments in commands.items():
+            result = self.call([str(self.audit), *arguments], check=False,
+                               timeout=20, env=self.audit_env)
+            output = reviewed_path if mode == 'baseline' else directory / f'{mode}.json'
+            output.write_text(result.stdout)
+            (directory / f'{mode}.stderr').write_text(result.stderr)
+            assert f'stress-sentinel-{self.run_id}' not in result.stdout + result.stderr
+            assert result.returncode == expected_statuses[mode], f'{directory.name} {mode}: {result.returncode}'
+            value = json.loads(result.stdout)
+            if mode == 'audit-baseline':
+                assert value.pop('baseline_summary') == summary, f'{directory.name}: baseline summary'
+                assert canonical_report(value) == canonical_report(report), f'{directory.name}: baseline changed findings or evidence'
+            elif mode == 'diff':
+                assert value == comparison, f'{directory.name}: incorrect diff evidence: {value}'
+            statuses[mode] = result.returncode
+        result = {'baseline_report_stage': previous_stage, 'baseline_summary': summary,
+                  'comparison': comparison, 'exit_codes': statuses,
+                  'baseline_findings_retained': True, 'environment_canary_absent': True}
+        write_json(directory / 'workflows.json', result)
+        return result
+
     def snapshot(self, stage):
         directory = self.art / stage
         directory.mkdir()
@@ -204,6 +292,7 @@ class Experiment:
             }, f'{stage} {mode}: unexpected/missing finding'
             audits[mode] = report
         assert canonical_report(audits['offline']) == canonical_report(audits['live']), f'{stage}: live/offline disagreement beyond mount order'
+        workflows = self.workflows(directory, audits['live'])
         mounts = {}
         for container in containers:
             service = container['Config']['Labels']['com.docker.compose.service']
@@ -216,7 +305,8 @@ class Experiment:
                 m['classification'] for m in service['containers'][0]['mounts'] if m['target'] == '/data/db')
         result = {'stage': stage, 'tokens': tokens, 'mounts': mounts,
                   'auditor_origins': origins, 'parent_host_directory_bypassed': True,
-                  'audit_live_offline_semantically_equal': True, 'audit_complete': True}
+                  'audit_live_offline_semantically_equal': True, 'audit_complete': True,
+                  'workflows': workflows}
         self.result['stages'].append(result)
         write_json(directory / 'summary.json', result)
         return result
