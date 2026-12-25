@@ -498,7 +498,7 @@ fn saved_command(command: &str) -> Result<i32, String> {
                 return Ok(0);
             }
             Some("--json") if command == "diff" && !json => json = true,
-            Some(value) if value.starts_with('-') => {
+            Some(value) if value.starts_with('-') && value != "-" => {
                 return Err("Unknown option for saved reports. Use --help for usage.".into());
             }
             _ => paths.push(PathBuf::from(arg)),

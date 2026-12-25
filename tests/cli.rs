@@ -1373,7 +1373,7 @@ fn oversized_json_files_and_invalid_timeouts_are_rejected() {
             .unwrap()
             .status
             .code(),
-        Some(2)
+        Some(1)
     );
 }
 

@@ -173,3 +173,46 @@ fn process_substitution_supplies_both_inputs_without_capture_files() {
     assert_eq!(value["complete"], true);
     assert!(output.stderr.is_empty());
 }
+
+#[test]
+fn saved_commands_accept_stdin_and_reject_reading_it_twice() {
+    let report = Command::new(env!("CARGO_BIN_EXE_volhint"))
+        .arg("--compose")
+        .arg(fixture("shadowed-compose.json"))
+        .arg("--images")
+        .arg(fixture("images.json"))
+        .arg("--json")
+        .output()
+        .unwrap();
+    for arguments in [vec!["baseline", "-"], vec!["diff", "-", "-", "--json"]] {
+        let duplicate = arguments[0] == "diff";
+        let mut process = Process(Some(
+            Command::new(env!("CARGO_BIN_EXE_volhint"))
+                .args(arguments)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        ));
+        process
+            .0
+            .as_mut()
+            .unwrap()
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&report.stdout)
+            .unwrap();
+        let output = process.finish();
+        assert_eq!(output.status.code(), Some(if duplicate { 2 } else { 0 }));
+        if duplicate {
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("only supply one"));
+        } else {
+            let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(value["schema_version"], 1);
+            assert!(output.stderr.is_empty());
+        }
+    }
+}
