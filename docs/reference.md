@@ -76,6 +76,10 @@ or incomplete evidence; incomplete evidence takes precedence over warnings.
 Operational errors go to stderr; a report is emitted only after inputs have
 been collected successfully.
 
+Text reports show configured mount paths and `ro`/`rw` modes, with
+`<anonymous>`, `<memory>`, or `<missing>` for absent sources. Terminal control
+characters in text reports and comparisons are escaped.
+
 The JSON schema has `schema_version: 1`, `complete`,
 `actual_mounts_requested`, `services`, and `findings`. `complete` describes this
 check's evidence, not overall persistence safety. No deployed containers is a

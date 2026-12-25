@@ -36,6 +36,25 @@ pub struct Mount {
     volume: Option<ComposeVolumeOptions>,
 }
 
+impl std::fmt::Display for Mount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let source = self.source.as_deref().filter(|source| !source.is_empty());
+        let source = source.unwrap_or(match self.kind.as_str() {
+            "volume" => "<anonymous>",
+            "tmpfs" => "<memory>",
+            _ => "<missing>",
+        });
+        write!(
+            f,
+            "{}: {} -> {} ({})",
+            self.kind.escape_debug(),
+            source.escape_debug(),
+            self.target.escape_debug(),
+            if self.read_only { "ro" } else { "rw" }
+        )
+    }
+}
+
 #[derive(Clone, Deserialize)]
 struct ComposeVolumeOptions {
     subpath: Option<String>,

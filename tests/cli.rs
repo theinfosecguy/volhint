@@ -1,4 +1,4 @@
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::fs;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -61,6 +61,62 @@ fn offline_cli_json_and_human_reports_warn_without_environment_secrets() {
     assert_eq!(output.status.code(), Some(1));
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("anonymous_volume"));
+    assert!(!text.contains("never-print-this"));
+}
+
+#[test]
+fn configured_mount_text_shows_paths_modes_and_absent_sources_safely() {
+    let dir = Temp::new();
+    let path = dir.0.join("compose.json");
+    let control = "\u{202e}\u{2066}\u{2069}\x1b[31m\r\n\t\u{85}";
+    let compose = json!({"services":{"db":{
+        "image":"audit-fixture:1",
+        "environment":{"PASSWORD":"never-print-this"},
+        "volumes":[
+            {"type":"bind","source":"/h/data","target":"/data"},
+            {"type":"bind","source":"/h/資料-é","target":"/資料-é","read_only":true},
+            {"type":"volume","source":"data","target":"/named"},
+            {"type":"volume","target":"/anonymous"},
+            {"type":"volume","source":"","target":"/empty"},
+            {"type":"tmpfs","target":"/tmp","read_only":true},
+            {"type":"bind","target":"/missing"},
+            {"type":format!("other{control}"),"source":format!("source{control}"),
+                "target":format!("/target{control}")}
+        ]
+    }}});
+    fs::write(&path, serde_json::to_vec(&compose).unwrap()).unwrap();
+    let output = command()
+        .arg("--compose")
+        .arg(&path)
+        .arg("--images")
+        .arg(fixture("images.json"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stderr.is_empty());
+    let text = String::from_utf8(output.stdout).unwrap();
+    for expected in [
+        "configured bind: /h/data -> /data (rw)",
+        "configured bind: /h/資料-é -> /資料-é (ro)",
+        "configured volume: data -> /named (rw)",
+        "configured volume: <anonymous> -> /anonymous (rw)",
+        "configured volume: <anonymous> -> /empty (rw)",
+        "configured tmpfs: <memory> -> /tmp (ro)",
+        "configured bind: <missing> -> /missing (rw)",
+    ] {
+        assert!(text.contains(expected), "{expected}");
+    }
+    assert!(text.contains(&format!(
+        "configured other{}: source{} -> /target{} (rw)",
+        control.escape_debug(),
+        control.escape_debug(),
+        control.escape_debug()
+    )));
+    for character in control.chars().filter(|c| *c != '\n') {
+        if character.is_control() || matches!(character, '\u{202e}' | '\u{2066}' | '\u{2069}') {
+            assert!(!text.contains(character), "{character:?}");
+        }
+    }
     assert!(!text.contains("never-print-this"));
 }
 

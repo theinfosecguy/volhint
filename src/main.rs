@@ -236,12 +236,7 @@ fn display(report: &Report) -> String {
     for service in &report.services {
         out.push_str(&format!("\n{}\n", service.service.escape_debug()));
         for mount in &service.configured_mounts {
-            // Configured mounts are rendered from the same redacted report schema as JSON.
-            let mount = serde_json::to_value(mount).expect("serializable mount");
-            out.push_str(&format!(
-                "  configured {}: {} -> {}\n",
-                mount["type"], mount["source"], mount["target"]
-            ));
+            out.push_str(&format!("  configured {mount}\n"));
         }
         if let Some(paths) = &service.image_volumes {
             for path in paths {
