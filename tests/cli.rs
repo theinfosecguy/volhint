@@ -167,6 +167,55 @@ fn normalized_image_volume_aliases_emit_one_warning_per_target() {
 }
 
 #[test]
+fn comparison_text_escapes_json_string_controls_without_changing_json_values() {
+    let dir = Temp::new();
+    let left = dir.0.join("before.json");
+    let right = dir.0.join("after.json");
+    let control = "\u{202e}\u{2066}\u{2069}\x1b[31m\r\n\t\u{85}";
+    let before_source = format!("/h/資料-é/'quoted'/{control}before");
+    let after_source = format!("/h/資料-é/'quoted'/{control}after");
+    let mut report = json!({
+        "schema_version":1,"complete":true,"actual_mounts_requested":false,"findings":[],
+        "services":[{"service":"db","image":"audit-fixture:1","image_id":"sha256:fixture",
+            "image_volumes":[],"containers":[],"configured_mounts":[{
+                "type":"bind","source":before_source,"target":"/data","read_only":false
+            }]}]
+    });
+    fs::write(&left, serde_json::to_vec(&report).unwrap()).unwrap();
+    report["services"][0]["configured_mounts"][0]["source"] = json!(after_source);
+    fs::write(&right, serde_json::to_vec(&report).unwrap()).unwrap();
+    let output = command()
+        .arg("diff")
+        .arg(&left)
+        .arg(&right)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("\"source\":\"/h/資料-é/'quoted'/\\u{202e}\\u{2066}\\u{2069}"));
+    assert!(text.contains("\\u001b[31m\\r\\n\\t\\u{85}before\""));
+    assert!(text.contains("\\u001b[31m\\r\\n\\t\\u{85}after\""));
+    for character in [
+        '\u{202e}', '\u{2066}', '\u{2069}', '\x1b', '\r', '\t', '\u{85}',
+    ] {
+        assert!(!text.contains(character), "{character:?}");
+    }
+    let output = command()
+        .arg("diff")
+        .arg(&left)
+        .arg(&right)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let comparison: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(comparison["schema_version"], 1);
+    assert_eq!(comparison["changes"][0]["before"]["source"], before_source);
+    assert_eq!(comparison["changes"][0]["after"]["source"], after_source);
+}
+
+#[test]
 fn malformed_inputs_and_arguments_exit_two_without_echoing_values() {
     let dir = Temp::new();
     let invalid = dir.0.join("invalid.json");

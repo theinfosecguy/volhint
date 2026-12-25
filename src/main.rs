@@ -349,7 +349,16 @@ fn display_comparison(comparison: &Comparison) -> String {
         ));
         for (label, value) in [("before", &change.before), ("after", &change.after)] {
             if let Some(value) = value {
-                out.push_str(&format!("  {label}: {value}\n"));
+                out.push_str(&format!("  {label}: "));
+                // JSON escapes ASCII controls but leaves bidirectional controls literal.
+                for character in value.to_string().chars() {
+                    if matches!(character, '"' | '\\' | '\'') {
+                        out.push(character);
+                    } else {
+                        out.extend(character.escape_debug());
+                    }
+                }
+                out.push('\n');
             }
         }
     }
