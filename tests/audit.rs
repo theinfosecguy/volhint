@@ -19,6 +19,8 @@ fn container(mounts: Value, host: Value) -> Value {
 #[test]
 fn desktop_bind_aliases_require_matching_declared_source_evidence() {
     for (source, observed) in [
+        ("/", "/host_mnt"),
+        ("/", "/host_mnt/"),
         ("/private/project/entry", "/host_mnt/private/project/entry"),
         (
             "/Users/example/project/entry",

@@ -595,8 +595,10 @@ fn normalize_actual_bind_source(
     let Some(declared) = declared.and_then(|source| normalize_bind_source(source).ok()) else {
         return Ok(observed);
     };
-    let mac_alias =
-        declared.starts_with('/') && observed.strip_prefix("/host_mnt") == Some(declared.as_str());
+    let mac_alias = declared.starts_with('/')
+        && observed
+            .strip_prefix("/host_mnt")
+            .is_some_and(|source| source == declared || source.is_empty() && declared == "/");
     let windows_alias = declared.as_bytes().get(1) == Some(&b':')
         && declared
             .as_bytes()
