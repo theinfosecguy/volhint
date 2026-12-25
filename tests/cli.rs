@@ -831,23 +831,35 @@ else:
 
 #[cfg(unix)]
 #[test]
-fn missing_explicit_compose_file_is_named_without_running_docker() {
+fn failed_explicit_compose_files_are_named_after_compose_runs() {
     let (output, log) = fake_docker(
-        "#!/bin/sh\nprintf 'unexpected call' >> \"$AUDIT_TEST_LOG\"\nexit 99\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$AUDIT_TEST_LOG\"\nprintf 'expanded-secret-value' >&2\nexit 3\n",
         |command, compose| {
             command
                 .current_dir(compose.parent().unwrap())
-                .args(["--live", "-f", "missing\n\u{1b}[31m\u{202e}.yaml"])
+                .args([
+                    "--live",
+                    "-f",
+                    "missing\n\u{1b}[31m\u{202e}.yaml",
+                    "-f",
+                    "override.yaml",
+                ])
                 .output()
                 .unwrap()
         },
     );
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
-    assert!(log.is_empty());
+    assert_eq!(
+        log,
+        "compose -f missing\n\u{1b}[31m\u{202e}.yaml -f override.yaml config --format json\n"
+    );
     let error = String::from_utf8(output.stderr).unwrap();
-    assert!(error.contains("Compose file"));
-    assert!(error.contains("does not exist"));
+    assert!(error.contains("Could not load Compose files"));
+    assert!(error.contains("override.yaml"));
+    assert!(error.contains("check -f paths, syntax and project options"));
+    assert!(!error.contains("does not exist"));
+    assert!(!error.contains("expanded-secret-value"));
     assert!(error.contains(r"missing\n\u{1b}[31m\u{202e}.yaml"));
     assert!(!error.contains('\u{1b}'));
     assert!(!error.contains('\u{202e}'));
@@ -1248,6 +1260,53 @@ esac
             );
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn live_parent_relative_paths_are_resolved_by_compose_from_logical_pwd() {
+    use std::os::unix::fs::symlink;
+    let script = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$AUDIT_TEST_LOG"
+case "$1 $2" in
+  'compose -f')
+    test "$PWD" = "$AUDIT_TEST_LOGICAL_CWD" || exit 98
+    case "$4" in
+      config) cat "$AUDIT_TEST_COMPOSE" ;;
+      ps) ;;
+      *) exit 99 ;;
+    esac ;;
+  'version --format') printf '28.0.0\n' ;;
+  'image inspect') cat "$AUDIT_TEST_IMAGES" ;;
+  *) exit 99 ;;
+esac
+"#;
+    let (output, log) = fake_docker(script, |command, compose| {
+        let dir = compose.parent().unwrap();
+        let physical = dir.join("physical/deep");
+        fs::create_dir_all(&physical).unwrap();
+        let logical_parent = dir.join("logical");
+        fs::create_dir(&logical_parent).unwrap();
+        fs::copy(compose, logical_parent.join("compose.yaml")).unwrap();
+        let logical_cwd = logical_parent.join("link");
+        symlink(&physical, &logical_cwd).unwrap();
+        assert!(!physical.parent().unwrap().join("compose.yaml").exists());
+        assert!(logical_parent.join("compose.yaml").is_file());
+        command
+            .current_dir(&logical_cwd)
+            .env("PWD", &logical_cwd)
+            .env("AUDIT_TEST_LOGICAL_CWD", &logical_cwd)
+            .args(["--live", "-f", "../compose.yaml", "--json"])
+            .output()
+            .unwrap()
+    });
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    let calls: Vec<_> = log.lines().collect();
+    assert_eq!(calls[0], "compose -f ../compose.yaml config --format json");
+    assert_eq!(calls[3], "compose -f ../compose.yaml ps --all --quiet");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["complete"], true);
 }
 
 #[cfg(unix)]

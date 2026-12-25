@@ -300,15 +300,6 @@ fn stream(
 }
 
 fn live(args: &Args) -> Result<Report, String> {
-    for file in &args.files {
-        if file != std::path::Path::new("-")
-            && std::fs::metadata(file).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-        {
-            return Err(format!(
-                "Compose file {file:?} does not exist; check -f and the working directory."
-            ));
-        }
-    }
     let docker = docker::Docker::new(
         args.docker
             .as_deref()
@@ -323,7 +314,17 @@ fn live(args: &Args) -> Result<Report, String> {
         &docker.checked(
             &config_args,
             "Compose configuration (check file discovery, COMPOSE_FILE and project options)",
-        )?,
+        )
+        .map_err(|error| {
+            if args.files.is_empty() {
+                error
+            } else {
+                format!(
+                    "Could not load Compose files {:?}; check -f paths, syntax and project options. {error}",
+                    args.files
+                )
+            }
+        })?,
         "Compose",
     )?;
     docker.checked(

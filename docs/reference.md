@@ -14,8 +14,11 @@ volhint --live -p production --profile database --env-file .env.prod --project-d
 
 Without `-f`, Compose performs its normal default-file discovery and applies
 `COMPOSE_FILE`. Explicit files retain Compose's own precedence rules; Volhint does
-not search for or reinterpret project files. A missing explicit local `-f` path
-is diagnosed before Docker runs, without reading its contents.
+not search for or reinterpret project files. Compose resolves all paths with the
+inherited working directory and `PWD`, including parent-relative paths under a
+symlinked directory. If configuration fails, Volhint names the explicit `-f`
+arguments safely and suggests checking paths, syntax and project options; it
+does not inspect the files itself or print Compose stderr.
 
 `-f` paths are passed unchanged to `docker compose` and can be repeated in the
 same order. `-p`/`--project-name`, `--profile`, `--env-file`, and
