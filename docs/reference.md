@@ -141,22 +141,25 @@ are checked. Missing, false or unrecognized one-off labels retain normal auditin
 `tool_version` records the installed package version; `project_name` records the
 normalized Compose name and can be null when unknown offline. Live reports record
 the Docker daemon ID; offline reports have a null `daemon_id`. Observed mounts use
-`type`, matching configured mounts. Legacy schema 1 and 2 reports using observed `kind`
-still load; supplying both names is rejected. Known different daemon or project
-identities cannot be compared when both reports requested deployed evidence.
-Preflight-only reports can compare configuration across daemons; a known project
-name change is reported as a `project` change with an empty service field. New
-baselines retain known project and daemon context; a context change requires reviewing the warnings again.
-Legacy baselines without those fields retain their earlier matching behavior.
+`type`, matching configured mounts. Legacy schema 1 and 2 reports still load
+without provenance metadata and accept observed `kind`; supplying both names is
+rejected. Schema 3 validates provenance metadata. Known different daemon or
+project identities cannot be compared when both reports requested deployed
+evidence. Preflight-only reports can compare configuration across daemons; a
+known project name change is reported as a `project` change with an empty service
+field.
 
-Reports also carry optional inspected `services[].image_id`, configured
-`resolved_source` for named engine volumes, deployed `containers[].image`, and
-observed `mounts[].read_only`. Older reports without these fields still load,
-but comparison and baselines treat missing evidence conservatively.
-Schema 2 added inspected image identities, configured resolved volume sources,
-and configured/observed access modes. Missing image identities or mount modes
-remain unknown evidence: comparisons exit 2 and baselines cannot approve them.
-Omitted modes in Compose input retain Compose's read-write default.
+New baselines retain known project and daemon context. A known project change
+requires reviewing warnings again. A known daemon change also requires review
+when both collections requested deployed evidence. Preflight and deployed reports
+can share reviewed logical warnings when their storage intent matches. Legacy
+baselines without provenance fields retain their earlier matching behavior.
+
+Schema 2 added inspected `services[].image_id`, configured `resolved_source` for
+named engine volumes, deployed `containers[].image`, and configured/observed
+`mounts[].read_only`. Missing image identities or mount modes remain unknown
+evidence: comparisons exit 2 and baselines cannot approve them. Omitted modes in
+Compose input retain Compose's read-write default.
 
 `volhint diff BEFORE.json AFTER.json [--json]` compares saved reports. Exit 1
 means changes and exit 2 means invalid or incomparable evidence.

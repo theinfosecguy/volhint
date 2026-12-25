@@ -965,3 +965,35 @@ fn baseline_identity_changes_require_review_and_legacy_baselines_still_apply() {
         1
     );
 }
+
+#[test]
+fn baseline_daemon_context_only_gates_two_deployed_collections() {
+    for (before_deployed, after_deployed) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let mut before = report();
+        before.daemon_id = Some("first-daemon".into());
+        let mut after = before.clone();
+        after.daemon_id = Some("second-daemon".into());
+        before.actual_mounts_requested = before_deployed;
+        after.actual_mounts_requested = after_deployed;
+        if !before_deployed {
+            before.services[0].containers.clear();
+        }
+        if !after_deployed {
+            after.services[0].containers.clear();
+        }
+        let baseline = Baseline::from_report(&before).unwrap();
+        let summary = baseline.apply(&after).unwrap();
+        assert_eq!(
+            summary.existing_warnings,
+            usize::from(!(before_deployed && after_deployed))
+        );
+        assert_eq!(
+            summary.new_warnings,
+            usize::from(before_deployed && after_deployed)
+        );
+        after.project_name = Some("different-project".into());
+        assert_eq!(baseline.apply(&after).unwrap().new_warnings, 1);
+    }
+}

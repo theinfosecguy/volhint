@@ -57,7 +57,7 @@ fn offline_cli_json_and_human_reports_warn_without_environment_secrets() {
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["findings"][0]["code"], "CSA002");
     assert_eq!(json["complete"], true);
-    assert_eq!(json["schema_version"], 2);
+    assert_eq!(json["schema_version"], 3);
     assert_eq!(json["tool_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(json["project_name"], "fixture");
     assert!(json["daemon_id"].is_null());

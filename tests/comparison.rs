@@ -424,21 +424,24 @@ fn comparison_count_limit_preserves_changes_and_marks_the_result_incomplete() {
 #[test]
 fn legacy_configured_modes_remain_unknown_without_invented_upgrade_changes() {
     let current = report(snapshot());
-    let mut legacy = snapshot();
-    legacy["services"][0]["configured_mounts"][0]
-        .as_object_mut()
-        .unwrap()
-        .remove("read_only");
-    let legacy = report(legacy);
-    for (before, after) in [(&legacy, &current), (&current, &legacy), (&legacy, &legacy)] {
-        let diff = compare(before, after).unwrap();
-        assert_eq!(diff.exit_code(), 2);
-        assert!(diff.changes.is_empty());
-        assert!(
-            diff.uncertainties
-                .iter()
-                .any(|r| r.contains("configured mount read-only"))
-        );
+    for schema in [1, 2] {
+        let mut legacy = snapshot();
+        legacy["schema_version"] = json!(schema);
+        legacy["services"][0]["configured_mounts"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("read_only");
+        let legacy = report(legacy);
+        for (before, after) in [(&legacy, &current), (&current, &legacy), (&legacy, &legacy)] {
+            let diff = compare(before, after).unwrap();
+            assert_eq!(diff.exit_code(), 2);
+            assert!(diff.changes.is_empty());
+            assert!(
+                diff.uncertainties
+                    .iter()
+                    .any(|r| r.contains("configured mount read-only"))
+            );
+        }
     }
 }
 

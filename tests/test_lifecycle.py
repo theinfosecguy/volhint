@@ -30,7 +30,7 @@ def workflow_report():
                                          'image': 'sha256:fixture', 'mounts': [mount]}]})
         findings.append({'service': name, 'code': code, 'level': 'warning',
                          'target': '/data/db', 'message': 'Fixture warning'})
-    return {'schema_version': 2, 'tool_version': '0.2.0', 'project_name': 'fixture',
+    return {'schema_version': 3, 'tool_version': '0.2.0', 'project_name': 'fixture',
             'daemon_id': 'fixture-daemon', 'complete': True, 'actual_mounts_requested': True,
             'services': services, 'findings': findings}
 
