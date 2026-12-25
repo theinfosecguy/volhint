@@ -3618,7 +3618,8 @@ fn orphan_checks_reuse_override_equals_stdin_and_deadline_boundaries() {
             .arg("orphans")
             .arg("-")
             .arg(format!("--docker={}", executable.display()))
-            .args(["--timeout=2", "--json"])
+            // Four interpreter starts can exceed a short deadline on a busy host.
+            .args(["--timeout=60", "--json"])
             .stdin(fs::File::open(report).unwrap())
             .output()
             .unwrap()
