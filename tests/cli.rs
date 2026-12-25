@@ -2987,3 +2987,52 @@ fn baseline_json_partial_mount_distinct_exit_keeps_scoped_markers() {
         baseline_warning_statuses(&report);
     }
 }
+
+#[test]
+fn windows_bind_replay_keeps_json_and_text_outputs_private() {
+    let dir = Temp::new();
+    let compose = dir.0.join("compose.json");
+    let containers = dir.0.join("containers.json");
+    let source = r"c:\private-data\db";
+    fs::write(
+        &compose,
+        serde_json::to_vec(&json!({"name":"fixture", "services":{"db":{
+        "image":"audit-fixture:1", "environment":{"PASSWORD":"never-print-this"},
+        "volumes":[{"type":"bind", "source":source, "target":"/data/db"}]}}}))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(&containers, serde_json::to_vec(&json!([{
+        "Id":"container-1", "Name":"/fixture-db-1", "Image":"sha256:fixture",
+        "Config":{"Env":["PASSWORD=never-print-this"], "Labels":{
+            "com.docker.compose.service":"db", "com.docker.compose.project":"fixture"}},
+        "Mounts":[{"Type":"bind", "Source":"C:/private-data/db/", "Destination":"/data/db", "RW":true}]
+    }])).unwrap()).unwrap();
+    for json_output in [false, true] {
+        let mut command = command();
+        command
+            .arg("--compose")
+            .arg(&compose)
+            .arg("--images")
+            .arg(fixture("images.json"))
+            .arg("--containers")
+            .arg(&containers);
+        if json_output {
+            command.arg("--json");
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(!text.contains("never-print-this"));
+        assert!(text.contains("C:/private-data/db"));
+        if json_output {
+            let report: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(report["complete"], true);
+            assert_eq!(
+                report["services"][0]["containers"][0]["mounts"][0]["source"],
+                "C:/private-data/db"
+            );
+        }
+    }
+}

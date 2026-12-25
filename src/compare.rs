@@ -1,5 +1,5 @@
 use crate::limits::{ByteBudget, MAX_FINDINGS, MAX_REPORT_BYTES};
-use crate::{ContainerReport, Mount, ObservedMount, Report, ServiceReport, normalize_path};
+use crate::{ContainerReport, Mount, ObservedMount, Report, ServiceReport, normalize_bind_source};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -100,7 +100,7 @@ fn keys<'a, T, U>(
 
 fn source(kind: &str, value: &Option<String>, comparison: &mut Comparison) -> Option<String> {
     if kind == "bind" {
-        match value.as_deref().map(normalize_path) {
+        match value.as_deref().map(normalize_bind_source) {
             Some(Ok(path)) => Some(path),
             _ => {
                 comparison.uncertain("A bind mount source is missing or unsupported.");

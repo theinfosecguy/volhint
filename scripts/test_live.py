@@ -351,6 +351,9 @@ class Experiment:
             assert report['tool_version'] == self.result['tool_version']
             assert report['project_name'] == self.project
             assert report['daemon_id'] == (self.result['daemon_id'] if mode == 'live' else None)
+            assert all('type' in mount and 'kind' not in mount
+                       for service in report['services'] for container in service['containers']
+                       for mount in container['mounts']), 'Noncanonical observed mount type'
             assert report['complete'] is True
             assert {(f['service'], f['code'], f['level']) for f in report['findings']} == {
                 ('shadow', 'CSA002', 'warning'), ('anonymous', 'CSA003', 'warning'),

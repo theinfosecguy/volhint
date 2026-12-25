@@ -348,6 +348,58 @@ pub fn normalize_path(path: &str) -> Result<String, &'static str> {
     Ok(format!("/{}", parts.join("/")))
 }
 
+pub fn normalize_bind_source(path: &str) -> Result<String, &'static str> {
+    let drive = path.as_bytes().get(1) == Some(&b':')
+        && path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
+    let unc = path.starts_with(r"\\");
+    if !drive && !unc {
+        return normalize_path(path);
+    }
+    let path = path.replace('\\', "/");
+    let rest = if drive {
+        path.get(2..)
+            .filter(|rest| rest.starts_with('/'))
+            .ok_or("drive-relative bind sources require manual inspection")?
+    } else {
+        &path[2..]
+    };
+    let parts: Vec<_> = rest.split('/').filter(|part| !part.is_empty()).collect();
+    if (unc && (parts.len() < 2 || rest.starts_with('/')))
+        || parts.iter().any(|part| {
+            let stem = part
+                .split('.')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+            let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+                || ["COM", "LPT"].into_iter().any(|prefix| {
+                    stem.strip_prefix(prefix).is_some_and(|number| {
+                        let mut characters = number.chars();
+                        matches!(characters.next(), Some('1'..='9' | '¹' | '²' | '³'))
+                            && characters.next().is_none()
+                    })
+                });
+            device
+                || part.ends_with(['.', ' '])
+                || part.chars().any(|character| {
+                    character.is_control()
+                        || matches!(character, ':' | '<' | '>' | '"' | '|' | '?' | '*')
+                })
+        })
+    {
+        return Err("ambiguous Windows bind source requires manual inspection");
+    }
+    if drive {
+        Ok(format!(
+            "{}:/{}",
+            path[..1].to_ascii_uppercase(),
+            parts.join("/")
+        ))
+    } else {
+        Ok(format!(r"\\{}", parts.join(r"\")))
+    }
+}
+
 fn image_key(reference: &str) -> String {
     let (repository, digest) = reference
         .split_once('@')
@@ -414,6 +466,14 @@ fn actual_origins(container: &Container) -> BTreeMap<String, &'static str> {
         });
     }
     for bind in host.binds.iter().flatten() {
+        // The drive colon belongs to the host source, not the Linux target separator.
+        let bind = if bind.as_bytes().get(1) == Some(&b':')
+            && bind.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        {
+            &bind[2..]
+        } else {
+            bind.as_str()
+        };
         let mut fields = bind.split(':');
         let source = fields.next().unwrap_or_default();
         let (target, origin) = fields
@@ -662,9 +722,9 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 report.finding("CSA007", "unknown", Some(name), None, Some(&mount.target), "Volume subpaths select different content within a volume and are not assessed by this prototype.");
             }
             if mount.kind == "bind" {
-                match mount.source.as_deref().map(normalize_path) {
+                match mount.source.as_deref().map(normalize_bind_source) {
                     Some(Ok(source)) => mount.source = Some(source),
-                    _ => report.finding("CSA007", "unknown", Some(name), None, Some(&mount.target), "Bind mount source is missing or is not a supported absolute Linux path."),
+                    _ => report.finding("CSA007", "unknown", Some(name), None, Some(&mount.target), "Bind mount source is missing or is not a supported absolute host path."),
                 }
             } else if mount.kind == "volume" && mount.source.as_ref().is_none_or(|s| s.is_empty()) {
                 report.finding("CSA003", "warning", Some(name), None, Some(&mount.target), "Compose explicitly requests an anonymous volume. A later down/up will not automatically reattach it.");
@@ -1076,6 +1136,15 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                     kind: actual.kind.clone(),
                     source: if actual.kind == "volume" {
                         actual.name.clone()
+                    } else if actual.kind == "bind" {
+                        match actual.source.as_deref().map(normalize_bind_source) {
+                            Some(Ok(source)) => Some(source),
+                            _ => {
+                                report.finding("CSA007", "unknown", Some(name), Some(&actual.destination),
+                                    "Observed bind source is missing or is not a supported absolute host path.");
+                                actual.source.clone()
+                            }
+                        }
                     } else {
                         actual.source.clone()
                     },
@@ -1107,7 +1176,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                     mismatch |= actual
                         .source
                         .as_deref()
-                        .and_then(|p| normalize_path(p).ok())
+                        .and_then(|p| normalize_bind_source(p).ok())
                         != configured.source;
                 } else if configured.kind == "volume"
                     && configured.source.as_ref().is_some_and(|s| !s.is_empty())

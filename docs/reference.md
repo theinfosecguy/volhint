@@ -195,6 +195,11 @@ retaining all findings. Incomplete evidence still exits 2. See the
 - Linux container paths only. Path comparison uses components (`/data` is not
   `/database`); repeated separators and trailing slashes are normalized. `.` and
   `..` components are reported as unknown rather than guessed across symlinks.
+  Host bind sources additionally accept absolute Windows drive paths and backslash-led
+  UNC paths. Drive letters and separators are normalized; UNC names retain their case.
+  Drive-relative paths, device namespaces, dot navigation and trailing dot/space
+  components are unsupported. Forward-slash-led paths retain Linux semantics.
+  Docker Desktop path rewrites and symlink equivalence still require manual review.
 - Only bind, volume, and tmpfs mounts are assessed. Volume subpaths, `volumes_from`,
   missing image configurations, and services without an available referenced
   local image produce incomplete reports.
