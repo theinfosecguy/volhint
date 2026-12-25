@@ -1150,7 +1150,7 @@ mod tests {
             serde_json::from_str(include_str!("../tests/fixtures/shadowed-compose.json")).unwrap();
         let images: Vec<Image> =
             serde_json::from_str(include_str!("../tests/fixtures/images.json")).unwrap();
-        let mut report = audit(&compose, &images, None);
+        let mut report = volhint::audit(&compose, &images, None);
         report.findings[0].message = "x".repeat(volhint::limits::MAX_REPORT_BYTES as usize);
         let mut output = Vec::new();
         assert!(
