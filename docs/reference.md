@@ -45,7 +45,7 @@ these read operations:
 
 ```text
 docker compose [COMPOSE OPTIONS] config --format json
-docker version --format '{{.Server.Version}}'
+docker info --format '{{.ID}}'
 docker compose [COMPOSE OPTIONS] config --images -- SERVICE
 docker image inspect -- IMAGE
 docker compose [COMPOSE OPTIONS] ps --all --quiet
@@ -64,7 +64,8 @@ This does not establish that the local image matches the current build context.
 Each distinct local image is inspected separately. Unavailable image metadata
 produces a service-level `CSA004` naming the image; other services are still
 audited, and the report exits 2. Failed inspection output is discarded and daemon
-access is checked again. Malformed output, collection failures, and timeouts
+identity is checked again and must match. Collection ends with another matching
+identity check, so switching Docker daemons discards the collected evidence. Malformed output, collection failures, and timeouts
 abort collection. Image-reference and inspection outputs share a 64 MiB total budget, and all
 commands share the live deadline.
 
@@ -124,7 +125,7 @@ Text reports show configured mount paths and `ro`/`rw` modes, with
 `<anonymous>`, `<memory>`, or `<missing>` for absent sources. Terminal control
 characters in text reports and comparisons are escaped.
 
-The JSON schema has `schema_version: 2`, optional `project_name`, `complete`,
+The JSON schema has `schema_version: 3`, `tool_version`, `project_name`, `daemon_id`, `complete`,
 `actual_mounts_requested`, `services`, and `findings`. `complete` describes this
 check's evidence, not overall persistence safety. No deployed containers is a
 valid preflight state, and appears as an empty `containers` list. Without
@@ -133,11 +134,23 @@ Containers with a case-insensitive `com.docker.compose.oneoff=true` label are
 excluded from normal service replicas after their project and service labels
 are checked. Missing, false or unrecognized one-off labels retain normal auditing.
 
-Schema 2 carries inspected `services[].image_id`, configured `resolved_source`
-for named engine volumes, deployed `containers[].image`, and configured/observed
-`mounts[].read_only`. Schema 1 reports still load. Missing image identities or
-mount modes remain unknown evidence: comparisons exit 2 and baselines cannot
-approve them. Omitted modes in Compose input retain Compose's read-write default.
+`tool_version` records the installed package version; `project_name` records the
+normalized Compose name and can be null when unknown offline. Live reports record
+the Docker daemon ID; offline reports have a null `daemon_id`. Observed mounts use
+`type`, matching configured mounts. Legacy schema 1 and 2 reports using observed `kind`
+still load; supplying both names is rejected. Known different daemon or project
+identities cannot be compared as deployed evidence. New baselines retain known
+project and daemon context; a context change requires reviewing the warnings again.
+Legacy baselines without those fields retain their earlier matching behavior.
+
+Reports also carry optional inspected `services[].image_id`, configured
+`resolved_source` for named engine volumes, deployed `containers[].image`, and
+observed `mounts[].read_only`. Older reports without these fields still load,
+but comparison and baselines treat missing evidence conservatively.
+Schema 2 added inspected image identities, configured resolved volume sources,
+and configured/observed access modes. Missing image identities or mount modes
+remain unknown evidence: comparisons exit 2 and baselines cannot approve them.
+Omitted modes in Compose input retain Compose's read-write default.
 
 `volhint diff BEFORE.json AFTER.json [--json]` compares saved reports. Exit 1
 means changes and exit 2 means invalid or incomparable evidence.
@@ -202,7 +215,7 @@ retaining all findings. Incomplete evidence still exits 2. See the
 - **Docker could not run:** check the `--docker` executable or that `docker` is
   on `PATH`, and that your Docker connection has daemon access. Use the same environment as a working direct
   Docker command.
-- **Docker daemon access failed:** the read-only server-version check could not
+- **Docker daemon access failed:** the read-only daemon-identity check could not
   reach the daemon. Check the Docker context, connection environment, and socket
   permissions before checking whether images exist locally.
 - **Image metadata unavailable (`CSA004`):** check `docker image inspect IMAGE`

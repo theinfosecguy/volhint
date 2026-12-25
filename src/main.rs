@@ -300,6 +300,29 @@ fn stream(
     })
 }
 
+fn daemon_id(docker: &docker::Docker) -> Result<String, String> {
+    let bytes = docker.checked(
+        &["info", "--format", "{{.ID}}"].map(str::to_owned),
+        "Docker daemon access",
+    )?;
+    let id = std::str::from_utf8(&bytes)
+        .map_err(|_| "Invalid Docker daemon identity output.")?
+        .trim();
+    if !volhint::snapshot::valid_daemon_id(id) {
+        return Err("Invalid Docker daemon identity output.".to_owned());
+    }
+    Ok(id.to_owned())
+}
+
+fn check_daemon(docker: &docker::Docker, expected: &str) -> Result<(), String> {
+    if daemon_id(docker)? != expected {
+        return Err(
+            "Docker daemon identity changed during collection; evidence was discarded.".to_owned(),
+        );
+    }
+    Ok(())
+}
+
 fn live(args: &Args) -> Result<Report, String> {
     let docker = docker::Docker::new(
         args.docker
@@ -328,10 +351,7 @@ fn live(args: &Args) -> Result<Report, String> {
         })?,
         "Compose",
     )?;
-    docker.checked(
-        &["version", "--format", "{{.Server.Version}}"].map(str::to_owned),
-        "Docker daemon access",
-    )?;
+    let daemon_id = daemon_id(&docker)?;
     let mut image_bytes_remaining = input::MAX_BYTES;
     for (name, service) in &mut compose.services {
         if service.image.as_ref().is_none_or(String::is_empty)
@@ -375,10 +395,7 @@ fn live(args: &Args) -> Result<Report, String> {
             images.append(&mut inspected);
         } else if status.code() == Some(1) {
             // Failed inspect stdout may contain partial evidence and is never parsed.
-            docker.checked(
-                &["version", "--format", "{{.Server.Version}}"].map(str::to_owned),
-                "Docker daemon access",
-            )?;
+            check_daemon(&docker, &daemon_id)?;
         } else {
             return Err(format!(
                 "Docker failed during local image inspection ({status}). Its stderr was omitted because it may contain expanded configuration values."
@@ -410,7 +427,9 @@ fn live(args: &Args) -> Result<Report, String> {
             "container inspection",
         )?
     };
-    let report = audit(&compose, &images, Some(&containers));
+    check_daemon(&docker, &daemon_id)?;
+    let mut report = audit(&compose, &images, Some(&containers));
+    report.daemon_id = Some(daemon_id);
     docker.check("storage analysis")?;
     Ok(report)
 }

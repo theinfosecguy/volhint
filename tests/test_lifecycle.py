@@ -21,7 +21,7 @@ spec.loader.exec_module(runner)
 def workflow_report():
     services, findings = [], []
     for name, code in [('anonymous', 'CSA003'), ('shadow', 'CSA002')]:
-        mount = {'kind': 'volume', 'source': f'{name}-volume', 'target': '/data/db',
+        mount = {'type': 'volume', 'source': f'{name}-volume', 'target': '/data/db',
                  'classification': 'anonymous_volume', 'read_only': False}
         services.append({'service': name, 'image': 'fixture:1', 'image_id': 'sha256:fixture',
                          'image_volumes': ['/data/db'],
@@ -30,7 +30,8 @@ def workflow_report():
                                          'image': 'sha256:fixture', 'mounts': [mount]}]})
         findings.append({'service': name, 'code': code, 'level': 'warning',
                          'target': '/data/db', 'message': 'Fixture warning'})
-    return {'schema_version': 1, 'complete': True, 'actual_mounts_requested': True,
+    return {'schema_version': 2, 'tool_version': '0.2.0', 'project_name': 'fixture',
+            'daemon_id': 'fixture-daemon', 'complete': True, 'actual_mounts_requested': True,
             'services': services, 'findings': findings}
 
 
@@ -44,6 +45,19 @@ class WorkflowOracleUnitTests(unittest.TestCase):
             'existing_warnings': 2, 'new_warnings': 0, 'stale_warnings': 0})
         self.assertEqual(runner.expected_comparison(before, after), {
             'schema_version': 1, 'complete': True, 'changes': [], 'uncertainties': []})
+
+    def test_unit_legacy_kind_matches_canonical_type_and_alias_ambiguity_fails(self):
+        before = workflow_report()
+        legacy = json.loads(json.dumps(before))
+        legacy['schema_version'] = 1
+        for service in legacy['services']:
+            mount = service['containers'][0]['mounts'][0]
+            mount['kind'] = mount.pop('type')
+        self.assertEqual(runner.expected_comparison(legacy, before)['changes'], [])
+        self.assertEqual(runner.expected_baseline_summary(legacy, before)['existing_warnings'], 2)
+        mount['type'] = mount['kind']
+        with self.assertRaises(AssertionError):
+            runner.service_storage(legacy['services'][-1])
 
     def test_unit_reused_volume_classification_preserves_logical_review(self):
         before = workflow_report()
@@ -66,7 +80,7 @@ class WorkflowOracleUnitTests(unittest.TestCase):
     def test_unit_changed_source_or_expected_metadata_requires_review(self):
         before = workflow_report()
         for field, value in [('read_only', True),
-                             ('kind', 'bind'), ('target', '/new')]:
+                             ('type', 'bind'), ('target', '/new')]:
             with self.subTest(field=field):
                 after = json.loads(json.dumps(before))
                 after['services'][0]['containers'][0]['mounts'][0][field] = value
@@ -126,7 +140,7 @@ class WorkflowOracleUnitTests(unittest.TestCase):
                 service['configured_mounts'][0].update(type=kind, source=source)
                 if kind == 'volume':
                     service['configured_mounts'][0]['resolved_source'] = source
-                service['containers'][0]['mounts'][0].update(kind=kind, source=source, classification=classification)
+                service['containers'][0]['mounts'][0].update(type=kind, source=source, classification=classification)
                 after = json.loads(json.dumps(left))
                 after['services'][0]['containers'][0]['mounts'][0]['source'] = source + '-changed'
                 self.assertEqual(runner.expected_baseline_summary(left, after)['new_warnings'], 1)

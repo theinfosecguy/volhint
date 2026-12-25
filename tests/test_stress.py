@@ -25,7 +25,7 @@ class StressTests(unittest.TestCase):
         self.directory = Path(temporary.name)
         self.inputs = stress.inputs(1, 1)
         self.report = {
-            'schema_version': 2, 'complete': True, 'actual_mounts_requested': True, 'findings': [],
+            'schema_version': 2, 'tool_version': '0.1.0', 'project_name': self.inputs['compose']['name'], 'daemon_id': None, 'complete': True, 'actual_mounts_requested': True, 'findings': [],
             'services': [{'service': 'service-0', 'image': 'offline-stress:image-0',
                           'image_id': self.inputs['containers'][0]['Image'],
                           'image_volumes': ['/data/p0'],
@@ -33,7 +33,7 @@ class StressTests(unittest.TestCase):
                           'containers': [{'id': self.inputs['containers'][0]['Id'],
                                           'name': '/offline-stress-service-0-1',
                                           'image': self.inputs['containers'][0]['Image'],
-                                          'mounts': [{'kind': 'bind', 'source': '/host/service-0/p0',
+                                          'mounts': [{'type': 'bind', 'source': '/host/service-0/p0',
                                                       'target': '/data/p0', 'classification': 'bind',
                                                       'read_only': False}]}]}],
         }
@@ -41,6 +41,10 @@ class StressTests(unittest.TestCase):
     def test_inventory_requires_all_supplied_evidence(self):
         self.assertEqual(stress.validate_report(self.report, self.inputs)['observed_mounts_verified'], 1)
         for mutate in [lambda r: r.update(schema_version=True), lambda r: r.update(complete=False),
+                       lambda r: r.update(tool_version=None),
+                       lambda r: r.update(project_name='other'),
+                       lambda r: r.update(daemon_id='unexpected'),
+                       lambda r: r['services'][0]['containers'][0]['mounts'][0].update(kind='bind'),
                        lambda r: r['services'].clear(),
                        lambda r: r['services'][0].update(image_id='wrong'),
                        lambda r: r['services'][0]['image_volumes'].clear(),

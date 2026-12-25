@@ -151,8 +151,12 @@ struct ActualMount {
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Report {
     schema_version: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    pub tool_version: Option<String>,
+    #[serde(default)]
     pub project_name: Option<String>,
+    #[serde(default)]
+    pub daemon_id: Option<String>,
     pub complete: bool,
     pub actual_mounts_requested: bool,
     pub services: Vec<ServiceReport>,
@@ -185,6 +189,7 @@ pub struct ContainerReport {
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct ObservedMount {
+    #[serde(rename = "type", alias = "kind")]
     pub kind: String,
     pub source: Option<String>,
     pub target: String,
@@ -398,8 +403,10 @@ fn tmpfs_read_only(options: &str) -> bool {
 
 pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container]>) -> Report {
     let mut report = Report {
-        schema_version: 2,
+        schema_version: 3,
+        tool_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         project_name: compose.name.clone().filter(|name| !name.is_empty()),
+        daemon_id: None,
         complete: true,
         actual_mounts_requested: containers.is_some(),
         services: Vec::new(),

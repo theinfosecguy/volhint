@@ -304,6 +304,26 @@ fn compare_containers(
 pub fn compare(before: &Report, after: &Report) -> Result<Comparison, String> {
     before.validate_snapshot()?;
     after.validate_snapshot()?;
+    if before
+        .daemon_id
+        .as_ref()
+        .zip(after.daemon_id.as_ref())
+        .is_some_and(|(before, after)| before != after)
+    {
+        return Err("Cannot compare deployed evidence across different Docker daemons.".to_owned());
+    }
+    if before.actual_mounts_requested
+        && after.actual_mounts_requested
+        && before
+            .project_name
+            .as_ref()
+            .zip(after.project_name.as_ref())
+            .is_some_and(|(before, after)| before != after)
+    {
+        return Err(
+            "Cannot compare deployed evidence across different Compose projects.".to_owned(),
+        );
+    }
     let mut comparison = Comparison {
         schema_version: 1,
         complete: true,

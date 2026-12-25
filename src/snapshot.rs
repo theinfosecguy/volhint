@@ -13,13 +13,36 @@ impl Report {
     /// Checks saved-report structure, including incomplete reports. Raw malformed
     /// audit evidence may be reported, but is not suitable for a saved snapshot.
     pub fn validate_snapshot(&self) -> Result<(), String> {
-        if !matches!(self.schema_version, 1 | 2) {
+        if !matches!(self.schema_version, 1 | 2 | 3) {
             return Err("Unsupported report schema version.".to_owned());
         }
         if self.project_name.as_deref().is_some_and(|name| {
             name.is_empty() || name.chars().any(|c| c.is_control() || c.is_whitespace())
         }) {
             return Err("Snapshot contains an invalid Compose project name.".to_owned());
+        }
+        if self.schema_version == 3 {
+            if self.tool_version.as_deref().is_none_or(|version| {
+                version.is_empty()
+                    || version.len() > 128
+                    || version.chars().any(char::is_whitespace)
+                    || version.chars().any(char::is_control)
+            }) {
+                return Err("Snapshot is missing a valid tool version.".to_owned());
+            }
+            if self.complete
+                && self.services.iter().any(|service| !service.containers.is_empty())
+                && self.project_name.is_none()
+            {
+                return Err("Snapshot is missing a valid Compose project name.".to_owned());
+            }
+            if self
+                .daemon_id
+                .as_deref()
+                .is_some_and(|id| !valid_daemon_id(id))
+            {
+                return Err("Snapshot contains an invalid Docker daemon identity.".to_owned());
+            }
         }
         let mut services = BTreeSet::new();
         let mut containers = BTreeSet::new();
@@ -121,4 +144,12 @@ impl Report {
         }
         Ok(())
     }
+}
+
+pub fn valid_daemon_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 256
+        && !id
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
 }

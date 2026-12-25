@@ -76,6 +76,10 @@ def validate_report(report, supplied):
     require(isinstance(report, dict), "report must be an object")
     require(type(report.get("schema_version")) is int and report["schema_version"] == 2,
             "unexpected report schema version")
+    require(isinstance(report.get("tool_version"), str) and report["tool_version"],
+            "missing tool version")
+    require(report.get("project_name") == supplied["compose"]["name"], "project identity differs")
+    require("daemon_id" in report and report["daemon_id"] is None, "unexpected offline daemon identity")
     require(report.get("complete") is True, "report is incomplete")
     require(report.get("actual_mounts_requested") is True, "observed mounts were not assessed")
     require(report.get("findings") == [], "unexpected findings")
@@ -103,7 +107,7 @@ def validate_report(report, supplied):
         require(observed[container["Id"]].get("image") == container["Image"],
                 "container image identity differs")
         expected_observed = {
-            target: {"kind": "bind", "source": mount["source"], "target": target,
+            target: {"type": "bind", "source": mount["source"], "target": target,
                      "classification": "bind", "read_only": False}
             for target, mount in expected_mounts.items()
         }

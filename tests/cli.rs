@@ -57,6 +57,20 @@ fn offline_cli_json_and_human_reports_warn_without_environment_secrets() {
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["findings"][0]["code"], "CSA002");
     assert_eq!(json["complete"], true);
+    assert_eq!(json["schema_version"], 2);
+    assert_eq!(json["tool_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(json["project_name"], "fixture");
+    assert!(json["daemon_id"].is_null());
+    assert!(
+        json["services"][0]["containers"][0]["mounts"][0]
+            .get("type")
+            .is_some()
+    );
+    assert!(
+        json["services"][0]["containers"][0]["mounts"][0]
+            .get("kind")
+            .is_none()
+    );
     let output = offline().output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     let text = String::from_utf8(output.stdout).unwrap();
@@ -604,8 +618,8 @@ if args[0] == 'compose':
         print('aaaaaaaaaaaa')
     else:
         sys.exit(99)
-elif args[:2] == ['version', '--format']:
-    print('28.0.0')
+elif args[:2] == ['info', '--format']:
+    print('fixture-daemon')
 elif args[:2] == ['image', 'inspect']:
     print('[{"Id":"sha256:build","RepoTags":["custom-project-app"],"Config":{"Volumes":{}}}]')
 elif args[:2] == ['container', 'inspect']:
@@ -778,8 +792,8 @@ if args[0] == 'compose':
         print(pathlib.Path(os.environ['AUDIT_TEST_COMPOSE']).read_text())
     elif 'ps' not in args:
         sys.exit(99)
-elif args[:2] == ['version', '--format']:
-    print('28.0.0')
+elif args[:2] == ['info', '--format']:
+    print('fixture-daemon')
 elif args[:2] == ['image', 'inspect']:
     print(pathlib.Path(os.environ['AUDIT_TEST_IMAGES']).read_text())
 else:
@@ -812,7 +826,7 @@ else:
         };
         for (call, suffix) in [
             (calls.first().unwrap(), vec!["config", "--format", "json"]),
-            (calls.last().unwrap(), vec!["ps", "--all", "--quiet"]),
+            (&calls[calls.len() - 2], vec!["ps", "--all", "--quiet"]),
         ] {
             let mut expected = prefix.clone();
             expected.extend(suffix);
@@ -899,7 +913,7 @@ case "$1 $2" in
       ps) printf 'aaaaaaaaaaaa\n' ;;
       *) exit 99 ;;
     esac ;;
-  'version --format') printf '28.0.0\n' ;;
+  'info --format') printf 'fixture-daemon\n' ;;
   'image inspect') cat "$AUDIT_TEST_IMAGES" ;;
   'container inspect') cat "$AUDIT_TEST_CONTAINERS" ;;
   *) exit 99 ;;
@@ -933,12 +947,13 @@ esac
         assert_eq!(output.status.code(), Some(1), "{name:?}");
         assert!(output.stderr.is_empty());
         let calls: Vec<_> = log.lines().collect();
-        assert_eq!(calls.len(), 5);
+        assert_eq!(calls.len(), 6);
         assert!(calls[0].ends_with("config --format json"));
-        assert_eq!(calls[1], "version --format {{.Server.Version}}");
+        assert_eq!(calls[1], "info --format {{.ID}}");
         assert_eq!(calls[2], "image inspect -- audit-fixture:1");
         assert!(calls[3].ends_with("ps --all --quiet"));
         assert_eq!(calls[4], "container inspect -- aaaaaaaaaaaa");
+        assert_eq!(calls[5], "info --format {{.ID}}");
     }
 }
 
@@ -1116,7 +1131,7 @@ case "$1 $2" in
       ps) printf 'aaaaaaaaaaaa\n' ;;
       *) exit 99 ;;
     esac ;;
-  'version --format') printf '28.0.0\n' ;;
+  'info --format') printf 'fixture-daemon\n' ;;
   'image inspect') cat "$AUDIT_TEST_IMAGES" ;;
   'container inspect') cat "$AUDIT_TEST_CONTAINERS" ;;
   *) exit 99 ;;
@@ -1134,13 +1149,17 @@ esac
     assert_eq!(output.status.code(), Some(1));
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["findings"][0]["code"], "CSA002");
+    assert_eq!(json["daemon_id"], "fixture-daemon");
+    assert_eq!(json["project_name"], "fixture");
+    assert_eq!(json["tool_version"], env!("CARGO_PKG_VERSION"));
     let calls: Vec<_> = log.lines().collect();
-    assert_eq!(calls.len(), 5);
+    assert_eq!(calls.len(), 6);
     assert!(calls[0].ends_with("config --format json"));
-    assert_eq!(calls[1], "version --format {{.Server.Version}}");
+    assert_eq!(calls[1], "info --format {{.ID}}");
     assert_eq!(calls[2], "image inspect -- audit-fixture:1");
     assert!(calls[3].ends_with("ps --all --quiet"));
     assert_eq!(calls[4], "container inspect -- aaaaaaaaaaaa");
+    assert_eq!(calls[5], "info --format {{.ID}}");
 }
 
 #[cfg(unix)]
@@ -1150,7 +1169,7 @@ fn live_daemon_failure_is_distinct_from_missing_images_and_redacted() {
 printf '%s\n' "$*" >> "$AUDIT_TEST_LOG"
 case "$1 $2" in
   'compose -f') cat "$AUDIT_TEST_COMPOSE" ;;
-  'version --format')
+  'info --format')
     printf 'untrusted-partial-output\n'
     printf 'expanded-secret-value\n' >&2
     exit 1 ;;
@@ -1173,7 +1192,7 @@ esac
     assert!(!error.contains("expanded-secret-value"));
     let calls: Vec<_> = log.lines().collect();
     assert_eq!(calls.len(), 2);
-    assert_eq!(calls[1], "version --format {{.Server.Version}}");
+    assert_eq!(calls[1], "info --format {{.ID}}");
 }
 
 #[cfg(unix)]
@@ -1207,7 +1226,7 @@ case "$1 $2" in
       ps) printf 'aaaaaaaaaaaa\n' ;;
       *) exit 99 ;;
     esac ;;
-  'version --format') printf '28.0.0\n' ;;
+  'info --format') printf 'fixture-daemon\n' ;;
   'image inspect') cat "$AUDIT_TEST_IMAGES" ;;
   'container inspect') cat "$AUDIT_TEST_CONTAINERS" ;;
   *) exit 99 ;;
@@ -1249,7 +1268,7 @@ esac
             assert_eq!(output.status.code(), Some(1), "{logical_cwd} {case}");
             assert!(output.stderr.is_empty());
             let calls: Vec<_> = log.lines().collect();
-            assert_eq!(calls.len(), 5);
+            assert_eq!(calls.len(), 6);
             assert_eq!(
                 calls[0],
                 format!("compose -f {} config --format json", expected.display())
@@ -1276,7 +1295,7 @@ case "$1 $2" in
       ps) ;;
       *) exit 99 ;;
     esac ;;
-  'version --format') printf '28.0.0\n' ;;
+  'info --format') printf '28.0.0\n' ;;
   'image inspect') cat "$AUDIT_TEST_IMAGES" ;;
   *) exit 99 ;;
 esac
@@ -1324,7 +1343,7 @@ case "$1 $2" in
       'ps --all') if test "$AUDIT_TEST_STALE" = yes; then printf 'aaaaaaaaaaaa\n'; fi ;;
       *) exit 99 ;;
     esac ;;
-  'version --format') printf '28.0.0\n' ;;
+  'info --format') printf 'fixture-daemon\n' ;;
   'image inspect')
     test "$3" = -- && test "$4" = "$AUDIT_TEST_REFERENCE" && test "$#" = 4 || exit 99
     if test "$AUDIT_TEST_MISSING" = yes; then printf 'untrusted-partial-output\n'; exit 1; fi
@@ -1442,7 +1461,7 @@ case "$1 $2" in
       'config --images') printf '%s' "$AUDIT_TEST_REPLY"; exit "$AUDIT_TEST_EXIT" ;;
       *) exit 99 ;;
     esac ;;
-  'version --format') printf '28.0.0\n' ;;
+  'info --format') printf 'fixture-daemon\n' ;;
   *) exit 99 ;;
 esac
 "#;
@@ -1519,7 +1538,7 @@ case "$1 $2" in
       ps) exit 0 ;;
       *) exit 99 ;;
     esac ;;
-  'version --format') printf '28.0.0\n' ;;
+  'info --format') printf 'fixture-daemon\n' ;;
   'image inspect')
     case "$4" in
       audit-fixture:1) cat "$AUDIT_TEST_IMAGES" ;;
@@ -1611,7 +1630,7 @@ case "$1 $2" in
       ps) exit 0 ;;
       *) exit 99 ;;
     esac ;;
-  'version --format') printf '28.0.0\n' ;;
+  'info --format') printf 'fixture-daemon\n' ;;
   'image inspect') cat "$AUDIT_TEST_IMAGES"; exit 1 ;;
   *) exit 99 ;;
 esac
@@ -1645,10 +1664,10 @@ fn live_daemon_loss_during_image_collection_stays_an_error() {
     let script = r#"#!/bin/sh
 case "$1 $2" in
   'compose -f') cat "$AUDIT_TEST_COMPOSE" ;;
-  'version --format')
+  'info --format')
     if test -e "$AUDIT_TEST_LOG"; then printf 'expanded-secret-value\n' >&2; exit 1; fi
     touch "$AUDIT_TEST_LOG"
-    printf '28.0.0\n' ;;
+    printf 'fixture-daemon\n' ;;
   'image inspect') cat "$AUDIT_TEST_IMAGES"; exit 1 ;;
   *) exit 99 ;;
 esac
@@ -1674,7 +1693,7 @@ fn invalid_image_collection_stays_an_error() {
     let script = r#"#!/bin/sh
 case "$1 $2" in
   'compose -f') cat "$AUDIT_TEST_COMPOSE" ;;
-  'version --format') printf '28.0.0\n' ;;
+  'info --format') printf 'fixture-daemon\n' ;;
   'image inspect') printf '%s' "$AUDIT_TEST_REPLY"; exit "$AUDIT_TEST_EXIT" ;;
   *) exit 99 ;;
 esac
@@ -1708,7 +1727,7 @@ fn live_image_fanout_keeps_the_shared_deadline() {
 printf '%s\n' "$*" >> "$AUDIT_TEST_LOG"
 case "$1 $2" in
   'compose -f') cat "$AUDIT_TEST_COMPOSE" ;;
-  'version --format') printf '28.0.0\n' ;;
+  'info --format') printf 'fixture-daemon\n' ;;
   'image inspect') sleep 0.4; cat "$AUDIT_TEST_IMAGES" ;;
   *) exit 99 ;;
 esac
@@ -1747,7 +1766,7 @@ fn combined_image_output_is_bounded() {
     let script = r#"#!/bin/sh
 case "$1 $2" in
   'compose -f') cat "$AUDIT_TEST_COMPOSE" ;;
-  'version --format') printf '28.0.0\n' ;;
+  'info --format') printf 'fixture-daemon\n' ;;
   'image inspect')
     printf '[ '
     head -c 33554432 /dev/zero | tr '\000' ' '
@@ -1846,7 +1865,7 @@ case "$1 $2" in
       config) cat "$AUDIT_TEST_COMPOSE" ;;
       ps) printf 'aaaaaaaaaaaa\n' ;;
     esac ;;
-  'version --format') printf '28.0.0\n' ;;
+  'info --format') printf 'fixture-daemon\n' ;;
   'image inspect') cat "$AUDIT_TEST_IMAGES" ;;
   'container inspect') cat "$AUDIT_TEST_CONTAINERS" ;;
 esac
@@ -1878,7 +1897,7 @@ case "$1 $2" in
       config) cat "$AUDIT_TEST_COMPOSE" ;;
       ps) printf 'aaaaaaaaaaaa\n' ;;
     esac ;;
-  'version --format') printf '28.0.0\n' ;;
+  'info --format') printf 'fixture-daemon\n' ;;
   'image inspect') cat "$AUDIT_TEST_IMAGES" ;;
   'container inspect') cat "$AUDIT_TEST_CONTAINERS" ;;
 esac
@@ -2462,7 +2481,7 @@ case "$1 $2" in
     ps) printf 'aaaaaaaaaaaa\n' ;;
     *) exit 99 ;;
     esac ;;
-  'version --format'|'info --format') printf 'daemon-test\n' ;;
+  'info --format') printf 'daemon-test\n' ;;
   'image inspect') cat "$AUDIT_TEST_IMAGES" ;;
   'container inspect') cat "$AUDIT_TEST_CONTAINERS"; touch "$AUDIT_TEST_READY" ;;
   *) exit 99 ;;
@@ -2491,4 +2510,85 @@ esac
     assert_eq!(output.status.code(), Some(130));
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("Interrupted"));
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_identity_is_bounded_single_line_and_private() {
+    let script = r#"#!/usr/bin/python3
+import os, pathlib, sys
+args = sys.argv[1:]
+if args[:1] == ['compose']:
+    print(pathlib.Path(os.environ['AUDIT_TEST_COMPOSE']).read_text())
+elif args[:2] == ['info', '--format']:
+    sys.stdout.write(os.environ['AUDIT_TEST_ID'])
+else:
+    sys.exit(99)
+"#;
+    for id in [
+        "",
+        "  \n",
+        "private-canary\nsecond",
+        "private canary",
+        &"x".repeat(257),
+    ] {
+        let (output, _) = fake_docker(script, |command, compose| {
+            command
+                .env("AUDIT_TEST_ID", id)
+                .args(["--live", "-f"])
+                .arg(compose)
+                .arg("--json")
+                .output()
+                .unwrap()
+        });
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains("Invalid Docker daemon identity"));
+        assert!(!error.contains("private"));
+        assert!(!error.contains("canary"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_changes_during_image_recheck_or_final_collection_discard_evidence() {
+    let script = r#"#!/usr/bin/python3
+import os, pathlib, sys
+args = sys.argv[1:]
+if args[:2] == ['info', '--format']:
+    marker = pathlib.Path(os.environ['AUDIT_TEST_LOG'])
+    print('private-canary-daemon' if marker.exists() else 'fixture-daemon')
+    marker.touch()
+elif args[:2] == ['compose', '-f']:
+    if args[3] == 'config':
+        print(pathlib.Path(os.environ['AUDIT_TEST_COMPOSE']).read_text())
+    elif args[3] == 'ps':
+        print('aaaaaaaaaaaa')
+    else:
+        sys.exit(99)
+elif args[:2] == ['image', 'inspect']:
+    print(pathlib.Path(os.environ['AUDIT_TEST_IMAGES']).read_text())
+    sys.exit(int(os.environ['AUDIT_TEST_INSPECT_EXIT']))
+elif args[:2] == ['container', 'inspect']:
+    print(pathlib.Path(os.environ['AUDIT_TEST_CONTAINERS']).read_text())
+else:
+    sys.exit(99)
+"#;
+    for exit in ["0", "1"] {
+        let (output, _) = fake_docker(script, |command, compose| {
+            command
+                .env("AUDIT_TEST_INSPECT_EXIT", exit)
+                .args(["--live", "-f"])
+                .arg(compose)
+                .arg("--json")
+                .output()
+                .unwrap()
+        });
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains("Docker daemon identity changed"));
+        assert!(!error.contains("private-canary"));
+    }
 }

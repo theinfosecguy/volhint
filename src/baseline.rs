@@ -11,6 +11,8 @@ pub struct Baseline {
     actual_mounts_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    daemon_id: Option<String>,
     services: Vec<BaselineService>,
 }
 
@@ -140,6 +142,7 @@ impl Baseline {
             schema_version: 1,
             actual_mounts_requested: report.actual_mounts_requested,
             project_name: report.project_name.clone(),
+            daemon_id: report.daemon_id.clone(),
             services,
         };
         baseline.validate()?;
@@ -150,8 +153,13 @@ impl Baseline {
         if self.schema_version != 1 {
             return Err("Unsupported baseline schema version.");
         }
-        if self.project_name.as_deref().is_some_and(|name| !text(name)) {
-            return Err("Invalid baseline project identity.");
+        if self.project_name.as_deref().is_some_and(|name| !text(name))
+            || self
+                .daemon_id
+                .as_deref()
+                .is_some_and(|id| !crate::snapshot::valid_daemon_id(id))
+        {
+            return Err("Invalid baseline project or daemon identity.");
         }
         let mut services = BTreeSet::new();
         let mut total = 0usize;
@@ -232,6 +240,8 @@ impl Baseline {
         };
         if report.validate_snapshot().is_err()
             || unknown_services.contains(&None)
+            || (self.actual_mounts_requested && report.actual_mounts_requested
+                && self.daemon_id.as_ref().is_some_and(|id| report.daemon_id.as_ref() != Some(id)))
             || self
                 .project_name
                 .as_ref()

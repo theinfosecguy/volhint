@@ -923,3 +923,45 @@ fn unknown_target_evidence_blocks_only_affected_warning_reviews() {
         );
     }
 }
+
+#[test]
+fn baseline_identity_changes_require_review_and_legacy_baselines_still_apply() {
+    let mut original = report();
+    original.daemon_id = Some("fixture-daemon".into());
+    let baseline = Baseline::from_report(&original).unwrap();
+    for field in ["project_name", "daemon_id"] {
+        let mut changed = serde_json::to_value(&original).unwrap();
+        changed[field] = json!("different");
+        let changed: Report = serde_json::from_value(changed).unwrap();
+        let summary = baseline.apply(&changed).unwrap();
+        assert_eq!(summary.existing_warnings, 0);
+        assert_eq!(summary.new_warnings, 1);
+        assert_eq!(summary.stale_warnings, 1);
+    }
+    let mut legacy = baseline_value(&original);
+    legacy.as_object_mut().unwrap().remove("project_name");
+    legacy.as_object_mut().unwrap().remove("daemon_id");
+    assert_eq!(apply(legacy, &original).existing_warnings, 1);
+    let mut legacy_report = serde_json::to_value(&original).unwrap();
+    legacy_report["schema_version"] = json!(1);
+    for field in ["tool_version", "project_name", "daemon_id"] {
+        legacy_report.as_object_mut().unwrap().remove(field);
+    }
+    for mount in legacy_report["services"][0]["containers"][0]["mounts"]
+        .as_array_mut()
+        .unwrap()
+    {
+        let mount = mount.as_object_mut().unwrap();
+        let kind = mount.remove("type").unwrap();
+        mount.insert("kind".into(), kind);
+    }
+    let legacy_report: Report = serde_json::from_value(legacy_report).unwrap();
+    assert_eq!(
+        Baseline::from_report(&legacy_report)
+            .unwrap()
+            .apply(&original)
+            .unwrap()
+            .existing_warnings,
+        1
+    );
+}

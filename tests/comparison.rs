@@ -460,3 +460,38 @@ fn incomplete_duplicate_observations_do_not_hide_known_configuration_changes() {
     assert_eq!(diff.changes.len(), 1);
     assert_eq!(diff.changes[0].area, "configured_mount");
 }
+
+#[test]
+fn serialization_upgrade_and_metadata_changes_do_not_invent_storage_changes() {
+    let before = snapshot();
+    let mut after = before.clone();
+    after["schema_version"] = json!(3);
+    after["tool_version"] = json!(env!("CARGO_PKG_VERSION"));
+    after["project_name"] = json!("fixture");
+    after["daemon_id"] = json!("fixture-daemon");
+    let mount = after["services"][0]["containers"][0]["mounts"][0]
+        .as_object_mut()
+        .unwrap();
+    let kind = mount.remove("kind").unwrap();
+    mount.insert("type".into(), kind);
+    assert_eq!(
+        compare(&report(before), &report(after.clone()))
+            .unwrap()
+            .exit_code(),
+        0
+    );
+    let before = report(after.clone());
+    after["tool_version"] = json!("99.0.0");
+    assert_eq!(
+        compare(&before, &report(after.clone()))
+            .unwrap()
+            .exit_code(),
+        0
+    );
+    for field in ["daemon_id", "project_name"] {
+        let mut different = after.clone();
+        different[field] = json!("private-canary");
+        let error = compare(&before, &report(different)).err().unwrap();
+        assert!(!error.contains("private-canary"));
+    }
+}
