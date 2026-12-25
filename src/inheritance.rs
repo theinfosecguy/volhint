@@ -404,9 +404,20 @@ impl<'a> Inheritance<'a> {
                     self.step(report)?;
                 }
             }
+            if !report.reserve(&(
+                &service.volumes,
+                &service.tmpfs,
+                &service.secrets,
+                &service.configs,
+            )) {
+                return Err("Inheritance evidence resource limit reached.");
+            }
             let mut proof = crate::new_report(None, false);
+            // Discarded duplicate declarations still consume the cumulative expansion budget.
+            proof.used_bytes = report.used_bytes;
             let (configured, _, _, _) =
                 crate::configured_mounts(self.compose, name, service, &mut proof);
+            report.used_bytes = proof.used_bytes;
             if proof.limited || !report.reserve(&configured) {
                 report.limit();
                 return Err("Inheritance evidence resource limit reached.");

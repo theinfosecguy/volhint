@@ -108,7 +108,7 @@ struct FileDefinition {
     template_driver: Option<serde::de::IgnoredAny>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(untagged)]
 enum FileReference {
     Short(String),

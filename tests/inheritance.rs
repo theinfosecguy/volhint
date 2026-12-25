@@ -1021,35 +1021,53 @@ fn inherited_desktop_file_sources_keep_effective_declaration_identity() {
 
 #[test]
 fn inherited_file_projections_share_the_report_byte_budget() {
-    let mut configured = json!({"name":"fixture","services":{
-        "app":{"image":"fixture:1","volumes_from":[]},
-        "source":{"image":"fixture:1","configs":["entry"]}
-    },"configs":{"entry":{"file":format!("/host/{}", "x".repeat(1024 * 1024))}}});
-    let mut actual = Vec::new();
-    for index in 0..65 {
-        let id = format!("source-{index}");
-        configured["services"]["app"]["volumes_from"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!(format!("container:{id}")));
-        actual.push(json!({"Id":id,"Name":format!("/fixture-source-{index}"),
-            "Image":"sha256:fixture","Mounts":[],"HostConfig":{},
-            "Config":{"Labels":{"com.docker.compose.project":"fixture",
-                                  "com.docker.compose.service":"source"}}}));
+    for (shape, count, bytes, references) in [
+        ("file", 65, 1024 * 1024, 1),
+        ("duplicate-file", 32, 256 * 1024, 9),
+        ("discarded-bind", 65, 1024 * 1024, 0),
+    ] {
+        for exhaust in [false, true] {
+            let path = format!("/host/{}", "x".repeat(bytes));
+            let mut configured = json!({"name":"fixture","services":{
+                "app":{"image":"fixture:1","volumes_from":[]},
+                "source":{"image":"fixture:1","configs":vec!["entry"; references]}
+            },"configs":{"entry":{"file":path}}});
+            if shape == "discarded-bind" {
+                configured["services"]["source"]["volumes"] = json!([
+                    {"type":"bind","source":"/host/kept","target":"/entry"},
+                    {"type":"bind","source":path,"target":"/entry"}
+                ]);
+            }
+            let mut actual = Vec::new();
+            for index in 0..if exhaust { count } else { 1 } {
+                let id = format!("source-{index}");
+                configured["services"]["app"]["volumes_from"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(format!("container:{id}")));
+                actual.push(json!({"Id":id,"Name":format!("/fixture-source-{index}"),
+                    "Image":"sha256:fixture","Mounts":[],"HostConfig":{},
+                    "Config":{"Labels":{"com.docker.compose.project":"fixture",
+                                          "com.docker.compose.service":"source"}}}));
+            }
+            let compose: Compose = serde_json::from_value(configured).unwrap();
+            let images: Vec<Image> = serde_json::from_value(json!([{
+                "Id":"sha256:fixture","RepoTags":["fixture:1"],"Config":{}
+            }]))
+            .unwrap();
+            let actual: Vec<Container> = serde_json::from_value(json!(actual)).unwrap();
+            let report = audit(&compose, &images, Some(&actual));
+            let limited = report.findings.iter().any(|finding| {
+                finding.code == "VH006" && finding.message.contains("report resource limit")
+            });
+            assert_eq!(limited, exhaust, "{shape}");
+            if exhaust {
+                assert_eq!(report.exit_code(), 2, "{shape}");
+                assert!(!report.complete);
+            }
+            report.validate_snapshot().unwrap();
+        }
     }
-    let compose: Compose = serde_json::from_value(configured).unwrap();
-    let images: Vec<Image> = serde_json::from_value(json!([{
-        "Id":"sha256:fixture","RepoTags":["fixture:1"],"Config":{}
-    }]))
-    .unwrap();
-    let actual: Vec<Container> = serde_json::from_value(json!(actual)).unwrap();
-    let report = audit(&compose, &images, Some(&actual));
-    assert_eq!(report.exit_code(), 2);
-    assert!(!report.complete);
-    assert!(report.findings.iter().any(|finding| {
-        finding.code == "VH006" && finding.message.contains("report resource limit")
-    }));
-    report.validate_snapshot().unwrap();
 }
 
 #[test]
