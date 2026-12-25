@@ -5,6 +5,7 @@ import gzip
 import hashlib
 from pathlib import Path
 import re
+import struct
 import tarfile
 import tomllib
 import zipfile
@@ -12,8 +13,91 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = (
     'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu',
-    'aarch64-apple-darwin', 'x86_64-pc-windows-msvc',
+    'x86_64-unknown-linux-musl', 'aarch64-apple-darwin',
+    'x86_64-apple-darwin', 'x86_64-pc-windows-msvc',
 )
+
+
+def validate_executable(binary, target):
+    """Check format and CPU before assigning a platform name to an archive."""
+    with binary.open('rb') as stream:
+        size = binary.stat().st_size
+
+        def read(offset, count):
+            if offset < 0 or count < 0 or offset + count > size:
+                raise ValueError('Truncated executable header')
+            stream.seek(offset)
+            data = stream.read(count)
+            if len(data) != count:
+                raise ValueError('Truncated executable header')
+            return data
+
+        header = read(0, 64)
+        if 'linux' in target:
+            machine = 183 if target.startswith('aarch64') else 62
+            if (header[:7] != b'\x7fELF\x02\x01\x01' or header[7] not in (0, 3)
+                    or struct.unpack_from('<HHI', header, 16) not in ((2, machine, 1), (3, machine, 1))
+                    or struct.unpack_from('<H', header, 52)[0] != 64):
+                raise ValueError('Executable format or CPU does not match the Linux target')
+            offset = struct.unpack_from('<Q', header, 32)[0]
+            width, count = struct.unpack_from('<HH', header, 54)
+            if width != 56 or not 1 <= count <= 4096:
+                raise ValueError('Invalid ELF program headers')
+            read(offset, width * count)
+            interpreter = None
+            needed = False
+            for index in range(count):
+                item = read(offset + index * width, width)
+                kind = struct.unpack_from('<I', item)[0]
+                start, length = struct.unpack_from('<Q', item, 8)[0], struct.unpack_from('<Q', item, 32)[0]
+                if kind == 3:
+                    if interpreter is not None or not 1 <= length <= 4096:
+                        raise ValueError('Invalid ELF interpreter')
+                    interpreter = read(start, length)
+                if kind == 2 and target.endswith('musl'):
+                    if length % 16 or length > 65536:
+                        raise ValueError('Invalid ELF dynamic table')
+                    table = read(start, length)
+                    needed |= any(struct.unpack_from('<q', table, pos)[0] == 1 for pos in range(0, length, 16))
+            if target.endswith('musl'):
+                if interpreter is not None or needed:
+                    raise ValueError('The musl archive requires a statically linked executable')
+            else:
+                expected = b'/lib/ld-linux-aarch64.so.1\0' if machine == 183 else b'/lib64/ld-linux-x86-64.so.2\0'
+                if interpreter != expected:
+                    raise ValueError('ELF interpreter does not match the GNU target')
+        elif target.endswith('windows-msvc'):
+            offset = struct.unpack_from('<I', header, 60)[0]
+            pe = read(offset, 26)
+            machine, sections = struct.unpack_from('<HH', pe, 4)
+            optional, flags, magic = struct.unpack_from('<HHH', pe, 20)
+            if (header[:2] != b'MZ' or pe[:4] != b'PE\0\0' or machine != 0x8664
+                    or not sections or optional < 112 or flags & 0x2000 or not flags & 2 or magic != 0x20b):
+                raise ValueError('Executable format or CPU does not match the Windows target')
+            read(offset + 24, optional + sections * 40)
+        else:
+            cpu = 0x100000c if target.startswith('aarch64') else 0x1000007
+            if (header[:4] != b'\xcf\xfa\xed\xfe' or struct.unpack_from('<I', header, 4)[0] != cpu
+                    or struct.unpack_from('<I', header, 12)[0] != 2):
+                raise ValueError('Executable format or CPU does not match the macOS target')
+            count, length = struct.unpack_from('<II', header, 16)
+            if not 1 <= count <= 4096 or length > 1024 * 1024:
+                raise ValueError('Invalid Mach-O load commands')
+            commands = read(32, length)
+            position, macos = 0, False
+            for _ in range(count):
+                if position + 8 > length:
+                    raise ValueError('Truncated Mach-O load command')
+                kind, width = struct.unpack_from('<II', commands, position)
+                if width < 8 or width % 8 or position + width > length:
+                    raise ValueError('Invalid Mach-O load command')
+                if kind == 0x32 and width >= 24:
+                    macos |= struct.unpack_from('<I', commands, position + 8)[0] == 1
+                elif kind == 0x24 and width >= 16:
+                    macos = True
+                position += width
+            if position != length or not macos:
+                raise ValueError('Executable does not declare a macOS deployment target')
 
 
 def package(binary, target, output, tag=None):
@@ -24,6 +108,7 @@ def package(binary, target, output, tag=None):
         raise ValueError('Target or release tag does not match this package')
     if binary.is_symlink() or not binary.is_file():
         raise ValueError('The executable must be an existing regular file')
+    validate_executable(binary, target)
     name = f'volhint-{version}-{target}'
     windows = target.endswith('windows-msvc')
     archive = output / (name + ('.zip' if windows else '.tar.gz'))
