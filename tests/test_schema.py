@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -180,3 +181,139 @@ class ReportSchemaTests(unittest.TestCase):
         for label, report in self.actual_cli_reports('--sarif'):
             with self.subTest(case=label):
                 validator.validate(report)
+
+
+@unittest.skipUnless(Draft202012Validator, 'optional jsonschema package is unavailable')
+class OtherOutputSchemaTests(unittest.TestCase):
+    def setUp(self):
+        self.validators = {}
+        for name in ['report', 'diff', 'baseline', 'orphans']:
+            schema = json.loads((ROOT / f'docs/{name}.schema.json').read_text())
+            Draft202012Validator.check_schema(schema)
+            self.assertEqual(schema['$id'],
+                             f'https://raw.githubusercontent.com/theinfosecguy/volhint/main/docs/{name}.schema.json')
+            self.validators[name] = Draft202012Validator(schema)
+        self.baseline = {
+            'schema_version': 1, 'actual_mounts_requested': True,
+            'project_name': 'fixture', 'daemon_id': 'fixture-daemon',
+            'services': [{'service': 'db', 'context': {
+                'image': 'fixture:1', 'image_id': 'sha256:fixture', 'image_volumes': ['/data'],
+                'volumes_from': ['source:ro'], 'configured_mounts': [{
+                    'kind': 'volume', 'source': 'data', 'resolved_source': 'fixture_data',
+                    'target': '/data', 'read_only': False, 'subpath': 'tree',
+                }], 'observed_containers': [{'image': 'sha256:fixture', 'mounts': [{
+                    'kind': 'volume', 'source': 'anonymous', 'target': '/data',
+                    'read_only': False, 'classification': 'anonymous_volume', 'subpath': 'tree',
+                }]}]}, 'warnings': [{'code': 'VH005', 'target': '/data', 'count': 1}]}],
+        }
+        self.orphans = {'schema_version': 1, 'complete': False, 'project_name': 'fixture',
+                        'daemon_id': 'fixture-daemon', 'candidate_count': 2,
+                        'orphans': ['anonymous'], 'uncertainties': ['One volume could not be assessed.']}
+
+    def test_comparison_schema_covers_each_evidence_shape(self):
+        values = {
+            'project': 'fixture', 'image_volume': '/data', 'container_image': 'sha256:fixture',
+            'service': {'image': 'fixture:1', 'image_id': 'sha256:fixture', 'volumes_from': []},
+            'configured_mount': {'type': 'bind', 'source': '/host', 'resolved_source': None,
+                                 'read_only': None, 'declaration': {'kind': 'secret', 'source': 'entry'}},
+            'observed_mount': {'type': 'volume', 'source': 'anonymous',
+                               'classification': 'anonymous_volume', 'read_only': False, 'subpath': 'tree'},
+        }
+        report = {'schema_version': 1, 'complete': True, 'changes': [], 'uncertainties': []}
+        for area, value in values.items():
+            for kind, before, after in [('added', None, value), ('removed', value, None),
+                                         ('changed', value, value)]:
+                change = {'kind': kind, 'area': area, 'service': 'db', 'container': None,
+                          'target': None, 'before': before, 'after': after}
+                report['changes'] = [change]
+                self.validators['diff'].validate(report)
+        for mutate in [lambda r: r.update(schema_version=True),
+                       lambda r: r['changes'][0].update(kind='other'),
+                       lambda r: r['changes'][0].update(area='other'),
+                       lambda r: r['changes'][0].update(before=None),
+                       lambda r: r['changes'][0]['after'].update(read_only=0)]:
+            invalid = copy.deepcopy(report)
+            mutate(invalid)
+            self.assertFalse(self.validators['diff'].is_valid(invalid))
+
+    def test_baseline_schema_preserves_distinct_context_and_mount_fields(self):
+        self.validators['baseline'].validate(self.baseline)
+        for mutate in [lambda r: r.update(schema_version=2),
+                       lambda r: r['services'][0]['warnings'][0].update(code='CSA005'),
+                       lambda r: r['services'][0]['warnings'][0].update(count=0),
+                       lambda r: r['services'][0]['context'].update(image_id=None),
+                       lambda r: r['services'][0]['context']['configured_mounts'][0].update(type='volume'),
+                       lambda r: r['services'][0]['context']['configured_mounts'][0].update(read_only=0)]:
+            invalid = copy.deepcopy(self.baseline)
+            mutate(invalid)
+            self.assertFalse(self.validators['baseline'].is_valid(invalid))
+
+    def test_orphan_schema_accepts_partial_evidence_and_rejects_wrong_types(self):
+        self.validators['orphans'].validate(self.orphans)
+        for mutate in [lambda r: r.update(candidate_count=-1),
+                       lambda r: r.update(candidate_count=True),
+                       lambda r: r.update(complete='false'),
+                       lambda r: r.update(orphans=['anonymous', 'anonymous']),
+                       lambda r: r.update(uncertainties=[1])]:
+            invalid = copy.deepcopy(self.orphans)
+            mutate(invalid)
+            self.assertFalse(self.validators['orphans'].is_valid(invalid))
+
+    @unittest.skipUnless(os.environ.get('VOLHINT_BINARY'), 'set VOLHINT_BINARY to validate actual CLI output')
+    def test_actual_diff_and_baseline_output_matches_schemas_and_sarif(self):
+        with tempfile.TemporaryDirectory(prefix='output-schema-') as temporary:
+            directory = Path(temporary)
+            output = subprocess.run([os.environ['VOLHINT_BINARY'], '--compose',
+                                     str(ROOT / 'tests/fixtures/shadowed-compose.json'), '--images',
+                                     str(ROOT / 'tests/fixtures/images.json'), '--containers',
+                                     str(ROOT / 'tests/fixtures/shadowed-containers.json'), '--json'],
+                                    capture_output=True, timeout=30)
+            self.assertEqual(output.returncode, 1, output.stderr)
+            before = json.loads(output.stdout)
+            before_path, after_path = directory / 'before.json', directory / 'after.json'
+            before_path.write_text(json.dumps(before))
+            after = copy.deepcopy(before)
+            after['services'][0]['configured_mounts'][0]['source'] = '/host/changed'
+            after_path.write_text(json.dumps(after))
+            cases = [('baseline', [str(before_path)], 0),
+                     ('diff', [str(before_path), str(after_path), '--json'], 1)]
+            for name, arguments, expected in cases:
+                output = subprocess.run([os.environ['VOLHINT_BINARY'], name, *arguments],
+                                        capture_output=True, timeout=30)
+                self.assertEqual(output.returncode, expected, output.stderr)
+                self.validators[name].validate(json.loads(output.stdout))
+            if os.environ.get('SARIF_SCHEMA_PATH'):
+                validator = Draft7Validator(json.loads(Path(os.environ['SARIF_SCHEMA_PATH']).read_text()))
+                output = subprocess.run([os.environ['VOLHINT_BINARY'], 'diff', str(before_path),
+                                         str(after_path), '--sarif'], capture_output=True, timeout=30)
+                self.assertEqual(output.returncode, 1, output.stderr)
+                validator.validate(json.loads(output.stdout))
+            if os.name == 'posix':
+                docker = directory / 'docker-fixture'
+                docker.write_text(f'#!{sys.executable}\n' + """import json, sys
+args = sys.argv[1:]
+if args == ['info', '--format', '{{.ID}}']:
+    print('fixture-daemon')
+elif args[:3] == ['volume', 'inspect', '--']:
+    print(json.dumps([{'Name': args[3]}]))
+elif args[:3] == ['ps', '--all', '--quiet']:
+    print('')
+else:
+    sys.exit(99)
+""")
+                docker.chmod(0o700)
+                before['daemon_id'] = 'fixture-daemon'
+                before_path.write_text(json.dumps(before))
+                for output_format in ['--json', '--sarif']:
+                    output = subprocess.run([os.environ['VOLHINT_BINARY'], 'orphans', str(before_path),
+                                             '--docker', str(docker), output_format],
+                                            capture_output=True, timeout=30)
+                    self.assertEqual(output.returncode, 1, output.stderr)
+                    if output_format == '--json':
+                        self.validators['orphans'].validate(json.loads(output.stdout))
+                    elif os.environ.get('SARIF_SCHEMA_PATH'):
+                        validator.validate(json.loads(output.stdout))
+
+
+if __name__ == '__main__':
+    unittest.main()

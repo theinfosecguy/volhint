@@ -126,6 +126,11 @@ volume listing can establish that the captured name is absent. Such a deleted
 candidate is clear. Failed or malformed listings, or a name that remains present
 despite failed inspection, remain unknown.
 
+The [orphan JSON schema](orphans.schema.json) describes this output. Use `--sarif`
+with a saved report file to emit the same review signals and incomplete status
+with whole-file input context. Neither output format grants permission to remove
+a volume.
+
 JSON contains `schema_version: 1`, `complete`, `project_name`, `daemon_id`,
 `candidate_count`, `orphans` (volume names), and `uncertainties`. Exit 0 means no
 orphans among the captured candidates; exit 1 means at least one orphan; exit 2

@@ -215,7 +215,8 @@ secrets, then configs. Repeated file-backed secret or config declarations use th
 spellings and duplicate explicit volume targets remain unknown.
 
 `volhint --explain VH002` prints the finding's meaning, severity and guidance
-without reading files or contacting Docker. Legacy `CSA` aliases are accepted;
+without reading files or contacting Docker. ASCII letter case is ignored for `VH`
+and legacy `CSA` aliases;
 unknown codes exit 2. This standalone option cannot be combined with audit options.
 
 `--sarif` emits a [SARIF 2.1.0](https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/schemas/sarif-schema-2.1.0.json)
@@ -223,8 +224,21 @@ log for either audit mode. Rules use the public finding codes. Warnings map to
 SARIF `warning`, information to `note`, and unknown evidence to `warning` with
 `properties.evidence_level: "unknown"`. Service, container and target context
 stay in result properties; container paths are not reported as source file
-locations. Project/daemon context and a supplied baseline summary are run
-properties. Reviewed warnings remain in the results. Incomplete analysis sets
+locations. Results link to the actual Compose JSON input or explicit live `-f`
+inputs as whole-file analysis context. The first input is the primary location;
+other Compose inputs are related locations and all inputs appear in `artifacts`.
+These links do not identify a service's originating declaration. No source line
+numbers or snippets are invented. File URIs resolve symlinks and percent-encode
+spaces, reserved characters and Unicode. Live SARIF requires explicit `-f FILE`
+inputs; autodiscovered sources cannot be associated safely. SARIF also requires
+file operands instead of stdin, and paths must be valid Unicode. JSON and text
+retain their existing stdin and discovery support.
+
+GitHub requires at least one location to display a code-scanning result. Whole-file
+locations do not establish pull-request line annotations; those require source
+lines in the pull-request diff. Files must also be available to the consumer at
+the recorded path. See [GitHub SARIF support](https://docs.github.com/en/code-security/reference/code-scanning/sarif-files/sarif-support).
+Project/daemon context and a supplied baseline summary are run properties. Reviewed warnings remain in the results. Incomplete analysis sets
 `invocations[].executionSuccessful` to false and adds a warning notification;
 `invocations[].exitCode` matches the selected exit policy, including exit 3 for
 emitted incomplete reports with `--distinct-exit-codes`. Baseline validation errors
@@ -238,7 +252,21 @@ formats rather than current output. Neither SARIF nor audit JSON contains raw
 inspect environment values or command lines; names and storage paths remain
 potentially sensitive.
 
-`volhint diff BEFORE.json AFTER.json [--json]` compares saved reports. Exit 1
+`volhint diff BEFORE.json AFTER.json [--json | --sarif]` compares saved reports.
+Diff SARIF uses rule `volhint/diff`, retains each complete change object in
+`properties.change`, and links added/changed evidence to the after report and
+removed evidence to the before report. Its run properties retain uncertainties.
+`volhint orphans REPORT.json --sarif` uses rule `volhint/orphan`, links captured
+volumes to the input report, and retains candidate count, project/daemon identity
+and uncertainties. Both modes preserve their existing exit policy and incomplete
+invocation status. Separate SARIF automation categories keep these operations
+separate from audit results. `--json` and `--sarif` are mutually exclusive.
+
+The self-contained output schemas are [audit](report.schema.json),
+[diff](diff.schema.json), [reviewed baseline](baseline.schema.json) and
+[orphans](orphans.schema.json). Their `$id` values identify raw JSON documents;
+validation does not require fetching another schema. They describe current
+output, while runtime readers retain the documented legacy input support. Exit 1
 means changes and exit 2 means invalid or incomparable evidence.
 `volhint baseline REPORT.json` emits a versioned reviewed-warning baseline.
 Add `--baseline FILE` to live or offline audits to fail on new warnings while
