@@ -86,8 +86,17 @@ fn opt_in_distinguishes_emitted_incomplete_reports_without_changing_output() {
             assert!(mixed.stderr.is_empty());
             let report: Value = serde_json::from_slice(&mixed.stdout).unwrap();
             assert_eq!(report["complete"], false);
-            assert_eq!(report["baseline_summary"]["existing_warnings"], 0);
-            assert_eq!(report["baseline_summary"]["new_warnings"], 1);
+            assert_eq!(report["baseline_summary"]["existing_warnings"], 1);
+            assert_eq!(report["baseline_summary"]["new_warnings"], 0);
+            assert!(
+                report["findings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|finding| {
+                        finding["level"] == "warning" && finding["baseline_status"] == "reviewed"
+                    })
+            );
             assert!(
                 report["findings"]
                     .as_array()
