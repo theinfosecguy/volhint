@@ -102,6 +102,9 @@ The JSON schema has `schema_version: 2`, optional `project_name`, `complete`,
 check's evidence, not overall persistence safety. No deployed containers is a
 valid preflight state, and appears as an empty `containers` list. Without
 `--containers`, only the image/configuration comparison runs.
+Containers with a case-insensitive `com.docker.compose.oneoff=true` label are
+excluded from normal service replicas after their project and service labels
+are checked. Missing, false or unrecognized one-off labels retain normal auditing.
 
 Schema 2 carries inspected `services[].image_id`, configured `resolved_source`
 for named engine volumes, deployed `containers[].image`, and configured/observed

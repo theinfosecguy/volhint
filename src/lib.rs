@@ -449,6 +449,11 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 "CSA006", "unknown", None, None,
                 "A supplied container could not be associated with this Compose project; its mounts were not audited.",
             );
+        } else if labels
+            .and_then(|labels| labels.get("com.docker.compose.oneoff"))
+            .is_some_and(|oneoff| oneoff.eq_ignore_ascii_case("true"))
+        {
+            continue;
         } else if let Some(service) = service {
             by_service.entry(service).or_default().push(container);
         }
