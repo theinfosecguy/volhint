@@ -1,4 +1,4 @@
-use crate::{check_daemon, docker::Docker, input, parse};
+use crate::{check_daemon, daemon_id, docker::Docker, input, parse};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use volhint::Report;
@@ -132,7 +132,9 @@ pub fn collect(before: &Report, docker: &Docker) -> Result<OrphanReport, String>
         }
     }
     report.candidate_count = candidates.len();
-    check_daemon(docker, daemon)?;
+    if daemon_id(docker)? != daemon {
+        return Err("The saved report belongs to a different Docker daemon; select the original connection or capture a new report.".to_owned());
+    }
     let mut remaining = input::MAX_BYTES;
     for name in candidates {
         let (status, bytes) = docker.output(
@@ -143,6 +145,28 @@ pub fn collect(before: &Report, docker: &Docker) -> Result<OrphanReport, String>
             .checked_sub(bytes.len() as u64)
             .ok_or("Combined orphan inspection output exceeds the 64 MiB limit.")?;
         if !status.success() {
+            let filter = format!("name={name}");
+            let (listed, bytes) = docker.output(
+                &["volume", "ls", "--quiet", "--filter", &filter],
+                "captured volume existence check",
+            )?;
+            remaining = remaining
+                .checked_sub(bytes.len() as u64)
+                .ok_or("Combined orphan inspection output exceeds the 64 MiB limit.")?;
+            if listed.success()
+                && let Ok(text) = std::str::from_utf8(&bytes)
+            {
+                let mut count = 0;
+                let mut present = false;
+                let valid = text.split_whitespace().all(|listed_name| {
+                    count += 1;
+                    present |= listed_name == name;
+                    count <= MAX_FINDINGS && volume_name(listed_name)
+                });
+                if valid && !present {
+                    continue;
+                }
+            }
             report.uncertain(
                 "A captured volume could not be inspected; absence was not established.",
             );

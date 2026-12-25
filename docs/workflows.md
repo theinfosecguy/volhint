@@ -121,8 +121,10 @@ Names are deduplicated; named volumes, uncertain origins, and unrelated daemon
 volumes are excluded. Volhint inspects each exact candidate and lists every
 container attached to it, including stopped containers and other projects.
 A candidate is reported as an orphan only when its volume exists and no current
-container attachment is listed. Missing volumes and failed or malformed inspection
-remain unknown; an error alone does not establish that a volume was deleted.
+container attachment is listed. After an inspection failure, a successful filtered
+volume listing can establish that the captured name is absent. Such a deleted
+candidate is clear. Failed or malformed listings, or a name that remains present
+despite failed inspection, remain unknown.
 
 JSON contains `schema_version: 1`, `complete`, `project_name`, `daemon_id`,
 `candidate_count`, `orphans` (volume names), and `uncertainties`. Exit 0 means no

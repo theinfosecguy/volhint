@@ -3180,8 +3180,22 @@ with log.open('a') as output:
 mode = os.environ.get('AUDIT_TEST_ORPHAN_MODE', 'orphan')
 if args == ['info', '--format', '{{.ID}}']:
     print('private-daemon-canary' if mode == 'different-daemon' or (mode == 'daemon-switch' and previous) else 'fixture-daemon')
+elif args == ['volume', 'ls', '--quiet', '--filter', 'name=anonymous-captured']:
+    if mode == 'deleted':
+        pass
+    elif mode == 'deleted-list-error':
+        print('private-value-canary')
+        sys.exit(1)
+    elif mode == 'deleted-invalid-list':
+        print('/private-value-canary')
+    elif mode == 'deleted-excessive-list':
+        print('other-volume\n' * 100001)
+    elif mode == 'transient-inspect-error':
+        print('anonymous-captured')
+    else:
+        sys.exit(99)
 elif args == ['volume', 'inspect', '--', 'anonymous-captured']:
-    if mode == 'missing':
+    if mode == 'missing' or mode.startswith('deleted') or mode == 'transient-inspect-error':
         print('untrusted-partial-output')
         print('private-value-canary', file=sys.stderr)
         sys.exit(1)
@@ -3318,6 +3332,10 @@ fn orphan_missing_or_failed_evidence_stays_unknown_and_private() {
         "extra-volumes",
         "listing-error",
         "invalid-attachment",
+        "deleted-list-error",
+        "deleted-invalid-list",
+        "deleted-excessive-list",
+        "transient-inspect-error",
     ] {
         let (output, _) = run_orphans(&orphan_snapshot(), mode, true);
         assert_eq!(output.status.code(), Some(2), "{mode}");
@@ -3345,6 +3363,24 @@ fn orphan_missing_or_failed_evidence_stays_unknown_and_private() {
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["orphans"], json!(["anonymous-captured"]));
     assert_eq!(report["complete"], false);
+}
+
+#[cfg(unix)]
+#[test]
+fn orphan_deleted_volume_is_clear_only_after_successful_absence_check() {
+    let (output, log) = run_orphans(&orphan_snapshot(), "deleted", true);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["candidate_count"], 1);
+    assert_eq!(report["complete"], true);
+    assert_eq!(report["orphans"], json!([]));
+    assert_eq!(report["uncertainties"], json!([]));
+    assert!(log.contains(r#"["volume", "ls", "--quiet", "--filter", "name=anonymous-captured"]"#));
+    assert!(!log.contains(r#"["ps""#));
+    let (output, _) = run_orphans(&orphan_snapshot(), "deleted", false);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("No unattached volumes found"));
 }
 
 #[cfg(unix)]
@@ -3378,6 +3414,13 @@ fn orphan_checks_require_known_identity_and_discard_cross_daemon_evidence() {
         assert_eq!(output.status.code(), Some(2));
         assert!(output.stdout.is_empty());
         assert!(!String::from_utf8_lossy(&output.stderr).contains("private-daemon-canary"));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(if mode == "different-daemon" {
+                "saved report belongs to a different Docker daemon"
+            } else {
+                "identity changed during collection"
+            })
+        );
     }
 }
 
