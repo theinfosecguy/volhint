@@ -442,3 +442,69 @@ fn missing_expected_evidence_and_malformed_resolved_sources_cannot_be_suppressed
     assert!(malformed.validate().is_err());
     assert!(malformed.apply(&original).is_err());
 }
+
+#[test]
+fn compose_service_and_volume_keys_allow_leading_punctuation() {
+    let images: Vec<Image> = serde_json::from_str(include_str!("fixtures/images.json")).unwrap();
+    for (service, source) in [
+        ("db", "parent"),
+        ("_db", "parent"),
+        (".db", "parent"),
+        ("-db", "parent"),
+        ("db", "_parent"),
+        ("db", ".parent"),
+        ("db", "-parent"),
+    ] {
+        let compose: Compose = serde_json::from_value(json!({
+            "name":"fixture",
+            "services":{(service):{"image":"audit-fixture:1", "volumes":[{
+                "type":"volume", "source":source, "target":"/data"
+            }]}},
+            "volumes":{(source):{"name":"fixture_parent"}}
+        }))
+        .unwrap();
+        let report = audit(&compose, &images, None);
+        assert!(report.complete, "{service}, {source}");
+        assert_eq!(report.exit_code(), 1);
+        let baseline = Baseline::from_report(&report).unwrap();
+        let roundtrip: Baseline =
+            serde_json::from_value(serde_json::to_value(&baseline).unwrap()).unwrap();
+        let summary = roundtrip.apply(&report).unwrap();
+        assert_eq!(summary.existing_warnings, 1);
+        assert_eq!(summary.new_warnings, 0);
+        assert_eq!(summary.stale_warnings, 0);
+        assert_eq!(summary.exit_code(&report), 0);
+    }
+}
+
+#[test]
+fn invalid_compose_keys_and_volume_engine_names_remain_rejected() {
+    let report = named_mismatch("approved", "sha256:expected-a");
+    let original = baseline_value(&report);
+    for pointer in [
+        "/services/0/service",
+        "/services/0/context/configured_mounts/0/source",
+        "/services/0/context/configured_mounts/0/resolved_source",
+        "/services/0/context/observed_containers/0/mounts/0/source",
+    ] {
+        for name in ["", "bad/name", "bad name", "bad:name", "déb"] {
+            let mut value = original.clone();
+            *value.pointer_mut(pointer).unwrap() = json!(name);
+            let baseline: Baseline = serde_json::from_value(value).unwrap();
+            assert!(baseline.validate().is_err(), "{pointer}: {name}");
+            assert!(baseline.apply(&report).is_err(), "{pointer}: {name}");
+        }
+    }
+    for pointer in [
+        "/services/0/context/configured_mounts/0/resolved_source",
+        "/services/0/context/observed_containers/0/mounts/0/source",
+    ] {
+        for name in ["_engine", ".engine", "-engine"] {
+            let mut value = original.clone();
+            *value.pointer_mut(pointer).unwrap() = json!(name);
+            let baseline: Baseline = serde_json::from_value(value).unwrap();
+            assert!(baseline.validate().is_err(), "{pointer}: {name}");
+            assert!(baseline.apply(&report).is_err(), "{pointer}: {name}");
+        }
+    }
+}
