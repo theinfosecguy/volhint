@@ -227,6 +227,71 @@ fn image_volumes_use_the_nearest_component_ancestor_and_exact_mounts() {
 }
 
 #[test]
+fn image_volume_ancestors_skip_sibling_mounts_at_component_boundaries() {
+    for (targets, path, parent) in [
+        (
+            vec!["/data", "/data/db-a", "/data/db/log-a"],
+            "/data/db/log/cache",
+            Some("/data"),
+        ),
+        (
+            vec!["/data", "/data/db", "/data/db-a"],
+            "/data/db/log",
+            Some("/data/db"),
+        ),
+        (vec!["/", "/data-a"], "/data/db", Some("/")),
+        (vec!["/data", "/data/è"], "/data/é/log", Some("/data")),
+        (vec!["/data/è"], "/data/é/log", None),
+        (vec!["/database"], "/data/db", None),
+        (vec!["/data/db/child"], "/data/db", None),
+    ] {
+        let mounts: Vec<_> = targets
+            .iter()
+            .map(|target| json!({"type":"bind", "source":"/host", "target":target}))
+            .collect();
+        let desired = serde_json::from_value(compose(json!(mounts))).unwrap();
+        let images: Vec<Image> = serde_json::from_value(json!([
+            {"RepoTags":["audit-fixture:1"], "Config":{"Volumes":{path:{}}}}
+        ]))
+        .unwrap();
+        let report = audit(&desired, &images, None);
+        assert_eq!(report.findings.len(), 1, "{targets:?}: {path}");
+        let finding = &report.findings[0];
+        assert_eq!(finding.target.as_deref(), Some(path));
+        if let Some(parent) = parent {
+            assert_eq!(finding.code, "CSA002");
+            assert!(
+                finding
+                    .message
+                    .contains(&format!("bind mount at {parent}."))
+            );
+        } else {
+            assert_eq!(finding.code, "CSA001");
+        }
+    }
+}
+
+#[test]
+fn image_volume_ancestors_handle_deep_paths_with_long_sibling_mounts() {
+    let common = "/dir".repeat(400_000);
+    let path = format!("{common}/y");
+    let desired = serde_json::from_value(compose(json!([
+        {"type":"bind", "source":"/host", "target":"/dir"},
+        {"type":"bind", "source":"/host", "target":format!("{common}/x")}
+    ])))
+    .unwrap();
+    let images: Vec<Image> = serde_json::from_value(json!([
+        {"RepoTags":["audit-fixture:1"], "Config":{"Volumes":{&path:{}}}}
+    ]))
+    .unwrap();
+    let report = audit(&desired, &images, None);
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].code, "CSA002");
+    assert_eq!(report.findings[0].target.as_deref(), Some(path.as_str()));
+    assert!(report.findings[0].message.contains("bind mount at /dir."));
+}
+
+#[test]
 fn origin_indexes_keep_raw_targets_and_first_evidence_precedence() {
     for (target, host, classification) in [
         (
