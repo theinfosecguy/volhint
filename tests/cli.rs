@@ -4109,7 +4109,12 @@ fn sarif_rejects_non_unicode_source_paths_without_echoing_them() {
     let source = dir.0.join(std::ffi::OsString::from_vec(
         b"private-source-\xff.json".to_vec(),
     ));
-    fs::copy(fixture("shadowed-compose.json"), &source).unwrap();
+    // Some Unix filesystems reject non-UTF-8 names before the CLI can read them.
+    let source_exists = match fs::copy(fixture("shadowed-compose.json"), &source) {
+        Ok(_) => true,
+        Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => false,
+        Err(error) => panic!("Could not prepare the input fixture: {error}"),
+    };
     let output = command()
         .arg("--compose")
         .arg(source)
@@ -4121,7 +4126,11 @@ fn sarif_rejects_non_unicode_source_paths_without_echoing_them() {
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
     let error = String::from_utf8(output.stderr).unwrap();
-    assert!(error.contains("valid Unicode"));
+    assert!(error.contains(if source_exists {
+        "valid Unicode"
+    } else {
+        "Could not read Compose JSON file."
+    }));
     assert!(!error.contains("private-source"));
 }
 
