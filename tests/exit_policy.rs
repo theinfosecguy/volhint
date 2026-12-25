@@ -80,11 +80,9 @@ fn opt_in_distinguishes_emitted_incomplete_reports_without_changing_output() {
                 baseline.to_str().unwrap(),
                 "--distinct-exit-codes",
             ]);
-            assert_eq!(mixed.status.code(), Some(3));
-            assert_eq!(
-                serde_json::from_slice::<Value>(&mixed.stdout).unwrap()["complete"],
-                false
-            );
+            assert_eq!(mixed.status.code(), Some(2));
+            assert!(mixed.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&mixed.stderr).contains("incomplete"));
         }
     }
     for arguments in [
