@@ -251,7 +251,8 @@ The second form uses Bash process substitution on Unix. Each stream retains the
 64 MiB input cap and defaults to a 30-second read deadline (`--timeout SECONDS`).
 Use `-` for only one input per invocation. A producer that stays open after
 writing JSON must close its output before the deadline. A named pipe waits for
-its writer within that same deadline; no writer produces a timeout diagnostic.
+initial data within that same deadline; no writer or an entirely empty stream
+produces a timeout diagnostic.
 Docker JSON and reports can contain local names and paths; pipe only trusted producers.
 
 ### Distinguishing incomplete reports

@@ -2087,7 +2087,7 @@ fn pipes_without_a_writer_wait_until_the_read_deadline() {
 
 #[cfg(unix)]
 #[test]
-fn named_pipe_inputs_accept_a_delayed_writer_and_reject_an_empty_writer() {
+fn named_pipe_inputs_accept_a_delayed_writer_and_bound_an_empty_writer() {
     use std::os::unix::fs::OpenOptionsExt;
     for empty in [false, true] {
         let dir = Temp::new();
@@ -2139,7 +2139,10 @@ fn named_pipe_inputs_accept_a_delayed_writer_and_reject_an_empty_writer() {
         assert_eq!(output.status.code(), Some(if empty { 2 } else { 1 }));
         if empty {
             assert!(output.stdout.is_empty());
-            assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid Compose JSON"));
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("Timed out reading Compose JSON input")
+            );
         } else {
             assert!(output.stderr.is_empty());
             let report: Value = serde_json::from_slice(&output.stdout).unwrap();

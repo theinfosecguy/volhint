@@ -267,7 +267,17 @@ fn read<T: DeserializeOwned>(path: &PathBuf, label: &str, timeout: Duration) -> 
     {
         use std::os::unix::fs::FileTypeExt;
         if metadata.file_type().is_fifo() {
-            return parse(&stream(PipeReader(file), label, timeout)?, label);
+            return parse(
+                &stream(
+                    PipeReader {
+                        file,
+                        received_data: false,
+                    },
+                    label,
+                    timeout,
+                )?,
+                label,
+            );
         }
     }
     if !metadata.is_file() {
@@ -289,26 +299,27 @@ fn read<T: DeserializeOwned>(path: &PathBuf, label: &str, timeout: Duration) -> 
 }
 
 #[cfg(unix)]
-struct PipeReader(File);
+struct PipeReader {
+    file: File,
+    received_data: bool,
+}
 
 #[cfg(unix)]
 impl io::Read for PipeReader {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        use std::os::fd::AsRawFd;
-        let mut poll = libc::pollfd {
-            fd: self.0.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
+        if buffer.is_empty() {
+            return Ok(0);
+        }
         loop {
-            match unsafe { libc::poll(&mut poll, 1, 20) } {
-                -1 => return Err(io::Error::last_os_error()),
-                0 => continue,
-                _ => match io::Read::read(&mut self.0, buffer) {
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                    result => return result,
-                },
+            match io::Read::read(&mut self.file, buffer) {
+                Ok(0) if !self.received_data => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                result => {
+                    self.received_data = true;
+                    return result;
+                }
             }
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 }
