@@ -417,6 +417,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
             }
         }));
         let mut seen = BTreeSet::new();
+        let mut anonymous_warning_targets = BTreeSet::new();
         mounts.retain_mut(|mount| {
             if report.limited {
                 return false;
@@ -454,6 +455,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 }
             } else if mount.kind == "volume" && mount.source.as_ref().is_none_or(|s| s.is_empty()) {
                 report.finding("CSA003", "warning", Some(name), Some(&mount.target), "Compose explicitly requests an anonymous volume. A later down/up will not automatically reattach it.");
+                anonymous_warning_targets.insert(mount.target.clone());
             } else if mount.kind == "tmpfs" {
                 report.finding("CSA100", "info", Some(name), Some(&mount.target), "Explicit tmpfs: this storage is intentionally transient.");
             }
@@ -548,6 +550,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
             if mounts_by_target.contains_key(path.as_str()) {
                 continue;
             }
+            anonymous_warning_targets.insert(path.clone());
             let mut upper = path.as_str();
             let parent = loop {
                 let Some((target, mount)) = mounts_by_target.range(..=upper).next_back() else {
@@ -773,7 +776,9 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                     "tmpfs" => "tmpfs",
                     "volume"
                         if configured.is_some_and(|m| {
-                            m.kind == "volume" && m.source.as_ref().is_some_and(|s| !s.is_empty())
+                            m.resolved_source.as_ref().is_some_and(|source| {
+                                !source.is_empty() && actual.name.as_ref() == Some(source)
+                            })
                         }) =>
                     {
                         "named_volume"
@@ -795,6 +800,11 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 }
                 if classification == "volume_origin_unknown" {
                     report.finding("CSA006", "unknown", Some(name), Some(&target), "The supplied evidence cannot establish this volume's origin; its name alone does not establish whether it is anonymous.");
+                }
+                if classification == "anonymous_volume"
+                    && anonymous_warning_targets.insert(target.clone())
+                {
+                    report.finding("CSA003", "warning", Some(name), Some(&target), "The supplied container uses an anonymous volume. A later down/up will not automatically reattach it.");
                 }
                 if configured.is_none() && !image_volume_targets.contains(target.as_str()) {
                     report.finding("CSA006", "unknown", Some(name), Some(&target), "Observed mount is absent from configured mounts and image volume declarations. It may come from a config, secret, or external setup; this check does not assess it.");

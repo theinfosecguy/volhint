@@ -62,7 +62,7 @@ option name.
 | --- | --- |
 | `CSA001` | Image-declared volume has no exact explicit mount. |
 | `CSA002` | Image-declared child volume hides part of a parent mount. |
-| `CSA003` | Compose explicitly requests an anonymous volume. |
+| `CSA003` | Compose requests an anonymous volume, or container evidence proves one is deployed. |
 | `CSA004` | Required image metadata is unavailable. |
 | `CSA005` | Observed mount or image differs from the supplied desired configuration. |
 | `CSA006` | Evidence is missing, unassociated, or insufficient to assess a mount. |
@@ -104,9 +104,12 @@ valid preflight state, and appears as an empty `containers` list. Without
   these mounts; Volhint does not interpret them.
 - A volume's name shape never determines its origin. Actual `HostConfig` and
   `Config.Volumes` evidence distinguish anonymous storage from an explicit or
-  reused volume. Compose may explicitly reattach a previously anonymous volume;
-  that is labeled `explicit_or_reused_volume`, not asserted to have a known
-  original provenance. Missing origin evidence makes the report incomplete.
+  reused volume. Named-volume classification requires the observed engine name
+  to match the resolved Compose volume name. Proven anonymous volumes remain
+  warnings even when image metadata is missing. Compose may explicitly reattach
+  a previously anonymous volume; that is labeled `explicit_or_reused_volume`,
+  not asserted to have a known original provenance. Missing origin evidence
+  makes the report incomplete.
 - Bind sources are compared as paths, without resolving host symlinks or remote
   daemon mappings. A path difference needs manual verification.
 - Live collection has a 30-second total deadline across Docker commands. Use

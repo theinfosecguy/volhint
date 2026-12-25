@@ -508,19 +508,115 @@ fn named_volume_with_hex_name_is_never_classified_by_its_shape() {
 }
 
 #[test]
+fn configured_named_volume_does_not_override_a_different_deployed_origin() {
+    let desired = compose(json!([{"type":"volume","source":"db","target":"/data/db"}]));
+    for (host, classification) in [
+        (json!({}), "anonymous_volume"),
+        (
+            json!({"Mounts":[{"Type":"volume","Source":"old-storage","Target":"/data/db"}]}),
+            "explicit_or_reused_volume",
+        ),
+        (Value::Null, "volume_origin_unknown"),
+    ] {
+        let actual = container(
+            json!([{"Type":"volume","Name":"old-storage","Destination":"/data/db","RW":true}]),
+            host,
+        );
+        let report = inspect(desired.clone(), Some(actual));
+        assert_eq!(
+            report.services[0].containers[0].mounts[0].classification,
+            classification
+        );
+        assert!(report.findings.iter().any(|f| f.code == "CSA005"));
+        assert_eq!(report.complete, classification != "volume_origin_unknown");
+        assert_eq!(
+            report.findings.iter().any(|f| f.code == "CSA003"),
+            classification == "anonymous_volume"
+        );
+    }
+}
+
+#[test]
+fn named_volume_classification_requires_a_resolved_engine_name() {
+    let mut desired = compose(json!([{"type":"volume","source":"db","target":"/data/db"}]));
+    desired["volumes"] = json!({});
+    let actual = container(
+        json!([{"Type":"volume","Name":"fixture_db","Destination":"/data/db","RW":true}]),
+        json!({"Binds":["fixture_db:/data/db:rw"]}),
+    );
+    let report = inspect(desired, Some(actual));
+    assert_eq!(report.exit_code(), 2);
+    assert_eq!(
+        report.services[0].containers[0].mounts[0].classification,
+        "explicit_or_reused_volume"
+    );
+    assert!(!report.findings.iter().any(|f| f.code == "CSA003"));
+}
+
+#[test]
+fn proven_anonymous_volumes_warn_with_missing_or_build_only_image_metadata() {
+    for service in [
+        json!({"image":"not-inspected:1"}),
+        json!({"build":{"context":"/tmp/build"}}),
+    ] {
+        let mut actual = container(
+            json!([{"Type":"volume","Name":"old-storage","Destination":"/extra","RW":true}]),
+            json!({}),
+        );
+        actual[0]["Config"]["Volumes"] = json!({"/extra":{}});
+        let report = inspect(
+            json!({"name":"fixture","services":{"db":service}}),
+            Some(actual),
+        );
+        assert_eq!(report.exit_code(), 2);
+        assert_eq!(
+            report.services[0].containers[0].mounts[0].classification,
+            "anonymous_volume"
+        );
+        assert!(report.findings.iter().any(|f| {
+            f.code == "CSA003" && f.level == "warning" && f.target.as_deref() == Some("/extra")
+        }));
+        assert!(report.findings.iter().any(|f| f.code == "CSA004"));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| { f.code == "CSA006" && f.target.as_deref() == Some("/extra") })
+        );
+    }
+}
+
+#[test]
+fn observed_anonymous_warning_does_not_duplicate_a_configured_or_image_warning() {
+    let actual = container(
+        json!([{"Type":"volume","Name":"old-storage","Destination":"/data/db","RW":true}]),
+        json!({}),
+    );
+    for (volumes, code) in [
+        (json!([{"type":"volume","target":"/data/db"}]), "CSA003"),
+        (json!([]), "CSA001"),
+    ] {
+        let report = inspect(compose(volumes), Some(actual.clone()));
+        assert_eq!(report.exit_code(), 1);
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].code, code);
+    }
+}
+
+#[test]
 fn unknown_actual_origin_and_extra_mounts_are_incomplete() {
     let mut actual = container(
         json!([{"Type":"volume","Name":"friendly-name","Destination":"/data/db","RW":true}]),
         Value::Null,
     );
-    assert_eq!(
-        inspect(compose(json!([])), Some(actual.clone())).exit_code(),
-        2
-    );
+    let report = inspect(compose(json!([])), Some(actual.clone()));
+    assert_eq!(report.exit_code(), 2);
+    assert!(!report.findings.iter().any(|f| f.code == "CSA003"));
     actual[0]["Mounts"] =
         json!([{"Type":"bind","Source":"/secret","Destination":"/run/secrets/config","RW":false}]);
     let report = inspect(compose(json!([])), Some(actual));
     assert_eq!(report.exit_code(), 2);
+    assert!(!report.findings.iter().any(|f| f.code == "CSA003"));
     assert!(
         report
             .findings
