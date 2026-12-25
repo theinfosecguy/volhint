@@ -25,24 +25,31 @@ class StressTests(unittest.TestCase):
         self.directory = Path(temporary.name)
         self.inputs = stress.inputs(1, 1)
         self.report = {
-            'schema_version': 1, 'complete': True, 'actual_mounts_requested': True, 'findings': [],
+            'schema_version': 2, 'complete': True, 'actual_mounts_requested': True, 'findings': [],
             'services': [{'service': 'service-0', 'image': 'offline-stress:image-0',
+                          'image_id': self.inputs['containers'][0]['Image'],
                           'image_volumes': ['/data/p0'],
                           'configured_mounts': copy.deepcopy(self.inputs['compose']['services']['service-0']['volumes']),
                           'containers': [{'id': self.inputs['containers'][0]['Id'],
                                           'name': '/offline-stress-service-0-1',
+                                          'image': self.inputs['containers'][0]['Image'],
                                           'mounts': [{'kind': 'bind', 'source': '/host/service-0/p0',
-                                                      'target': '/data/p0', 'classification': 'bind'}]}]}],
+                                                      'target': '/data/p0', 'classification': 'bind',
+                                                      'read_only': False}]}]}],
         }
 
     def test_inventory_requires_all_supplied_evidence(self):
         self.assertEqual(stress.validate_report(self.report, self.inputs)['observed_mounts_verified'], 1)
         for mutate in [lambda r: r.update(schema_version=True), lambda r: r.update(complete=False),
                        lambda r: r['services'].clear(),
+                       lambda r: r['services'][0].update(image_id='wrong'),
                        lambda r: r['services'][0]['image_volumes'].clear(),
                        lambda r: r['services'][0]['configured_mounts'][0].update(source='/wrong'),
                        lambda r: r['services'][0]['configured_mounts'][0].update(read_only=0),
                        lambda r: r['services'][0]['containers'][0].update(id='wrong'),
+                       lambda r: r['services'][0]['containers'][0].update(image='wrong'),
+                       lambda r: r['services'][0]['containers'][0]['mounts'][0].update(read_only=0),
+                       lambda r: r['services'][0]['containers'][0]['mounts'][0].pop('read_only'),
                        lambda r: r['services'][0]['containers'][0]['mounts'].append(
                            r['services'][0]['containers'][0]['mounts'][0])]:
             invalid = copy.deepcopy(self.report)

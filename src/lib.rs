@@ -1,8 +1,12 @@
+pub mod baseline;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod compare;
 pub mod limits;
+pub mod snapshot;
 
 #[derive(Deserialize)]
 pub struct Compose {
@@ -27,11 +31,11 @@ pub struct Mount {
     #[serde(rename = "type")]
     kind: String,
     source: Option<String>,
-    #[serde(skip)]
-    resolved_source: Option<String>,
     target: String,
-    #[serde(default)]
-    read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    read_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolved_source: Option<String>,
     #[serde(skip_serializing)]
     volume: Option<ComposeVolumeOptions>,
 }
@@ -50,7 +54,11 @@ impl std::fmt::Display for Mount {
             self.kind.escape_debug(),
             source.escape_debug(),
             self.target.escape_debug(),
-            if self.read_only { "ro" } else { "rw" }
+            match self.read_only {
+                Some(true) => "ro",
+                Some(false) => "rw",
+                None => "unknown mode",
+            }
         )
     }
 }
@@ -139,9 +147,11 @@ struct ActualMount {
     rw: Option<bool>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Report {
     schema_version: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
     pub complete: bool,
     pub actual_mounts_requested: bool,
     pub services: Vec<ServiceReport>,
@@ -152,37 +162,45 @@ pub struct Report {
     limited: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct ServiceReport {
     pub service: String,
     pub image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_id: Option<String>,
     pub image_volumes: Option<Vec<String>>,
     pub configured_mounts: Vec<Mount>,
     pub containers: Vec<ContainerReport>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct ContainerReport {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     pub mounts: Vec<ObservedMount>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct ObservedMount {
     pub kind: String,
     pub source: Option<String>,
     pub target: String,
-    pub classification: &'static str,
+    pub classification: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Finding {
-    pub code: &'static str,
-    pub level: &'static str,
+    pub code: String,
+    pub level: String,
     pub service: Option<String>,
     pub target: Option<String>,
     pub message: String,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub baseline_status: Option<&'static str>,
 }
 
 impl Report {
@@ -191,11 +209,12 @@ impl Report {
             self.limited = true;
             self.complete = false;
             self.findings.push(Finding {
-                code: "CSA006",
-                level: "unknown",
+                code: "CSA006".into(),
+                level: "unknown".into(),
                 service: None,
                 target: None,
                 message: "The audit reached its report resource limit; remaining evidence was not assessed.".into(),
+                baseline_status: None,
             });
         }
     }
@@ -230,11 +249,12 @@ impl Report {
             return;
         }
         let finding = Finding {
-            code,
-            level,
+            code: code.to_owned(),
+            level: level.to_owned(),
             service: service.map(str::to_owned),
             target: target.map(str::to_owned),
             message: message.into(),
+            baseline_status: None,
         };
         if self.reserve(&finding) {
             self.complete &= level != "unknown";
@@ -377,7 +397,8 @@ fn tmpfs_read_only(options: &str) -> bool {
 
 pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container]>) -> Report {
     let mut report = Report {
-        schema_version: 1,
+        schema_version: 2,
+        project_name: compose.name.clone().filter(|name| !name.is_empty()),
         complete: true,
         actual_mounts_requested: containers.is_some(),
         services: Vec::new(),
@@ -442,9 +463,11 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 source: None,
                 resolved_source: None,
                 target: target.split(':').next().unwrap_or(target).to_owned(),
-                read_only: target
-                    .split_once(':')
-                    .is_some_and(|(_, options)| tmpfs_read_only(options)),
+                read_only: Some(
+                    target
+                        .split_once(':')
+                        .is_some_and(|(_, options)| tmpfs_read_only(options)),
+                ),
                 volume: None,
             }
         }));
@@ -454,6 +477,8 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
             if report.limited {
                 return false;
             }
+            // Compose defaults omitted modes; saved reports retain missing evidence.
+            mount.read_only = Some(mount.read_only.unwrap_or(false));
             mount.resolved_source = if mount.kind == "volume" {
                 mount.source.as_deref().filter(|source| !source.is_empty())
                     .and_then(|source| volume_name(compose, source))
@@ -565,10 +590,17 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
             }
         };
         // Charge shared image declarations before expanding them for every service.
-        if !report.reserve(&(name, &service.image, &image_volumes, &mounts)) {
+        if !report.reserve(&(
+            name,
+            &service.image,
+            image.and_then(|image| image.id.as_deref()),
+            &image_volumes,
+            &mounts,
+        )) {
             report.services.push(ServiceReport {
                 service: name.clone(),
                 image: service.image.clone(),
+                image_id: None,
                 image_volumes: None,
                 configured_mounts: Vec::new(),
                 containers: Vec::new(),
@@ -854,7 +886,8 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                         actual.source.clone()
                     },
                     target,
-                    classification,
+                    classification: classification.to_owned(),
+                    read_only: actual.rw.map(|rw| !rw),
                 });
             }
             for configured in &mounts {
@@ -890,7 +923,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                         report.finding("CSA006", "unknown", Some(name), Some(&configured.target), "Named volume's engine name could not be resolved from the Compose volume declarations and project name.");
                     }
                 }
-                mismatch |= actual.rw.is_some_and(|rw| rw == configured.read_only);
+                mismatch |= actual.rw.is_some_and(|rw| Some(rw) == configured.read_only);
                 if mismatch {
                     report.finding("CSA005", "warning", Some(name), Some(&configured.target), "Observed mount type, source, or read-only mode differs from Compose. Equivalent symlink or daemon paths require manual verification.");
                 }
@@ -898,6 +931,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
             let container_report = ContainerReport {
                 id: container.id.clone(),
                 name: container.name.clone(),
+                image: container.image.clone(),
                 mounts: observed,
             };
             if !report.reserve(&container_report) {
@@ -908,6 +942,9 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
         report.services.push(ServiceReport {
             service: name.clone(),
             image: service.image.clone(),
+            image_id: image
+                .and_then(|image| image.id.clone())
+                .filter(|id| !id.is_empty()),
             image_volumes,
             configured_mounts: mounts,
             containers: container_reports,

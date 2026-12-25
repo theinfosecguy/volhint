@@ -80,17 +80,30 @@ Text reports show configured mount paths and `ro`/`rw` modes, with
 `<anonymous>`, `<memory>`, or `<missing>` for absent sources. Terminal control
 characters in text reports and comparisons are escaped.
 
-The JSON schema has `schema_version: 1`, `complete`,
+The JSON schema has `schema_version: 2`, optional `project_name`, `complete`,
 `actual_mounts_requested`, `services`, and `findings`. `complete` describes this
 check's evidence, not overall persistence safety. No deployed containers is a
 valid preflight state, and appears as an empty `containers` list. Without
 `--containers`, only the image/configuration comparison runs.
 
+Schema 2 carries inspected `services[].image_id`, configured `resolved_source`
+for named engine volumes, deployed `containers[].image`, and configured/observed
+`mounts[].read_only`. Schema 1 reports still load. Missing image identities or
+mount modes remain unknown evidence: comparisons exit 2 and baselines cannot
+approve them. Omitted modes in Compose input retain Compose's read-write default.
+
+`volhint diff BEFORE.json AFTER.json [--json]` compares saved reports. Exit 1
+means changes and exit 2 means invalid or incomparable evidence.
+`volhint baseline REPORT.json` emits a versioned reviewed-warning baseline.
+Add `--baseline FILE` to live or offline audits to fail on new warnings while
+retaining all findings. Incomplete evidence still exits 2. See the
+[workflow recipes and matching rules](workflows.md).
+
 ## Deliberate limits
 
 - Reports have a 64 MiB output limit and an analysis budget of 100,000 findings
-  and 64 MiB of expanded evidence. Reaching an analysis budget retains the findings
-  collected so far, adds an unknown finding and exits 2. Remaining evidence is
+  or comparison changes and 64 MiB of expanded evidence. Reaching an analysis
+  budget retains collected results, adds an unknown finding or uncertainty, and exits 2. Remaining evidence is
   not assessed. Oversized rendered output is rejected before any report is written.
 - Linux container paths only. Path comparison uses components (`/data` is not
   `/database`); repeated separators and trailing slashes are normalized. `.` and

@@ -167,6 +167,56 @@ fn normalized_image_volume_aliases_emit_one_warning_per_target() {
 }
 
 #[test]
+fn comparison_text_describes_values_and_escapes_controls_without_changing_json_values() {
+    let dir = Temp::new();
+    let left = dir.0.join("before.json");
+    let right = dir.0.join("after.json");
+    let control = "\u{202e}\u{2066}\u{2069}\x1b[31m\r\n\t\u{85}";
+    let before_source = format!("/h/資料-é/'quoted'/{control}before");
+    let after_source = format!("/h/資料-é/'quoted'/{control}after");
+    let mut report = json!({
+        "schema_version":1,"complete":true,"actual_mounts_requested":false,"findings":[],
+        "services":[{"service":"db","image":"audit-fixture:1","image_id":"sha256:fixture",
+            "image_volumes":[],"containers":[],"configured_mounts":[{
+                "type":"bind","source":before_source,"target":"/data","read_only":false
+            }]}]
+    });
+    fs::write(&left, serde_json::to_vec(&report).unwrap()).unwrap();
+    report["services"][0]["configured_mounts"][0]["source"] = json!(after_source);
+    fs::write(&right, serde_json::to_vec(&report).unwrap()).unwrap();
+    let output = command()
+        .arg("diff")
+        .arg(&left)
+        .arg(&right)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("before: bind /h/資料-é/\\'quoted\\'/\\u{202e}\\u{2066}\\u{2069}"));
+    assert!(text.contains("\\u{1b}[31m\\r\\n\\t\\u{85}before (read-write)"));
+    assert!(text.contains("\\u{1b}[31m\\r\\n\\t\\u{85}after (read-write)"));
+    assert!(!text.contains("{\""));
+    for character in [
+        '\u{202e}', '\u{2066}', '\u{2069}', '\x1b', '\r', '\t', '\u{85}',
+    ] {
+        assert!(!text.contains(character), "{character:?}");
+    }
+    let output = command()
+        .arg("diff")
+        .arg(&left)
+        .arg(&right)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let comparison: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(comparison["schema_version"], 1);
+    assert_eq!(comparison["changes"][0]["before"]["source"], before_source);
+    assert_eq!(comparison["changes"][0]["after"]["source"], after_source);
+}
+
+#[test]
 fn malformed_inputs_and_arguments_exit_two_without_echoing_values() {
     let dir = Temp::new();
     let invalid = dir.0.join("invalid.json");
@@ -865,4 +915,432 @@ fn named_pipe_inputs_are_rejected_without_waiting_for_a_writer() {
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("regular file"));
+}
+
+fn baseline_scope_inputs() -> (Value, Value) {
+    (
+        json!({"name":"project-a","services":{
+            "db":{"image":"test/db:1","volumes":[
+                {"type":"bind","source":"/host/db","target":"/data"},
+                {"type":"bind","source":"/host/logs-a","target":"/logs"},
+                {"type":"tmpfs","target":"/scratch"}]},
+            "aux":{"image":"test/aux:1"}}}),
+        json!([
+            {"Id":"sha256:db","RepoTags":["test/db:1"],"Os":"linux","Config":{"Volumes":{"/data/db":{}}}},
+            {"Id":"sha256:aux","RepoTags":["test/aux:1"],"Os":"linux","Config":{"Volumes":{}}}
+        ]),
+    )
+}
+
+fn baseline_cli_audit(
+    directory: &Temp,
+    compose: &Value,
+    images: &Value,
+    containers: Option<&Value>,
+    baseline: Option<&Path>,
+) -> Command {
+    let mut audit = command();
+    for (option, name, value) in [
+        ("--compose", "compose.json", Some(compose)),
+        ("--images", "images.json", Some(images)),
+        ("--containers", "containers.json", containers),
+    ] {
+        if let Some(value) = value {
+            let path = directory.0.join(name);
+            fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+            audit.arg(option).arg(path);
+        }
+    }
+    if let Some(baseline) = baseline {
+        audit.arg("--baseline").arg(baseline);
+    }
+    audit.arg("--json");
+    audit
+}
+
+fn baseline_cli_result(command: &mut Command, expected: i32) -> Value {
+    let output = command.output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(expected),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn baseline_cli_file(directory: &Temp, report: &Value) -> PathBuf {
+    let report_path = directory.0.join("report.json");
+    fs::write(&report_path, serde_json::to_vec(report).unwrap()).unwrap();
+    let baseline = baseline_cli_result(command().arg("baseline").arg(report_path), 0);
+    let path = directory.0.join("baseline.json");
+    fs::write(&path, serde_json::to_vec(&baseline).unwrap()).unwrap();
+    path
+}
+
+fn baseline_warning_statuses(report: &Value) -> Vec<(&str, &str)> {
+    report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|finding| {
+            if finding["level"] == "warning" {
+                Some((
+                    finding["code"].as_str().unwrap(),
+                    finding["baseline_status"].as_str().unwrap(),
+                ))
+            } else {
+                assert!(finding.get("baseline_status").is_none());
+                None
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn baseline_json_preserves_reviewed_warnings_when_unrelated_evidence_changes() {
+    let directory = Temp::new();
+    let (compose, images) = baseline_scope_inputs();
+    let original = baseline_cli_result(
+        &mut baseline_cli_audit(&directory, &compose, &images, None, None),
+        1,
+    );
+    assert!(
+        original["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|finding| finding.get("baseline_status").is_none())
+    );
+    assert!(
+        original["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["level"] == "info")
+    );
+    let baseline = baseline_cli_file(&directory, &original);
+    for (field, value) in [
+        ("source", json!("/host/logs-b")),
+        ("read_only", json!(true)),
+    ] {
+        let mut changed = compose.clone();
+        changed["services"]["db"]["volumes"][1][field] = value;
+        let report = baseline_cli_result(
+            &mut baseline_cli_audit(&directory, &changed, &images, None, Some(&baseline)),
+            0,
+        );
+        assert_eq!(baseline_warning_statuses(&report), [("CSA002", "reviewed")]);
+        assert_eq!(
+            report["baseline_summary"],
+            json!({"existing_warnings":1,"new_warnings":0,"stale_warnings":0})
+        );
+    }
+    for (field, value) in [
+        ("source", json!("/host/replaced-db")),
+        ("read_only", json!(true)),
+    ] {
+        let mut changed = compose.clone();
+        changed["services"]["db"]["volumes"][0][field] = value;
+        let report = baseline_cli_result(
+            &mut baseline_cli_audit(&directory, &changed, &images, None, Some(&baseline)),
+            1,
+        );
+        assert_eq!(baseline_warning_statuses(&report), [("CSA002", "new")]);
+        assert_eq!(
+            report["baseline_summary"],
+            json!({"existing_warnings":0,"new_warnings":1,"stale_warnings":1})
+        );
+    }
+    let mut partial_images = json!([images[0].clone()]);
+    partial_images[0]["Config"]["Volumes"]["/extra"] = json!({});
+    let report = baseline_cli_result(
+        &mut baseline_cli_audit(&directory, &compose, &partial_images, None, Some(&baseline)),
+        2,
+    );
+    assert_eq!(report["complete"], false);
+    assert_eq!(
+        report["baseline_summary"],
+        json!({"existing_warnings":1,"new_warnings":1,"stale_warnings":0})
+    );
+    assert!(baseline_warning_statuses(&report).contains(&("CSA002", "reviewed")));
+    assert!(baseline_warning_statuses(&report).contains(&("CSA001", "new")));
+    assert!(
+        report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["code"] == "CSA004" && finding["service"] == "aux")
+    );
+}
+
+fn baseline_anonymous_inputs() -> (Value, Value, Value) {
+    (
+        json!({"name":"project-a","services":{"db":{"image":"test/db:1","volumes":[
+            {"type":"volume","source":"db-data","target":"/data/db"}]}},
+            "volumes":{"db-data":{"name":"retained-db"}}}),
+        json!([{"Id":"sha256:db","RepoTags":["test/db:1"],"Os":"linux","Config":{"Volumes":{"/data/db":{}}}}]),
+        json!([{"Id":"container-1","Name":"/project-a-db-1","Image":"sha256:db",
+            "Config":{"Labels":{"com.docker.compose.service":"db","com.docker.compose.project":"project-a"}},
+            "HostConfig":{"Mounts":[{"Type":"volume","Target":"/data/db"}]},
+            "Mounts":[{"Type":"volume","Name":"anonymous-one","Destination":"/data/db","RW":true}]}]),
+    )
+}
+
+#[test]
+fn baseline_json_caps_identical_warning_occurrences_and_ignores_saved_statuses() {
+    let directory = Temp::new();
+    let (compose, images, containers) = baseline_anonymous_inputs();
+    let mut original = baseline_cli_result(
+        &mut baseline_cli_audit(&directory, &compose, &images, Some(&containers), None),
+        1,
+    );
+    let baseline = baseline_cli_file(&directory, &original);
+    let untagged = fs::read(&baseline).unwrap();
+    for finding in original["findings"].as_array_mut().unwrap() {
+        finding["baseline_status"] = json!("new");
+    }
+    assert_eq!(
+        fs::read(baseline_cli_file(&directory, &original)).unwrap(),
+        untagged
+    );
+    let mut replicas = containers.clone();
+    let mut replica = containers[0].clone();
+    replica["Id"] = json!("container-2");
+    replica["Name"] = json!("/project-a-db-2");
+    replicas.as_array_mut().unwrap().push(replica);
+    let report = baseline_cli_result(
+        &mut baseline_cli_audit(
+            &directory,
+            &compose,
+            &images,
+            Some(&replicas),
+            Some(&baseline),
+        ),
+        1,
+    );
+    assert_eq!(
+        report["baseline_summary"],
+        json!({"existing_warnings":2,"new_warnings":1,"stale_warnings":0})
+    );
+    assert_eq!(
+        baseline_warning_statuses(&report),
+        [
+            ("CSA003", "reviewed"),
+            ("CSA005", "reviewed"),
+            ("CSA005", "new")
+        ]
+    );
+    let duplicate: Vec<_> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| finding["code"] == "CSA005")
+        .collect();
+    assert_eq!(duplicate.len(), 2);
+    let mut reviewed = (*duplicate[0]).clone();
+    let mut new = (*duplicate[1]).clone();
+    reviewed.as_object_mut().unwrap().remove("baseline_status");
+    new.as_object_mut().unwrap().remove("baseline_status");
+    assert_eq!(reviewed, new);
+}
+
+#[test]
+fn baseline_json_distinguishes_anonymous_renewal_from_source_and_mode_changes() {
+    let directory = Temp::new();
+    let (compose, images, containers) = baseline_anonymous_inputs();
+    let original = baseline_cli_result(
+        &mut baseline_cli_audit(&directory, &compose, &images, Some(&containers), None),
+        1,
+    );
+    let baseline = baseline_cli_file(&directory, &original);
+    let mut renewed = containers.clone();
+    renewed[0]["Mounts"][0]["Name"] = json!("anonymous-two");
+    renewed[0]["Id"] = json!("recreated");
+    renewed[0]["Name"] = json!("/project-a-db-recreated");
+    let report = baseline_cli_result(
+        &mut baseline_cli_audit(
+            &directory,
+            &compose,
+            &images,
+            Some(&renewed),
+            Some(&baseline),
+        ),
+        0,
+    );
+    assert_eq!(
+        baseline_warning_statuses(&report),
+        [("CSA003", "reviewed"), ("CSA005", "reviewed")]
+    );
+    assert_eq!(
+        report["baseline_summary"],
+        json!({"existing_warnings":2,"new_warnings":0,"stale_warnings":0})
+    );
+    for change in ["mode", "named-intent", "explicit-source"] {
+        let mut desired = compose.clone();
+        let mut actual = containers.clone();
+        match change {
+            "mode" => actual[0]["Mounts"][0]["RW"] = json!(false),
+            "named-intent" => desired["volumes"]["db-data"]["name"] = json!("replacement-db"),
+            _ => {
+                actual[0]["HostConfig"]["Mounts"][0]["Source"] = json!("explicit-replacement");
+                actual[0]["Mounts"][0]["Name"] = json!("explicit-replacement");
+            }
+        }
+        let report = baseline_cli_result(
+            &mut baseline_cli_audit(
+                &directory,
+                &desired,
+                &images,
+                Some(&actual),
+                Some(&baseline),
+            ),
+            1,
+        );
+        let expected = if change == "explicit-source" {
+            vec![("CSA005", "new")]
+        } else {
+            vec![("CSA003", "new"), ("CSA005", "new")]
+        };
+        assert_eq!(baseline_warning_statuses(&report), expected, "{change}");
+        assert_eq!(
+            report["baseline_summary"],
+            json!({"existing_warnings":0,"new_warnings":expected.len(),"stale_warnings":2})
+        );
+    }
+    let mut unassessed = containers.clone();
+    unassessed[0]["Mounts"].as_array_mut().unwrap().push(json!({
+        "Type":"bind","Source":"/secret","Destination":"/run/secrets/config","RW":false
+    }));
+    let report = baseline_cli_result(
+        &mut baseline_cli_audit(
+            &directory,
+            &compose,
+            &images,
+            Some(&unassessed),
+            Some(&baseline),
+        ),
+        2,
+    );
+    assert_eq!(report["complete"], false);
+    assert!(
+        report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["code"] == "CSA006"
+                && finding["target"] == "/run/secrets/config"
+                && finding["level"] == "unknown")
+    );
+    baseline_warning_statuses(&report);
+}
+
+#[test]
+fn baseline_json_scopes_new_reviews_to_the_project_and_accepts_legacy_reviews() {
+    let directory = Temp::new();
+    let (mut compose, images) = baseline_scope_inputs();
+    let original = baseline_cli_result(
+        &mut baseline_cli_audit(&directory, &compose, &images, None, None),
+        1,
+    );
+    assert_eq!(original["project_name"], "project-a");
+    let baseline = baseline_cli_file(&directory, &original);
+    let mut reviewed: Value = serde_json::from_slice(&fs::read(&baseline).unwrap()).unwrap();
+    assert_eq!(reviewed["project_name"], "project-a");
+    let same = baseline_cli_result(
+        &mut baseline_cli_audit(&directory, &compose, &images, None, Some(&baseline)),
+        0,
+    );
+    assert_eq!(baseline_warning_statuses(&same), [("CSA002", "reviewed")]);
+    compose["name"] = json!("project-b");
+    let changed = baseline_cli_result(
+        &mut baseline_cli_audit(&directory, &compose, &images, None, Some(&baseline)),
+        1,
+    );
+    assert_eq!(baseline_warning_statuses(&changed), [("CSA002", "new")]);
+    assert_eq!(
+        changed["baseline_summary"],
+        json!({"existing_warnings":0,"new_warnings":1,"stale_warnings":1})
+    );
+    reviewed.as_object_mut().unwrap().remove("project_name");
+    fs::write(&baseline, serde_json::to_vec(&reviewed).unwrap()).unwrap();
+    let legacy = baseline_cli_result(
+        &mut baseline_cli_audit(&directory, &compose, &images, None, Some(&baseline)),
+        0,
+    );
+    assert_eq!(baseline_warning_statuses(&legacy), [("CSA002", "reviewed")]);
+}
+
+fn baseline_partial_mount_inputs() -> (Value, Value, Value) {
+    let (mut compose, images) = baseline_scope_inputs();
+    compose["services"]["db"]["volumes"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    let containers = json!([{
+        "Id":"container","Name":"/project-a-db-1","Image":"sha256:db",
+        "Config":{"Labels":{"com.docker.compose.service":"db","com.docker.compose.project":"project-a"},"Volumes":{"/data/db":{}}},
+        "HostConfig":{"Binds":["/host/db:/data:rw","/host/logs-a:/logs:rw"]},
+        "Mounts":[{"Type":"bind","Source":"/host/db","Destination":"/data","RW":true},
+            {"Type":"bind","Source":"/host/logs-a","Destination":"/logs","RW":true},
+            {"Type":"volume","Name":"anonymous-child","Destination":"/data/db","RW":true}]
+    }]);
+    (compose, images, containers)
+}
+
+#[test]
+fn baseline_json_partial_mount_evidence_keeps_disjoint_reviews_and_incomplete_exit() {
+    let directory = Temp::new();
+    let (compose, images, containers) = baseline_partial_mount_inputs();
+    let original = baseline_cli_result(
+        &mut baseline_cli_audit(&directory, &compose, &images, Some(&containers), None),
+        1,
+    );
+    let baseline = baseline_cli_file(&directory, &original);
+    for (index, field) in [
+        (1, "RW"),
+        (1, "Source"),
+        (0, "RW"),
+        (0, "Source"),
+        (2, "RW"),
+        (2, "Name"),
+    ] {
+        let mut partial = containers.clone();
+        partial[0]["Mounts"][index]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        let report = baseline_cli_result(
+            &mut baseline_cli_audit(
+                &directory,
+                &compose,
+                &images,
+                Some(&partial),
+                Some(&baseline),
+            ),
+            2,
+        );
+        let warning = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|finding| finding["code"] == "CSA002")
+            .unwrap();
+        assert_eq!(warning["target"], "/data/db");
+        assert_eq!(
+            warning["baseline_status"],
+            if index == 1 { "reviewed" } else { "new" },
+            "{index}/{field}"
+        );
+        assert_eq!(
+            report["baseline_summary"]["existing_warnings"],
+            usize::from(index == 1)
+        );
+        assert_eq!(
+            report["baseline_summary"]["stale_warnings"],
+            usize::from(index != 1)
+        );
+        baseline_warning_statuses(&report);
+    }
 }

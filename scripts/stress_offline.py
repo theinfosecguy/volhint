@@ -74,7 +74,7 @@ def unique_rows(rows, key):
 
 def validate_report(report, supplied):
     require(isinstance(report, dict), "report must be an object")
-    require(type(report.get("schema_version")) is int and report["schema_version"] == 1,
+    require(type(report.get("schema_version")) is int and report["schema_version"] == 2,
             "unexpected report schema version")
     require(report.get("complete") is True, "report is incomplete")
     require(report.get("actual_mounts_requested") is True, "observed mounts were not assessed")
@@ -89,6 +89,7 @@ def validate_report(report, supplied):
         service = services[name]
         expected_mounts = {mount["target"]: mount for mount in configured["volumes"]}
         require(service.get("image") == configured["image"], "service image differs")
+        require(service.get("image_id") == actual[name]["Image"], "inspected image identity differs")
         require(sorted(service["image_volumes"]) == sorted(expected_mounts),
                 "image volume inventory differs")
         require(unique_rows(service["configured_mounts"], "target") == expected_mounts,
@@ -99,12 +100,18 @@ def validate_report(report, supplied):
         container = actual[name]
         require(list(observed) == [container["Id"]], "container identity differs")
         require(observed[container["Id"]]["name"] == container["Name"], "container name differs")
+        require(observed[container["Id"]].get("image") == container["Image"],
+                "container image identity differs")
         expected_observed = {
             target: {"kind": "bind", "source": mount["source"], "target": target,
-                     "classification": "bind"} for target, mount in expected_mounts.items()
+                     "classification": "bind", "read_only": False}
+            for target, mount in expected_mounts.items()
         }
         require(unique_rows(observed[container["Id"]]["mounts"], "target") == expected_observed,
                 "observed mount inventory differs")
+        require(all(mount.get("read_only") is False
+                    for mount in observed[container["Id"]]["mounts"]),
+                "observed access mode is not a boolean false")
         mount_count += len(expected_mounts)
     return {"services_verified": len(services), "configured_mounts_verified": mount_count,
             "observed_mounts_verified": mount_count}

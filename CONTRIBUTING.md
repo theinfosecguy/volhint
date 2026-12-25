@@ -68,6 +68,11 @@ and `cleanup.json`; failed cleanup fails the test. If interrupted, let its
 bounded cleanup finish. Inspect those records before removing any leftover
 fixture resources, and never use a broad prune command as test cleanup.
 
+The lifecycle runner also compares actual reports and applies reviewed baselines
+through the real CLI. It checks that changes require review and that accepted
+warnings remain visible. Offline stress uses generated JSON; it does not measure
+the Docker daemon's capacity.
+
 ## Where changes belong
 
 - `src/lib.rs`: input/report types and the analysis, without Docker access.
@@ -77,6 +82,8 @@ fixture resources, and never use a broad prune command as test cleanup.
 - `tests/audit.rs` and `tests/fixtures/`: analysis regressions and controls.
 - `tests/cli.rs`: CLI behavior, process handling, and privacy checks.
 - `scripts/` and `tests/test_*.py`: stress/lifecycle runners and their own tests.
+- `src/compare.rs`, `src/snapshot.rs`, `src/baseline.rs`: saved report validation,
+  comparisons and reviewed warnings; retain conservative missing-evidence behavior.
 
 Keep the read-only command boundary, bounded inputs, redacted errors, exit
 statuses, and conservative treatment of missing evidence intact. Test the

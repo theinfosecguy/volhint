@@ -25,6 +25,7 @@ fn shared_image_fanout_stops_with_visible_warnings_and_incomplete_evidence() {
     assert_eq!(report.findings.len(), volhint::limits::MAX_FINDINGS + 1);
     assert_eq!(report.findings[0].code, "CSA001");
     assert_eq!(report.findings.last().unwrap().level, "unknown");
+    assert!(report.validate_snapshot().is_ok());
 }
 
 #[test]
@@ -69,4 +70,24 @@ fn resolved_volume_names_cannot_expand_shared_project_metadata_without_bound() {
     assert!(!report.complete);
     assert_eq!(report.exit_code(), 2);
     assert_eq!(report.findings.last().unwrap().level, "unknown");
+    assert!(report.validate_snapshot().is_ok());
+}
+
+#[test]
+fn shared_image_identity_is_charged_before_saved_report_expansion() {
+    let compose: Compose = serde_json::from_value(json!({
+        "services": (0..100).map(|i| (format!("s{i}"), json!({"image":"fixture:1"})))
+            .collect::<serde_json::Map<_, _>>()
+    }))
+    .unwrap();
+    let images: Vec<Image> = serde_json::from_value(json!([{
+        "Id": "x".repeat(1024 * 1024), "RepoTags":["fixture:1"], "Config":{}
+    }]))
+    .unwrap();
+    let report = audit(&compose, &images, None);
+    assert!(!report.complete);
+    assert_eq!(report.exit_code(), 2);
+    assert!(report.services.len() < 100);
+    assert_eq!(report.findings.last().unwrap().level, "unknown");
+    assert!(report.validate_snapshot().is_ok());
 }
