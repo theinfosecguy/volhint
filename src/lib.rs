@@ -163,6 +163,7 @@ pub struct ServiceReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_id: Option<String>,
     pub image_volumes: Option<Vec<String>>,
+    #[serde(deserialize_with = "snapshot::configured_mounts")]
     pub configured_mounts: Vec<Mount>,
     pub containers: Vec<ContainerReport>,
 }

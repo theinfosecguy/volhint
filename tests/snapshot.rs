@@ -47,6 +47,32 @@ fn current_audits_preserve_new_observed_evidence() {
 }
 
 #[test]
+fn saved_mount_access_modes_are_required_and_preserved() {
+    for mode in [json!(false), json!(true)] {
+        let mut value = snapshot();
+        value["services"][0]["configured_mounts"][0]["read_only"] = mode;
+        let loaded: Report = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(loaded).unwrap(), value);
+    }
+    for mode in [None, Some(Value::Null), Some(json!("false"))] {
+        let mut value = snapshot();
+        let mount = value["services"][0]["configured_mounts"][0]
+            .as_object_mut()
+            .unwrap();
+        mount.remove("read_only");
+        if let Some(mode) = mode {
+            mount.insert("read_only".into(), mode);
+        }
+        assert!(serde_json::from_value::<Report>(value).is_err());
+    }
+    let duplicate = serde_json::to_string(&snapshot()).unwrap().replace(
+        "\"read_only\":false",
+        "\"read_only\":false,\"read_only\":true",
+    );
+    assert!(serde_json::from_str::<Report>(&duplicate).is_err());
+}
+
+#[test]
 fn incomplete_evidence_is_valid_but_cannot_claim_complete() {
     let mut value = snapshot();
     value["complete"] = json!(false);

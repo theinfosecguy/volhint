@@ -1,5 +1,27 @@
-use crate::{Report, normalize_path};
+use crate::{Mount, Report, normalize_path};
+use serde::{Deserialize, Deserializer};
 use std::collections::BTreeSet;
+
+pub(crate) fn configured_mounts<'de, D>(deserializer: D) -> Result<Vec<Mount>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct SavedMount {
+        read_only: bool,
+        #[serde(flatten)]
+        mount: Mount,
+    }
+
+    // Compose defaults an omitted mode; saved reports must carry the evidence.
+    Ok(Vec::<SavedMount>::deserialize(deserializer)?
+        .into_iter()
+        .map(|mut saved| {
+            saved.mount.read_only = saved.read_only;
+            saved.mount
+        })
+        .collect())
+}
 
 fn target(path: &str) -> Result<(), String> {
     if normalize_path(path).is_ok_and(|normalized| normalized == path) {
