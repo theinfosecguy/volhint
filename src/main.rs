@@ -45,6 +45,8 @@ This does not establish application persistence, backup coverage or upgrade safe
 Live collection defaults to a 30-second total deadline (1..3600 seconds).
 Each JSON file and Docker output is limited to 64 MiB. Use - for one stdin input; Unix pipes are accepted with a bounded read deadline.
 Reports are limited to 64 MiB and 100,000 findings or comparison changes; hitting a resource limit exits 2.
+Use --version for the installed version. Bare invocation prints this usage and exits 0.
+Long value options accept --option=value; Compose file selection uses -f FILE.
 "
 );
 
@@ -59,14 +61,32 @@ struct Args {
     live: bool,
     json: bool,
     timeout: Option<Duration>,
+    version: bool,
+}
+
+fn option_parts(value: &OsStr) -> (&OsStr, Option<&OsStr>) {
+    let bytes = value.as_encoded_bytes();
+    if bytes.starts_with(b"--") {
+        if let Some(index) = bytes.iter().position(|byte| *byte == b'=') {
+            // ASCII '=' is a valid boundary in the platform's encoded OS string.
+            unsafe {
+                return (
+                    OsStr::from_encoded_bytes_unchecked(&bytes[..index]),
+                    Some(OsStr::from_encoded_bytes_unchecked(&bytes[index + 1..])),
+                );
+            }
+        }
+    }
+    (value, None)
 }
 
 fn is_option(value: &OsStr) -> bool {
     matches!(
-        value.to_str(),
+        option_parts(value).0.to_str(),
         Some(
             "--help"
                 | "-h"
+                | "--version"
                 | "--live"
                 | "--json"
                 | "--timeout"
@@ -86,17 +106,26 @@ fn is_option(value: &OsStr) -> bool {
 
 fn arguments() -> Result<Option<Args>, String> {
     let mut args = Args::default();
-    let mut input = env::args_os().skip(1);
+    let mut input = env::args_os().skip(1).peekable();
+    if input.peek().is_none() {
+        return Ok(None);
+    }
     let mut project_name = false;
     let mut project_directory = false;
     while let Some(arg) = input.next() {
-        match arg.to_str() {
-            Some("--help" | "-h") => return Ok(None),
-            Some("--live") => args.live = true,
-            Some("--json") => args.json = true,
+        let (option, attached) = option_parts(&arg);
+        match option.to_str() {
+            Some("--help" | "-h") if attached.is_none() => return Ok(None),
+            Some("--version") if attached.is_none() => {
+                args.version = true;
+                return Ok(Some(args));
+            }
+            Some("--live") if attached.is_none() => args.live = true,
+            Some("--json") if attached.is_none() => args.json = true,
             Some("--timeout") => {
-                let seconds = input
-                    .next()
+                let seconds = attached
+                    .map(OsStr::to_os_string)
+                    .or_else(|| input.next())
                     .and_then(|s| s.to_str().and_then(|s| s.parse::<u64>().ok()))
                     .filter(|s| (1..=3600).contains(s))
                     .ok_or("--timeout requires an integer from 1 to 3600 seconds.")?;
@@ -105,9 +134,10 @@ fn arguments() -> Result<Option<Args>, String> {
                 }
             }
             Some(option @ ("--compose" | "--images" | "--containers" | "--baseline" | "-f")) => {
-                let path = input
-                    .next()
-                    .filter(|value| !is_option(value))
+                let path = attached
+                    .map(OsStr::to_os_string)
+                    .or_else(|| input.next())
+                    .filter(|value| !value.is_empty() && (attached.is_some() || !is_option(value)))
                     .ok_or_else(|| format!("{option} requires a file path."))?;
                 match option {
                     "--compose" => {
@@ -143,9 +173,10 @@ fn arguments() -> Result<Option<Args>, String> {
                 | "--env-file"
                 | "--project-directory"),
             ) => {
-                let value = input
-                    .next()
-                    .filter(|value| !is_option(value) && !value.is_empty())
+                let value = attached
+                    .map(OsStr::to_os_string)
+                    .or_else(|| input.next())
+                    .filter(|value| !value.is_empty() && (attached.is_some() || !is_option(value)))
                     .ok_or_else(|| format!("{option} requires a value."))?;
                 let seen = match option {
                     "-p" | "--project-name" => Some(&mut project_name),
@@ -157,9 +188,13 @@ fn arguments() -> Result<Option<Args>, String> {
                         return Err(format!("{option} can only be supplied once."));
                     }
                 }
-                args.compose_options.extend([option.into(), value]);
+                if attached.is_some() {
+                    args.compose_options.push(arg.clone());
+                } else {
+                    args.compose_options.extend([option.into(), value]);
+                }
             }
-            _ => return Err("Unknown option. Use --help for usage.".into()),
+            _ => return Err(format!("Unknown option {option:?}. Use --help for usage.")),
         }
     }
     if args.live {
@@ -527,6 +562,13 @@ fn display_comparison(comparison: &Comparison) -> String {
     out
 }
 
+fn version() -> Result<i32, String> {
+    io::stdout()
+        .write_all(concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"), "\n").as_bytes())
+        .map_err(|_| "Could not write version.")?;
+    Ok(0)
+}
+
 fn saved_command(command: &str) -> Result<i32, String> {
     let mut paths = Vec::new();
     let mut json = false;
@@ -538,9 +580,13 @@ fn saved_command(command: &str) -> Result<i32, String> {
                     .map_err(|_| "Could not write help.")?;
                 return Ok(0);
             }
+            Some("--version") => return version(),
             Some("--json") if command == "diff" && !json => json = true,
-            Some(value) if value.starts_with('-') && value != "-" => {
-                return Err("Unknown option for saved reports. Use --help for usage.".into());
+            _ if arg != "-" && arg.as_encoded_bytes().starts_with(b"-") => {
+                return Err(format!(
+                    "Unknown option {:?} for saved reports. Use --help for usage.",
+                    option_parts(&arg).0
+                ));
             }
             _ => paths.push(PathBuf::from(arg)),
         }
@@ -589,6 +635,9 @@ fn run() -> Result<i32, String> {
             .map_err(|_| "Could not write help.")?;
         return Ok(0);
     };
+    if args.version {
+        return version();
+    }
     let timeout = args.timeout.unwrap_or(Duration::from_secs(30));
     let mut report = if args.live {
         live(&args)?

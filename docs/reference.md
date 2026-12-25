@@ -23,7 +23,12 @@ including build-only image resolution. Repeat `--profile` and `--env-file` in
 Compose order; project name and directory accept one value each. All commands
 inherit the same working directory and `PWD`. These options require `--live`.
 Omit `--json` for a readable inventory. `--help` or `-h` prints usage
-and the installed version.
+and the installed version. `--version` prints only the installed version.
+Invoking `volhint` without arguments prints usage and exits 0. Long options that
+accept values also accept `--option=value`, including paths with spaces and `=`.
+An empty value is rejected. `-f` and `-p` use separate values; use `./--json` for a
+separate filename that is also an option name, or `--compose=--json` for an
+explicit long-option value.
 Live inspection requires local images, Docker daemon access, and the Compose
 plugin. Volhint uses Docker's normal connection environment and invokes only
 these read operations:

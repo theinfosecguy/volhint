@@ -231,7 +231,6 @@ fn malformed_inputs_and_arguments_exit_two_without_echoing_values() {
     assert_eq!(output.status.code(), Some(2));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("secret-value"));
     for args in [
-        vec![],
         vec!["--live", "--compose", "resolved.json"],
         vec!["--unexpected"],
         vec!["--compose"],
@@ -261,6 +260,8 @@ fn file_options_require_a_path_before_the_next_option() {
             Some("--profile"),
             Some("--env-file"),
             Some("--project-directory"),
+            Some("--profile=jobs"),
+            Some("--version"),
             Some("--compose"),
             Some("--images"),
             Some("--containers"),
@@ -307,6 +308,7 @@ fn offline_file_options_accept_unusual_filenames() {
     ];
     let names = [
         std::ffi::OsString::from("file with spaces.json"),
+        "file=with=equals.json".into(),
         "non-ascii-é.json".into(),
         "-input.json".into(),
         "./--json".into(),
@@ -319,22 +321,189 @@ fn offline_file_options_accept_unusual_filenames() {
     for (selected, source) in &inputs {
         for name in &names {
             fs::copy(source, dir.0.join(name)).unwrap();
-            let mut cmd = command();
-            cmd.current_dir(&dir.0).arg("--json");
-            for (option, source) in &inputs {
-                cmd.arg(option).arg(if option == selected {
-                    Path::new(name)
-                } else {
-                    source
-                });
+            for equals in [false, true] {
+                let mut cmd = command();
+                cmd.current_dir(&dir.0).arg("--json");
+                for (option, source) in &inputs {
+                    let path = if option == selected {
+                        Path::new(name)
+                    } else {
+                        source
+                    };
+                    if equals {
+                        let mut argument = std::ffi::OsString::from(format!("{option}="));
+                        argument.push(path);
+                        cmd.arg(argument);
+                    } else {
+                        cmd.arg(option).arg(path);
+                    }
+                }
+                let output = cmd.output().unwrap();
+                assert_eq!(
+                    output.status.code(),
+                    Some(1),
+                    "{selected} {name:?} {equals}"
+                );
+                let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(report["findings"][0]["code"], "CSA002");
+                assert!(output.stderr.is_empty());
             }
-            let output = cmd.output().unwrap();
-            assert_eq!(output.status.code(), Some(1), "{selected} {name:?}");
-            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(report["findings"][0]["code"], "CSA002");
-            assert!(output.stderr.is_empty());
         }
     }
+}
+
+#[test]
+fn version_and_bare_invocation_exit_successfully() {
+    let expected = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"), "\n");
+    for prefix in [vec![], vec!["diff"], vec!["baseline"]] {
+        let output = command().args(prefix).arg("--version").output().unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(output.stdout, expected.as_bytes());
+        assert!(output.stderr.is_empty());
+    }
+    let bare = command().output().unwrap();
+    let help = command().arg("--help").output().unwrap();
+    assert_eq!(bare.status.code(), Some(0));
+    assert_eq!(bare.stdout, help.stdout);
+    assert!(bare.stderr.is_empty());
+}
+
+#[test]
+fn unknown_option_names_are_escaped_and_omit_attached_values() {
+    for prefix in [vec![], vec!["diff"], vec!["baseline"]] {
+        let output = command()
+            .args(prefix)
+            .arg("--unknown\n\u{1b}[31m\u{202e}=private-value")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains(r"--unknown\n\u{1b}[31m\u{202e}"));
+        assert!(!error.contains("private-value"));
+        assert!(!error.contains('\u{1b}'));
+        assert!(!error.contains('\u{202e}'));
+        assert_eq!(error.lines().count(), 1);
+    }
+}
+
+#[test]
+fn equals_options_preserve_validation_and_baseline_behavior() {
+    for option in [
+        "--compose",
+        "--images",
+        "--containers",
+        "--baseline",
+        "--timeout",
+        "--project-name",
+        "--profile",
+        "--env-file",
+        "--project-directory",
+    ] {
+        let output = command().arg(format!("{option}=")).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{option}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("requires"));
+    }
+    for option in ["--help", "--version", "--live", "--json"] {
+        let output = command().arg(format!("{option}=true")).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{option}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains(&format!("Unknown option \"{option}\""))
+        );
+    }
+    for repeated in [
+        vec!["--timeout=1", "--timeout", "2"],
+        vec!["--project-name=one", "-p", "two"],
+        vec!["--project-directory=one", "--project-directory", "two"],
+    ] {
+        let output = command().arg("--live").args(repeated).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("can only be supplied once"));
+    }
+    let dir = Temp::new();
+    let report_path = dir.0.join("report.json");
+    let baseline_path = dir.0.join("reviewed=warnings.json");
+    let report = offline().arg("--json").output().unwrap();
+    assert_eq!(report.status.code(), Some(1));
+    fs::write(&report_path, &report.stdout).unwrap();
+    let baseline = command()
+        .arg("baseline")
+        .arg(&report_path)
+        .output()
+        .unwrap();
+    assert_eq!(baseline.status.code(), Some(0));
+    fs::write(&baseline_path, baseline.stdout).unwrap();
+    let mut argument = std::ffi::OsString::from("--baseline=");
+    argument.push(baseline_path);
+    let reviewed = offline()
+        .arg(argument)
+        .arg("--timeout=1")
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(reviewed.status.code(), Some(0));
+    let report: Value = serde_json::from_slice(&reviewed.stdout).unwrap();
+    assert_eq!(report["baseline_summary"]["new_warnings"], 0);
+    assert!(!report["findings"].as_array().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn live_equals_options_are_forwarded_literally() {
+    let values = [
+        "--project-name=custom-project",
+        "--profile=a=b",
+        "--env-file=--json",
+        "--project-directory=dir with spaces",
+    ];
+    let (output, log) = fake_docker(
+        "#!/bin/sh\nprintf '[%s]\\n' \"$@\" >> \"$AUDIT_TEST_LOG\"\nexit 3\n",
+        |command, _| {
+            command
+                .arg("--live")
+                .args(values)
+                .arg("--timeout=2")
+                .output()
+                .unwrap()
+        },
+    );
+    assert_eq!(output.status.code(), Some(2));
+    let mut expected = String::from("[compose]\n");
+    for value in values {
+        expected.push_str(&format!("[{value}]\n"));
+    }
+    expected.push_str("[config]\n[--format]\n[json]\n");
+    assert_eq!(log, expected);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_equals_file_values_preserve_non_utf8_bytes() {
+    use std::os::unix::ffi::OsStringExt;
+    let mut raw = Vec::new();
+    let (output, _) = fake_docker(
+        "#!/bin/sh\nprintf '%s\\0' \"$@\" > \"$AUDIT_TEST_RAW_LOG\"\nexit 3\n",
+        |command, compose| {
+            let path = compose.with_extension("raw-log");
+            let output = command
+                .env("AUDIT_TEST_RAW_LOG", &path)
+                .arg("--live")
+                .arg(std::ffi::OsString::from_vec(
+                    b"--env-file=non-utf8-\xff=env".to_vec(),
+                ))
+                .output()
+                .unwrap();
+            raw = fs::read(path).unwrap();
+            output
+        },
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        raw,
+        b"compose\0--env-file=non-utf8-\xff=env\0config\0--format\0json\0"
+    );
 }
 
 #[cfg(unix)]
@@ -548,7 +717,13 @@ fn compose_context_options_validate_values_and_live_mode() {
         "--env-file",
         "--project-directory",
     ] {
-        for next in [None, Some("--json"), Some("--profile"), Some("")] {
+        for next in [
+            None,
+            Some("--json"),
+            Some("--profile"),
+            Some("--profile=jobs"),
+            Some(""),
+        ] {
             let mut cmd = command();
             cmd.args(["--live", "-f", "compose.yaml", option]);
             if let Some(next) = next {
