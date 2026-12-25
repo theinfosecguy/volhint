@@ -74,7 +74,9 @@ def validate_executable(binary, target):
             if (header[:2] != b'MZ' or pe[:4] != b'PE\0\0' or machine != 0x8664
                     or not sections or optional < 112 or flags & 0x2000 or not flags & 2 or magic != 0x20b):
                 raise ValueError('Executable format or CPU does not match the Windows target')
-            read(offset + 24, optional + sections * 40)
+            optional_header = read(offset + 24, optional + sections * 40)
+            if struct.unpack_from('<H', optional_header, 68)[0] not in (2, 3):
+                raise ValueError('The Windows target requires a Windows application subsystem')
         else:
             cpu = 0x100000c if target.startswith('aarch64') else 0x1000007
             if (header[:4] != b'\xcf\xfa\xed\xfe' or struct.unpack_from('<I', header, 4)[0] != cpu
@@ -125,6 +127,7 @@ def package(binary, target, output, tag=None):
         )
     ]
     created = False
+    checksum_created = False
     try:
         with archive.open('xb') as stream:
             created = True
@@ -147,10 +150,13 @@ def package(binary, target, output, tag=None):
         with archive.open('rb') as content:
             digest = hashlib.file_digest(content, 'sha256').hexdigest()
         with checksum.open('x') as content:
+            checksum_created = True
             content.write(f'{digest}  {archive.name}\n')
     except Exception:
         if created:
             archive.unlink(missing_ok=True)
+        if checksum_created:
+            checksum.unlink(missing_ok=True)
         raise
     return archive, checksum
 

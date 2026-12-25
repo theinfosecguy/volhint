@@ -5,6 +5,7 @@ import struct
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 SPEC = importlib.util.spec_from_file_location('package_release', Path(__file__).resolve().parents[1] / 'scripts/package.py')
@@ -36,6 +37,7 @@ def executable_header(target):
         data[64:68] = b'PE\0\0'
         struct.pack_into('<HH', data, 68, 0x8664, 1)
         struct.pack_into('<HHH', data, 84, 112, 2, 0x20b)
+        struct.pack_into('<H', data, 156, 3)
     else:
         data = bytearray(64)
         data[:4] = b'\xcf\xfa\xed\xfe'
@@ -174,3 +176,56 @@ class PackagingTests(unittest.TestCase):
                 with self.subTest(target=target), self.assertRaises(ValueError):
                     PACKAGE.package(binary, target, root / 'output')
             self.assertFalse((root / 'output').exists())
+
+    def test_non_windows_application_subsystems_are_rejected(self):
+        target = 'x86_64-pc-windows-msvc'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / 'binary'
+            for subsystem in (0, 1, 7, 9, 10, 11, 12, 14, 16):
+                data = bytearray(executable_header(target))
+                struct.pack_into('<H', data, 156, subsystem)
+                binary.write_bytes(data)
+                with self.subTest(subsystem=subsystem), self.assertRaises(ValueError):
+                    PACKAGE.package(binary, target, root / 'output')
+            self.assertFalse((root / 'output').exists())
+
+    def test_failed_checksum_write_or_close_removes_only_owned_outputs(self):
+        original_open = Path.open
+
+        class BrokenChecksum:
+            def __init__(self, stream, close_failure):
+                self.stream, self.close_failure = stream, close_failure
+
+            def __enter__(self):
+                return self
+
+            def write(self, text):
+                if not self.close_failure:
+                    raise OSError('checksum write failed')
+                return self.stream.write(text)
+
+            def __exit__(self, *error):
+                self.stream.close()
+                if self.close_failure:
+                    raise OSError('checksum close failed')
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / 'binary'
+            target = PACKAGE.TARGETS[0]
+            binary.write_bytes(executable_header(target))
+            for close_failure in (False, True):
+                def broken_open(path, mode='r', *args, **kwargs):
+                    stream = original_open(path, mode, *args, **kwargs)
+                    return BrokenChecksum(stream, close_failure) if path.suffix == '.sha256' and mode == 'x' else stream
+
+                with self.subTest(close_failure=close_failure), patch.object(Path, 'open', broken_open):
+                    with self.assertRaises(OSError):
+                        PACKAGE.package(binary, target, root / 'output')
+                self.assertEqual(list((root / 'output').iterdir()), [])
+            archive, checksum = PACKAGE.package(binary, target, root / 'output')
+            expected = archive.read_bytes(), checksum.read_bytes()
+            with self.assertRaises(FileExistsError):
+                PACKAGE.package(binary, target, root / 'output')
+            self.assertEqual((archive.read_bytes(), checksum.read_bytes()), expected)
