@@ -478,7 +478,7 @@ fn run() -> Result<i32, String> {
             .map_err(|_| "Could not write help.")?;
         return Ok(0);
     };
-    let report = if args.live {
+    let mut report = if args.live {
         live(&args)?
     } else {
         let compose: Compose = read(
@@ -504,6 +504,17 @@ fn run() -> Result<i32, String> {
             baseline.apply(&report).map_err(str::to_owned)
         })
         .transpose()?;
+    if let Some(summary) = &assessment {
+        for (index, finding) in report.findings.iter_mut().enumerate() {
+            if finding.level == "warning" {
+                finding.baseline_status = Some(if summary.is_reviewed(index) {
+                    "reviewed"
+                } else {
+                    "new"
+                });
+            }
+        }
+    }
     let mut stdout = io::stdout().lock();
     if args.json {
         if let Some(summary) = &assessment {

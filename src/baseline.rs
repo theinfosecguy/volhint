@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct Baseline {
     schema_version: u8,
     actual_mounts_requested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_name: Option<String>,
     services: Vec<BaselineService>,
 }
 
@@ -135,6 +137,7 @@ impl Baseline {
         let baseline = Self {
             schema_version: 1,
             actual_mounts_requested: report.actual_mounts_requested,
+            project_name: report.project_name.clone(),
             services,
         };
         baseline.validate()?;
@@ -144,6 +147,9 @@ impl Baseline {
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.schema_version != 1 {
             return Err("Unsupported baseline schema version.");
+        }
+        if self.project_name.as_deref().is_some_and(|name| !text(name)) {
+            return Err("Invalid baseline project identity.");
         }
         let mut services = BTreeSet::new();
         let mut total = 0usize;
@@ -179,14 +185,37 @@ impl Baseline {
 
     pub fn apply(&self, report: &Report) -> Result<BaselineSummary, &'static str> {
         self.validate()?;
-        let accepted: BTreeMap<_, _> = self
+        let services: BTreeMap<_, _> = report
             .services
             .iter()
             .map(|s| (s.service.as_str(), s))
             .collect();
+        let mut warnings = BTreeMap::<_, Vec<usize>>::new();
+        let mut unknown_services = BTreeSet::new();
+        let mut unknown_targets = BTreeMap::<_, BTreeSet<String>>::new();
+        for (index, finding) in report.findings.iter().enumerate() {
+            if finding.level == "warning" {
+                warnings
+                    .entry((
+                        finding.service.as_deref(),
+                        finding.code.as_str(),
+                        finding.target.as_deref(),
+                    ))
+                    .or_default()
+                    .push(index);
+            } else if finding.level == "unknown" {
+                if let Some(service) = finding.service.as_deref()
+                    && let Some(Ok(target)) = finding.target.as_deref().map(normalize_path)
+                {
+                    unknown_targets.entry(service).or_default().insert(target);
+                } else {
+                    unknown_services.insert(finding.service.as_deref());
+                }
+            }
+        }
         let mut summary = BaselineSummary {
             existing_warnings: 0,
-            new_warnings: 0,
+            new_warnings: warnings.values().map(Vec::len).sum(),
             stale_warnings: self
                 .services
                 .iter()
@@ -195,63 +224,67 @@ impl Baseline {
                 .sum(),
             reviewed: BTreeSet::new(),
         };
-        let Ok(current) = Self::from_report(report) else {
-            summary.new_warnings = report
-                .findings
-                .iter()
-                .filter(|f| f.level == "warning")
-                .count();
+        if report.validate_snapshot().is_err()
+            || unknown_services.contains(&None)
+            || self
+                .project_name
+                .as_ref()
+                .is_some_and(|name| report.project_name.as_ref() != Some(name))
+        {
             return Ok(summary);
-        };
-        let mut reviewed = BTreeMap::new();
-        for service in &current.services {
-            let previous = accepted
-                .get(service.service.as_str())
-                .filter(|previous| previous.context.canonical() == service.context.canonical());
-            let allowances: BTreeMap<_, _> = previous
-                .into_iter()
-                .flat_map(|s| &s.warnings)
-                .map(|w| ((w.code.as_str(), w.target.as_deref()), w.count))
-                .collect();
-            for warning in &service.warnings {
-                let existing = allowances
-                    .get(&(warning.code.as_str(), warning.target.as_deref()))
-                    .copied()
-                    .unwrap_or(0)
-                    .min(
-                        if warning.code == "CSA005"
-                            && warning.target.is_none()
-                            && !previous
-                                .is_some_and(|p| p.context.same_image_identities(&service.context))
-                        {
-                            0
-                        } else {
-                            usize::MAX
-                        },
-                    )
-                    .min(warning.count);
-                summary.existing_warnings += existing;
-                summary.new_warnings += warning.count - existing;
-                summary.stale_warnings -= existing;
-                reviewed.insert(
-                    (
-                        service.service.as_str(),
-                        warning.code.as_str(),
-                        warning.target.as_deref(),
-                    ),
-                    existing,
-                );
-            }
         }
-        for (index, finding) in report.findings.iter().enumerate() {
-            if finding.level == "warning"
-                && let Some(remaining) = finding.service.as_deref().and_then(|service| {
-                    reviewed.get_mut(&(service, finding.code.as_str(), finding.target.as_deref()))
-                })
-                && *remaining != 0
-            {
-                summary.reviewed.insert(index);
-                *remaining -= 1;
+        for previous in &self.services {
+            if unknown_services.contains(&Some(previous.service.as_str())) {
+                continue;
+            }
+            let Some(service) = services.get(previous.service.as_str()) else {
+                continue;
+            };
+            let Ok(current) = ServiceContext::from_report(service) else {
+                continue;
+            };
+            if current.validate(report.actual_mounts_requested).is_err() {
+                continue;
+            }
+            let before = previous.context.canonical();
+            let after = current.canonical();
+            let before = ContextIndex::new(&before);
+            let after = ContextIndex::new(&after);
+            for allowance in &previous.warnings {
+                if let Some(target) = allowance.target.as_deref()
+                    && unknown_targets
+                        .get(previous.service.as_str())
+                        .is_some_and(|targets| {
+                            targets.contains(target)
+                                || covering(&before.configured, target)
+                                    .is_some_and(|parent| targets.contains(&parent.target))
+                        })
+                {
+                    continue;
+                }
+                let matches = match allowance.target.as_deref() {
+                    Some(target) => before.matches(&after, &allowance.code, target),
+                    None => {
+                        previous.context.image == current.image
+                            && previous.context.same_image_identities(&current)
+                    }
+                };
+                if !matches {
+                    continue;
+                }
+                let Some(indices) = warnings.get(&(
+                    Some(previous.service.as_str()),
+                    allowance.code.as_str(),
+                    allowance.target.as_deref(),
+                )) else {
+                    continue;
+                };
+                for &index in indices.iter().take(allowance.count) {
+                    summary.reviewed.insert(index);
+                    summary.existing_warnings += 1;
+                    summary.new_warnings -= 1;
+                    summary.stale_warnings -= 1;
+                }
             }
         }
         Ok(summary)
@@ -294,6 +327,11 @@ impl ServiceContext {
                     declarations.contains(mount.target.as_str()),
                 )
             });
+            for mount in &mut container.mounts {
+                if mount.kind == "volume" && mount.classification == "anonymous_volume" {
+                    mount.source = None;
+                }
+            }
             container.mounts.sort();
         }
         context
@@ -460,6 +498,85 @@ impl ServiceContext {
             }
         }
         Ok(())
+    }
+}
+
+struct ContextIndex<'a> {
+    context: &'a ServiceContext,
+    configured: BTreeMap<&'a str, &'a ConfiguredMount>,
+    observed: BTreeMap<&'a str, BTreeSet<&'a ObservedMount>>,
+}
+
+impl<'a> ContextIndex<'a> {
+    fn new(context: &'a ServiceContext) -> Self {
+        let configured = context
+            .configured_mounts
+            .iter()
+            .map(|m| (m.target.as_str(), m))
+            .collect();
+        let mut observed = BTreeMap::<_, BTreeSet<_>>::new();
+        for mount in context.observed_containers.iter().flat_map(|c| &c.mounts) {
+            observed
+                .entry(mount.target.as_str())
+                .or_default()
+                .insert(mount);
+        }
+        Self {
+            context,
+            configured,
+            observed,
+        }
+    }
+
+    fn matches(&self, other: &Self, code: &str, target: &str) -> bool {
+        self.context.image == other.context.image
+            && self
+                .context
+                .image_volumes
+                .binary_search_by(|path| path.as_str().cmp(target))
+                .is_ok()
+                == other
+                    .context
+                    .image_volumes
+                    .binary_search_by(|path| path.as_str().cmp(target))
+                    .is_ok()
+            && covering(&self.configured, target) == covering(&other.configured, target)
+            && self.observed.get(target) == other.observed.get(target)
+            && (!matches!(code, "CSA001" | "CSA002")
+                || covering(&self.configured, target).is_none_or(|parent| {
+                    self.observed.get(parent.target.as_str())
+                        == other.observed.get(parent.target.as_str())
+                }))
+    }
+}
+
+fn covering<'a, T>(index: &'a BTreeMap<&str, T>, target: &'a str) -> Option<&'a T> {
+    let mut upper = target;
+    loop {
+        let (path, value) = index.range(..=upper).next_back()?;
+        if *path == "/"
+            || *path == target
+            || target
+                .strip_prefix(*path)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return Some(value);
+        }
+        // Skip sibling subtrees without probing every component of a deep path.
+        let common = target
+            .bytes()
+            .zip(path.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let boundary = target.as_bytes()[..=common]
+            .iter()
+            .rposition(|&byte| byte == b'/')
+            .unwrap();
+        upper = if boundary == 0 {
+            "/"
+        } else {
+            &target[..boundary]
+        };
     }
 }
 

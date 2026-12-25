@@ -65,8 +65,8 @@ means incomplete evidence or an error. A stale allowance means its warning or
 matching service context is no longer present; review it before regenerating
 the file.
 
-Matching includes the service's image reference, volume declarations, configured
-sources (including resolved engine volume names), and read-only modes. Bind and
+Matching includes the service's image reference, the warning's volume declaration
+and covering mount evidence, configured sources (including resolved engine volume names), and read-only modes. Bind and
 named-volume source changes require review. For a configured anonymous volume or
 an uncovered image-declared volume, generated volume names and the transition to
 `explicit_or_reused_volume` do not change the logical warning. A preflight warning
@@ -78,13 +78,21 @@ image reference and declarations stay the same. Reviewed image mismatch warnings
 (`CSA005` without a target) still require the same inspected image identities.
 Container IDs, names and input ordering do not affect matching. `diff` continues
 to show physical image, source and origin changes. Text audits mark each warning
-as `reviewed` or `new`; the JSON findings remain unchanged.
+as `reviewed` or `new`; JSON warnings carry the same `baseline_status`. Saved
+statuses are discarded when reading reports and recomputed from the supplied baseline.
 
 Creating a baseline requires complete evidence. Unknown findings and warnings
 with missing image or mount metadata cannot be approved. Applying an existing
-baseline to incomplete evidence retains the full audit report, marks all warnings
-as new, and exits 2. Regenerate older captures with the current version when
+baseline to incomplete evidence retains the full audit report and exits 2. Warnings
+with matching, validated service evidence keep their reviewed status; missing or
+changed evidence remains new. Unrelated mounts or services do not reopen an
+established warning. Proved anonymous engine names may renew even when the
+reviewed warning describes a configured named-volume mismatch. Regenerate older captures with the current version when
 metadata is missing. Malformed baseline files remain errors.
+
+New reports and baselines record the Compose project name when available; a
+scoped baseline does not match another project. Older unscoped baselines remain
+readable; regenerate them to record project scope.
 
 Commit a baseline only after reviewing it. It contains local paths, image and
 volume names, though it omits environment values and finding messages. CI should

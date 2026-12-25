@@ -28,6 +28,7 @@ mod tests {
             service: Some("db".into()),
             target: Some("/data/\x1b[31m\nsecret".into()),
             message: "A child volume shadows its parent.".into(),
+            baseline_status: None,
         };
         let text = hint(&finding).unwrap();
         assert!(text.contains("/data/\\u{1b}[31m\\nsecret"));

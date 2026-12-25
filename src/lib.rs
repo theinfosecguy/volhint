@@ -150,6 +150,8 @@ struct ActualMount {
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Report {
     schema_version: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
     pub complete: bool,
     pub actual_mounts_requested: bool,
     pub services: Vec<ServiceReport>,
@@ -197,6 +199,8 @@ pub struct Finding {
     pub service: Option<String>,
     pub target: Option<String>,
     pub message: String,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub baseline_status: Option<&'static str>,
 }
 
 impl Report {
@@ -210,6 +214,7 @@ impl Report {
                 service: None,
                 target: None,
                 message: "The audit reached its report resource limit; remaining evidence was not assessed.".into(),
+                baseline_status: None,
             });
         }
     }
@@ -249,6 +254,7 @@ impl Report {
             service: service.map(str::to_owned),
             target: target.map(str::to_owned),
             message: message.into(),
+            baseline_status: None,
         };
         if self.reserve(&finding) {
             self.complete &= level != "unknown";
@@ -392,6 +398,7 @@ fn tmpfs_read_only(options: &str) -> bool {
 pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container]>) -> Report {
     let mut report = Report {
         schema_version: 2,
+        project_name: compose.name.clone().filter(|name| !name.is_empty()),
         complete: true,
         actual_mounts_requested: containers.is_some(),
         services: Vec::new(),

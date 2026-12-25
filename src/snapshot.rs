@@ -16,6 +16,11 @@ impl Report {
         if !matches!(self.schema_version, 1 | 2) {
             return Err("Unsupported report schema version.".to_owned());
         }
+        if self.project_name.as_deref().is_some_and(|name| {
+            name.is_empty() || name.chars().any(|c| c.is_control() || c.is_whitespace())
+        }) {
+            return Err("Snapshot contains an invalid Compose project name.".to_owned());
+        }
         let mut services = BTreeSet::new();
         let mut containers = BTreeSet::new();
         for service in &self.services {

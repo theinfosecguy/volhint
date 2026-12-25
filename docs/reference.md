@@ -80,7 +80,7 @@ Text reports show configured mount paths and `ro`/`rw` modes, with
 `<anonymous>`, `<memory>`, or `<missing>` for absent sources. Terminal control
 characters in text reports and comparisons are escaped.
 
-The JSON schema has `schema_version: 2`, `complete`,
+The JSON schema has `schema_version: 2`, optional `project_name`, `complete`,
 `actual_mounts_requested`, `services`, and `findings`. `complete` describes this
 check's evidence, not overall persistence safety. No deployed containers is a
 valid preflight state, and appears as an empty `containers` list. Without
