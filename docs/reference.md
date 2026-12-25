@@ -202,8 +202,14 @@ retaining all findings. Incomplete evidence still exits 2. See the
   Docker Desktop path rewrites and symlink equivalence still require manual review.
 - Only bind, volume, and tmpfs mounts are assessed. Named volume subpaths are
   compared using relative paths and inspected `HostConfig.Mounts.VolumeOptions`;
-  missing deployed options remain unknown. `volumes_from`,
-  missing image configurations, and services without an available referenced
+  missing deployed options remain unknown. `volumes_from` uses supplied source
+  container inspections and `HostConfig.VolumesFrom` links, including recursive
+  inheritance. Direct mounts override inherited targets; later inheritance
+  sources override earlier ones. `ro` restricts access and `rw` preserves the
+  source's access mode. Missing sources, ambiguous replicas, cycles and excessive
+  depth remain unknown. External `container:` sources must be supplied in offline
+  inspections; live collection inspects only this Compose project's containers.
+  Missing image configurations and services without an available referenced
   local image produce incomplete reports.
 - Missing `RW` evidence makes the report incomplete rather than assuming that
   access modes match. For tmpfs, mode evidence can also come from Docker's

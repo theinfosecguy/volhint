@@ -57,6 +57,13 @@ impl Report {
             if self.complete && service.image_volumes.is_none() {
                 return Err("Complete snapshot is missing image volume evidence.".to_owned());
             }
+            for reference in &service.volumes_from {
+                if !crate::inheritance::Reference::parse(reference, true)
+                    .is_ok_and(|parsed| parsed.canonical() == *reference)
+                {
+                    return Err("Snapshot contains invalid volumes_from evidence.".to_owned());
+                }
+            }
             let mut declarations = BTreeSet::new();
             for path in service.image_volumes.iter().flatten() {
                 target(path)?;

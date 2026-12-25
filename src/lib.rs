@@ -1,4 +1,5 @@
 pub mod baseline;
+mod inheritance;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -230,6 +231,8 @@ pub struct ServiceReport {
     pub image_id: Option<String>,
     pub image_volumes: Option<Vec<String>>,
     pub configured_mounts: Vec<Mount>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes_from: Vec<String>,
     pub containers: Vec<ContainerReport>,
 }
 
@@ -420,6 +423,16 @@ fn normalize_subpath(path: &str) -> Result<String, &'static str> {
 }
 
 fn actual_subpaths(container: &Container) -> BTreeMap<String, Result<String, &'static str>> {
+    let observed: BTreeMap<_, _> = container
+        .mounts
+        .iter()
+        .flatten()
+        .filter_map(|mount| {
+            normalize_path(&mount.destination)
+                .ok()
+                .map(|target| (target, mount))
+        })
+        .collect();
     let mut paths = BTreeMap::new();
     let mut seen = BTreeSet::new();
     for mount in container
@@ -442,7 +455,15 @@ fn actual_subpaths(container: &Container) -> BTreeMap<String, Result<String, &'s
         let Some(options) = &mount.volume_options else {
             continue;
         };
-        let subpath = if mount.kind.as_deref() == Some("volume") {
+        let identity_conflict = observed.get(&target).is_some_and(|actual| {
+            actual.kind != "volume"
+                || mount.source.as_ref().zip(actual.name.as_ref()).is_some_and(
+                    |(configured, observed)| !configured.is_empty() && configured != observed,
+                )
+        });
+        let subpath = if identity_conflict {
+            Err("Volume subpath options conflict with the observed volume identity.")
+        } else if mount.kind.as_deref() == Some("volume") {
             normalize_subpath(options.subpath.as_deref().unwrap_or(""))
         } else {
             Err("Volume subpath options do not belong to a volume mount.")
@@ -505,9 +526,6 @@ fn actual_origins(container: &Container) -> BTreeMap<String, &'static str> {
     let Some(host) = &container.host_config else {
         return origins;
     };
-    if host.volumes_from.as_ref().is_some_and(|v| !v.is_empty()) {
-        return origins;
-    }
     for mount in host.mounts.iter().flatten() {
         origins.entry(mount.target.clone()).or_insert_with(|| {
             if mount.source.as_ref().is_none_or(|s| s.is_empty()) {
@@ -546,6 +564,9 @@ fn actual_origins(container: &Container) -> BTreeMap<String, &'static str> {
                 }
             })
             .or_insert(origin);
+    }
+    if host.volumes_from.as_ref().is_some_and(|v| !v.is_empty()) {
+        return normalized;
     }
     for target in container
         .config
@@ -628,6 +649,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
         }
     }
     let mut by_service: BTreeMap<&str, Vec<&Container>> = BTreeMap::new();
+    let mut unassociated = Vec::new();
     for container in containers.unwrap_or_default() {
         if report.limited {
             break;
@@ -642,13 +664,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 .filter(|p| !p.is_empty())
                 .is_none_or(|p| project != Some(p))
         {
-            report.finding(
-                "CSA006", "unknown", None, Some(if container.name.is_empty() { &container.id } else { &container.name }), None,
-                format!(
-                    "Supplied container {} (ID {}) could not be associated with this Compose project; its mounts were not audited.",
-                    diagnostic_identity(&container.name), diagnostic_identity(&container.id)
-                ),
-            );
+            unassociated.push(container);
         } else if labels
             .and_then(|labels| labels.get("com.docker.compose.oneoff"))
             .is_some_and(|oneoff| oneoff.eq_ignore_ascii_case("true"))
@@ -658,6 +674,8 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
             by_service.entry(service).or_default().push(container);
         }
     }
+    let mut inheritance =
+        inheritance::Inheritance::new(compose, containers.unwrap_or_default(), &by_service);
     for (name, service) in &compose.services {
         if report.limited {
             break;
@@ -799,20 +817,32 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
             }
             true
         });
+        let direct_targets = seen;
+        let (volumes_from, expected_links, inherited, inheritance_unknown) =
+            match inheritance.desired(service.volumes_from.as_ref(), &mut report) {
+                Ok(desired) => (desired.references, desired.links, desired.mounts, false),
+                Err(reason) => {
+                    report.finding("CSA007", "unknown", Some(name), None, None, reason);
+                    (Vec::new(), Vec::new(), BTreeMap::new(), true)
+                }
+            };
+        for (target, inherited) in &inherited {
+            if !direct_targets.contains(target) {
+                if !report.reserve(&inherited.mount) {
+                    break;
+                }
+                mounts.push(inherited.mount.clone());
+                if inherited.origin == "anonymous_volume"
+                    && anonymous_warning_targets.insert(target.clone())
+                {
+                    report.finding("CSA003", "warning", Some(name), None, Some(target), "A volumes_from source uses an anonymous volume. A later down/up will not automatically reattach its storage.");
+                }
+            }
+        }
         let mounts_by_target: BTreeMap<_, _> = mounts
             .iter()
             .map(|mount| (mount.target.as_str(), mount))
             .collect();
-        if service.volumes_from.as_ref().is_some_and(|v| !v.is_null()) {
-            report.finding(
-                "CSA007",
-                "unknown",
-                Some(name),
-                None,
-                None,
-                "volumes_from is not supported; inherited mounts require manual inspection.",
-            );
-        }
         let image = service.image.as_deref().and_then(|reference| {
             if let Some(hex) = image_id_hex(reference) {
                 let index = if hex.len() == 64 {
@@ -888,6 +918,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
             image.and_then(|image| image.id.as_deref()),
             &image_volumes,
             &mounts,
+            &volumes_from,
         )) {
             report.services.push(ServiceReport {
                 service: name.clone(),
@@ -895,6 +926,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 image_id: None,
                 image_volumes: None,
                 configured_mounts: Vec::new(),
+                volumes_from: Vec::new(),
                 containers: Vec::new(),
             });
             break;
@@ -906,6 +938,9 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 break;
             }
             if mounts_by_target.contains_key(path.as_str()) {
+                continue;
+            }
+            if inheritance_unknown {
                 continue;
             }
             anonymous_warning_targets.insert(path.clone());
@@ -963,7 +998,39 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
             if report.limited {
                 break;
             }
-            let subpaths = actual_subpaths(container);
+            let mut subpaths = actual_subpaths(container);
+            let has_inherited = container
+                .host_config
+                .as_ref()
+                .and_then(|host| host.volumes_from.as_ref())
+                .is_some_and(|links| !links.is_empty());
+            let actual_inherited = if has_inherited {
+                match inheritance.resolve(container, &mut report) {
+                    Ok(mounts) => Some(mounts),
+                    Err(reason) => {
+                        report.finding("CSA006", "unknown", Some(name), None, reason);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if !inheritance_unknown && (!expected_links.is_empty() || has_inherited) {
+                match inheritance.links(container, &mut report) {
+                    Ok(actual) if actual != expected_links => report.finding("CSA005", "warning", Some(name), None, "Observed volumes_from source containers or access modes differ from Compose."),
+                    Err(reason) => report.finding("CSA006", "unknown", Some(name), None, reason),
+                    _ => {}
+                }
+            }
+            if let Some(actual) = &actual_inherited {
+                for (target, inherited) in actual.iter() {
+                    if let Some(path) = inherited.mount.subpath() {
+                        subpaths
+                            .entry(target.clone())
+                            .or_insert_with(|| Ok(path.to_owned()));
+                    }
+                }
+            }
             for (target, subpath) in &subpaths {
                 if let Err(reason) = subpath {
                     report.finding(
@@ -1097,7 +1164,12 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                     });
                 }
             }
-            let origins = actual_origins(container);
+            let mut origins = actual_origins(container);
+            if let Some(actual) = &actual_inherited {
+                for (target, inherited) in actual.iter() {
+                    origins.insert(target.clone(), inherited.origin);
+                }
+            }
             let mut observed = Vec::new();
             let mut observed_targets = BTreeSet::new();
             for (actual, target) in actual.iter().zip(&actual_targets) {
@@ -1146,6 +1218,15 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                     "tmpfs" => "tmpfs",
                     "volume" if origins.get(&target) == Some(&"volume_origin_unknown") => {
                         "volume_origin_unknown"
+                    }
+                    "volume"
+                        if !direct_targets.contains(&target)
+                            && (has_inherited || inherited.contains_key(&target)) =>
+                    {
+                        actual_inherited
+                            .as_ref()
+                            .and_then(|mounts| mounts.get(&target))
+                            .map_or("volume_origin_unknown", |mount| mount.origin)
                     }
                     "volume"
                         if configured.is_some_and(|m| {
@@ -1281,8 +1362,14 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 .filter(|id| !id.is_empty()),
             image_volumes,
             configured_mounts: mounts,
+            volumes_from,
             containers: container_reports,
         });
+    }
+    for container in unassociated {
+        if !inheritance.used.contains(&inheritance::key(container)) {
+            report.finding("CSA006", "unknown", None, Some(if container.name.is_empty() { &container.id } else { &container.name }), None, format!("Supplied container {} (ID {}) could not be associated with this Compose project; its mounts were not audited.", diagnostic_identity(&container.name), diagnostic_identity(&container.id)));
+        }
     }
     report
 }

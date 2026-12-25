@@ -1,0 +1,533 @@
+use serde_json::{Value, json};
+use volhint::{Compose, Container, Image, Report, audit, baseline::Baseline, compare::compare};
+
+fn desired() -> Value {
+    json!({"name":"fixture", "services":{
+        "app":{"image":"fixture:1","volumes_from":["source"]},
+        "source":{"image":"fixture:1","volumes":[
+            {"type":"volume","source":"data","target":"/data"},
+            {"type":"bind","source":"/host/child","target":"/bind"}
+        ]}}, "volumes":{"data":{"name":"engine-data"}}})
+}
+
+fn containers() -> Value {
+    let mounts = json!([
+        {"Type":"volume","Name":"engine-data","Destination":"/data","RW":true},
+        {"Type":"bind","Source":"/host/child","Destination":"/bind","RW":true}
+    ]);
+    json!([
+        {"Id":"source-id","Name":"/fixture-source-1","Image":"sha256:fixture",
+            "Config":{"Labels":{"com.docker.compose.project":"fixture","com.docker.compose.service":"source"},"Volumes":{"/data":{}}},
+            "HostConfig":{"Mounts":[{"Type":"volume","Source":"engine-data","Target":"/data"}],"Binds":["/host/child:/bind:rw"]},"Mounts":mounts},
+        {"Id":"app-id","Name":"/fixture-app-1","Image":"sha256:fixture",
+            "Config":{"Labels":{"com.docker.compose.project":"fixture","com.docker.compose.service":"app"},"Volumes":{"/data":{}}},
+            "HostConfig":{"VolumesFrom":["source-id:rw"]},"Mounts":mounts}
+    ])
+}
+
+fn inspect(desired: Value, containers: Option<Value>) -> Report {
+    let desired: Compose = serde_json::from_value(desired).unwrap();
+    let images: Vec<Image> = serde_json::from_value(json!([{
+        "Id":"sha256:fixture","RepoTags":["fixture:1"],"Os":"linux","Config":{"Volumes":{"/data":{}}}
+    }])).unwrap();
+    let containers: Option<Vec<Container>> =
+        containers.map(|value| serde_json::from_value(value).unwrap());
+    audit(&desired, &images, containers.as_deref())
+}
+
+fn app(report: &Report) -> &volhint::ServiceReport {
+    report
+        .services
+        .iter()
+        .find(|service| service.service == "app")
+        .unwrap()
+}
+
+#[test]
+fn service_inheritance_covers_exact_image_volumes_and_bind_mounts() {
+    let report = inspect(desired(), Some(containers()));
+    assert_eq!(
+        report.exit_code(),
+        0,
+        "{}",
+        serde_json::to_string(&report).unwrap()
+    );
+    assert!(report.findings.is_empty());
+    assert_eq!(app(&report).configured_mounts.len(), 2);
+    assert_eq!(app(&report).volumes_from, ["source:rw"]);
+    assert_eq!(
+        app(&report).containers[0].mounts[0].classification,
+        "named_volume"
+    );
+    assert_eq!(app(&report).containers[0].mounts[1].classification, "bind");
+    let saved: Report = serde_json::from_value(serde_json::to_value(&report).unwrap()).unwrap();
+    assert!(saved.validate_snapshot().is_ok());
+    assert_eq!(compare(&report, &saved).unwrap().exit_code(), 0);
+    for target in ["/data/", "//data/"] {
+        let mut actual = containers();
+        actual[1]["Mounts"][0]["Destination"] = json!(target);
+        assert_eq!(inspect(desired(), Some(actual)).exit_code(), 0, "{target}");
+    }
+}
+
+#[test]
+fn explicit_source_origins_override_config_volume_fallback_on_normalized_targets() {
+    for target in ["/data", "/data/", "//data/"] {
+        for config_target in ["/data", "//data/"] {
+            for use_bind in [false, true] {
+                let mut actual = containers();
+                actual[0]["Config"]["Volumes"] = json!({config_target:{}});
+                if use_bind {
+                    actual[0]["HostConfig"]["Mounts"] = json!([]);
+                    actual[0]["HostConfig"]["Binds"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!(format!("engine-data:{target}:rw")));
+                } else {
+                    actual[0]["HostConfig"]["Mounts"][0]["Target"] = json!(target);
+                }
+                let report = inspect(desired(), Some(actual));
+                assert_eq!(
+                    report.exit_code(),
+                    0,
+                    "{target} {config_target} {use_bind}: {}",
+                    serde_json::to_string(&report).unwrap()
+                );
+                assert!(report.complete);
+                assert_eq!(
+                    app(&report).containers[0].mounts[0].classification,
+                    "named_volume"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn conflicting_direct_source_origins_remain_unknown_on_normalized_targets() {
+    for target in ["/data/", "//data/"] {
+        for use_bind in [false, true] {
+            let mut actual = containers();
+            if use_bind {
+                actual[0]["HostConfig"]["Binds"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(target));
+            } else {
+                actual[0]["HostConfig"]["Mounts"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"Type":"volume","Target":target}));
+            }
+            let report = inspect(desired(), Some(actual));
+            assert_eq!(report.exit_code(), 2);
+            assert!(!report.complete);
+            assert_eq!(
+                app(&report).containers[0].mounts[0].classification,
+                "volume_origin_unknown"
+            );
+            assert!(report.findings.iter().any(|finding| {
+                finding
+                    .message
+                    .contains("conflicting direct mount origin evidence")
+            }));
+        }
+    }
+}
+
+#[test]
+fn read_only_restricts_each_source_and_rw_preserves_source_read_only() {
+    for requested in ["source", "source:rw", "source:ro"] {
+        for source_ro in [false, true] {
+            let mut desired = desired();
+            desired["services"]["app"]["volumes_from"] = json!([requested]);
+            for mount in desired["services"]["source"]["volumes"]
+                .as_array_mut()
+                .unwrap()
+            {
+                mount["read_only"] = json!(source_ro);
+            }
+            let mut actual = containers();
+            let requested_ro = requested.ends_with(":ro");
+            actual[1]["HostConfig"]["VolumesFrom"] = json!([if requested_ro {
+                "source-id:ro"
+            } else {
+                "source-id:rw"
+            }]);
+            for mount in actual[0]["Mounts"].as_array_mut().unwrap() {
+                mount["RW"] = json!(!source_ro);
+            }
+            for mount in actual[1]["Mounts"].as_array_mut().unwrap() {
+                mount["RW"] = json!(!(source_ro || requested_ro));
+            }
+            let report = inspect(desired, Some(actual));
+            assert_eq!(
+                report.exit_code(),
+                0,
+                "{requested} {source_ro}: {}",
+                serde_json::to_string(&report).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn anonymous_and_reused_origins_follow_source_creation_evidence() {
+    let mut desired = desired();
+    desired["services"]["source"]["volumes"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("source");
+    let mut actual = containers();
+    actual[0]["HostConfig"]["Mounts"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("Source");
+    for container in actual.as_array_mut().unwrap() {
+        container["Mounts"][0]["Name"] = json!("created-data");
+    }
+    let report = inspect(desired.clone(), Some(actual.clone()));
+    assert_eq!(report.exit_code(), 1);
+    assert_eq!(
+        app(&report).containers[0].mounts[0].classification,
+        "anonymous_volume"
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|finding| finding.code == "CSA003" && finding.service.as_deref() == Some("app"))
+    );
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|finding| finding.code == "CSA001")
+    );
+    actual[0]["HostConfig"]["Mounts"][0]["Source"] = json!("created-data");
+    let report = inspect(desired, Some(actual));
+    assert_eq!(report.exit_code(), 1);
+    assert_eq!(
+        app(&report).containers[0].mounts[0].classification,
+        "explicit_or_reused_volume"
+    );
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|finding| finding.service.as_deref() == Some("app"))
+    );
+}
+
+#[test]
+fn inherited_volume_origins_require_actual_links_while_direct_mounts_keep_their_proof() {
+    for anonymous in [false, true] {
+        let mut desired = desired();
+        let mut actual = containers();
+        if anonymous {
+            desired["services"]["source"]["volumes"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("source");
+            actual[0]["HostConfig"]["Mounts"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("Source");
+            for container in actual.as_array_mut().unwrap() {
+                container["Mounts"][0]["Name"] = json!("created-data");
+            }
+        }
+        let proven = if anonymous {
+            "anonymous_volume"
+        } else {
+            "named_volume"
+        };
+        for links in ["proved", "missing", "empty", "missing-host"] {
+            let mut actual = actual.clone();
+            match links {
+                "missing" => {
+                    actual[1]["HostConfig"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("VolumesFrom");
+                }
+                "empty" => actual[1]["HostConfig"]["VolumesFrom"] = json!([]),
+                "missing-host" => {
+                    actual[1].as_object_mut().unwrap().remove("HostConfig");
+                }
+                _ => {}
+            }
+            let report = inspect(desired.clone(), Some(actual));
+            assert_eq!(
+                app(&report).containers[0].mounts[0].classification,
+                if links == "proved" {
+                    proven
+                } else {
+                    "volume_origin_unknown"
+                },
+                "{anonymous} {links}"
+            );
+            assert_eq!(
+                report.exit_code(),
+                if links == "proved" {
+                    i32::from(anonymous)
+                } else {
+                    2
+                }
+            );
+            assert_eq!(report.complete, links == "proved");
+            if links == "proved" && anonymous {
+                assert!(
+                    report
+                        .findings
+                        .iter()
+                        .any(|finding| finding.service.as_deref() == Some("app")
+                            && finding.code == "CSA003")
+                );
+            }
+            if links != "proved" {
+                assert!(
+                    report
+                        .findings
+                        .iter()
+                        .any(|finding| finding.service.as_deref() == Some("app")
+                            && finding.code == "CSA006"
+                            && finding.target.as_deref() == Some("/data"))
+                );
+            }
+            let saved: Report =
+                serde_json::from_value(serde_json::to_value(&report).unwrap()).unwrap();
+            saved.validate_snapshot().unwrap();
+        }
+        desired["services"]["app"]["volumes"] =
+            json!([desired["services"]["source"]["volumes"][0].clone()]);
+        actual[1]["HostConfig"] = json!({"Mounts":actual[0]["HostConfig"]["Mounts"].clone()});
+        let report = inspect(desired, Some(actual));
+        assert_eq!(report.exit_code(), 2);
+        assert_eq!(app(&report).containers[0].mounts[0].classification, proven);
+    }
+}
+
+#[test]
+fn transitive_inheritance_preserves_mode_and_subpath() {
+    let mut desired = desired();
+    desired["services"]["source"]["volumes"][0]["volume"] = json!({"subpath":"tree/child"});
+    desired["services"]["middle"] = json!({"image":"fixture:1","volumes_from":["source:ro"]});
+    desired["services"]["app"]["volumes_from"] = json!(["middle:rw"]);
+    let mut actual = containers();
+    actual[0]["HostConfig"]["Mounts"][0]["VolumeOptions"] = json!({"Subpath":"tree/child"});
+    let mut middle = actual[1].clone();
+    middle["Id"] = json!("middle-id");
+    middle["Name"] = json!("/fixture-middle-1");
+    middle["Config"]["Labels"]["com.docker.compose.service"] = json!("middle");
+    middle["HostConfig"]["VolumesFrom"] = json!(["source-id:ro"]);
+    actual[1]["HostConfig"]["VolumesFrom"] = json!(["middle-id:rw"]);
+    for container in [&mut middle, &mut actual[1]] {
+        for mount in container["Mounts"].as_array_mut().unwrap() {
+            mount["RW"] = json!(false);
+        }
+    }
+    actual.as_array_mut().unwrap().push(middle);
+    let report = inspect(desired, Some(actual));
+    assert_eq!(
+        report.exit_code(),
+        0,
+        "{}",
+        serde_json::to_string(&report).unwrap()
+    );
+    let value = serde_json::to_value(&report).unwrap();
+    let app = value["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|service| service["service"] == "app")
+        .unwrap();
+    let mount = app["configured_mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|mount| mount["target"] == "/data")
+        .unwrap();
+    assert_eq!(mount["volume"]["subpath"], "tree/child");
+    assert_eq!(app["containers"][0]["mounts"][0]["subpath"], "tree/child");
+}
+
+#[test]
+fn missing_external_sources_and_ambiguous_service_replicas_stay_unknown() {
+    for reference in [
+        "missing",
+        "container:external",
+        "source:bad",
+        "service:source",
+    ] {
+        let mut desired = desired();
+        desired["services"]["app"]["volumes_from"] = json!([reference]);
+        let report = inspect(desired, Some(containers()));
+        assert_eq!(report.exit_code(), 2, "{reference}");
+        assert!(
+            !report.findings.iter().any(
+                |finding| finding.code == "CSA001" && finding.service.as_deref() == Some("app")
+            )
+        );
+    }
+    assert_eq!(inspect(desired(), None).exit_code(), 2);
+    let mut actual = containers();
+    let mut duplicate = actual[0].clone();
+    duplicate["Id"] = json!("source-second");
+    duplicate["Name"] = json!("/fixture-source-2");
+    actual.as_array_mut().unwrap().push(duplicate);
+    assert_eq!(inspect(desired(), Some(actual)).exit_code(), 2);
+    for field in ["Mounts", "HostConfig"] {
+        let mut actual = containers();
+        actual[0].as_object_mut().unwrap().remove(field);
+        let report = inspect(desired(), Some(actual));
+        // Named identities can establish origin without HostConfig, but Mounts cannot be omitted.
+        assert_eq!(report.exit_code(), if field == "Mounts" { 2 } else { 0 });
+    }
+}
+
+#[test]
+fn supplied_external_container_identities_are_used_without_project_name_guesses() {
+    let mut desired = desired();
+    desired["services"]["app"]["volumes_from"] = json!(["container:external:rw"]);
+    let mut actual = containers();
+    actual[0]["Id"] = json!("external-id");
+    actual[0]["Name"] = json!("/external");
+    actual[0]["Config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("Labels");
+    actual[1]["HostConfig"]["VolumesFrom"] = json!(["external-id:rw"]);
+    let report = inspect(desired.clone(), Some(actual.clone()));
+    assert_eq!(
+        report.exit_code(),
+        0,
+        "{}",
+        serde_json::to_string(&report).unwrap()
+    );
+    assert_eq!(
+        app(&report).containers[0].mounts[0].classification,
+        "explicit_or_reused_volume"
+    );
+    let mut duplicate = actual[0].clone();
+    duplicate["Id"] = json!("different-id");
+    actual.as_array_mut().unwrap().push(duplicate);
+    assert_eq!(inspect(desired, Some(actual)).exit_code(), 2);
+}
+
+#[test]
+fn cycles_and_missing_deployed_link_evidence_are_incomplete() {
+    let mut desired = desired();
+    desired["services"]["source"]["volumes_from"] = json!(["app"]);
+    let mut actual = containers();
+    actual[0]["HostConfig"]["VolumesFrom"] = json!(["app-id:rw"]);
+    assert_eq!(inspect(desired, Some(actual)).exit_code(), 2);
+    let mut actual = containers();
+    actual[1]["HostConfig"]
+        .as_object_mut()
+        .unwrap()
+        .remove("VolumesFrom");
+    let report = inspect(self::desired(), Some(actual));
+    assert_eq!(report.exit_code(), 2);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|finding| finding.message.contains("HostConfig.VolumesFrom"))
+    );
+}
+
+#[test]
+fn direct_mounts_override_inheritance_and_mode_changes_still_warn() {
+    let mut desired = desired();
+    desired["services"]["app"]["volumes"] =
+        json!([{"type":"bind","source":"/override","target":"/data"}]);
+    let mut actual = containers();
+    actual[1]["HostConfig"]["Binds"] = json!(["/override:/data:rw"]);
+    actual[1]["Mounts"][0] =
+        json!({"Type":"bind","Source":"/override","Destination":"/data","RW":true});
+    for target in ["/data", "/data/", "//data"] {
+        let mut actual = actual.clone();
+        actual[1]["HostConfig"]["Binds"] = json!([format!("/override:{target}:rw")]);
+        assert_eq!(
+            inspect(desired.clone(), Some(actual)).exit_code(),
+            0,
+            "{target}"
+        );
+    }
+    let mut actual = containers();
+    actual[1]["HostConfig"]["VolumesFrom"] = json!(["source-id:ro"]);
+    for mount in actual[1]["Mounts"].as_array_mut().unwrap() {
+        mount["RW"] = json!(false);
+    }
+    let report = inspect(self::desired(), Some(actual));
+    assert_eq!(report.exit_code(), 1);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|finding| finding.code == "CSA005" && finding.service.as_deref() == Some("app"))
+    );
+}
+
+#[test]
+fn later_sources_override_earlier_targets_in_declaration_order() {
+    let mut desired = desired();
+    desired["services"]["other"] = desired["services"]["source"].clone();
+    desired["services"]["other"]["volumes"][0]["source"] = json!("other");
+    desired["services"]["other"]["volumes"][1]["source"] = json!("/other");
+    desired["volumes"]["other"] = json!({"name":"engine-other"});
+    desired["services"]["app"]["volumes_from"] = json!(["source", "other"]);
+    let mut actual = containers();
+    let mut other = actual[0].clone();
+    other["Id"] = json!("other-id");
+    other["Name"] = json!("/fixture-other-1");
+    other["Config"]["Labels"]["com.docker.compose.service"] = json!("other");
+    other["HostConfig"]["Mounts"][0]["Source"] = json!("engine-other");
+    other["HostConfig"]["Binds"] = json!(["/other:/bind:rw"]);
+    other["Mounts"][0]["Name"] = json!("engine-other");
+    other["Mounts"][1]["Source"] = json!("/other");
+    actual[1]["HostConfig"]["VolumesFrom"] = json!(["source-id:rw", "other-id:rw"]);
+    actual[1]["Mounts"] = other["Mounts"].clone();
+    actual.as_array_mut().unwrap().push(other);
+    let report = inspect(desired.clone(), Some(actual.clone()));
+    assert_eq!(
+        report.exit_code(),
+        0,
+        "{}",
+        serde_json::to_string(&report).unwrap()
+    );
+    desired["services"]["app"]["volumes_from"] = json!(["other", "source"]);
+    assert_eq!(inspect(desired, Some(actual)).exit_code(), 1);
+}
+
+#[test]
+fn declaration_changes_are_visible_to_diff_and_warning_baselines() {
+    let mut desired = desired();
+    desired["services"]["source"]["volumes"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("source");
+    let mut actual = containers();
+    actual[0]["HostConfig"]["Mounts"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("Source");
+    let original = inspect(desired, Some(actual));
+    let baseline = Baseline::from_report(&original).unwrap();
+    let mut changed = serde_json::to_value(&original).unwrap();
+    changed["services"][0]["volumes_from"] = json!(["container:fixture-source-1:rw"]);
+    let changed: Report = serde_json::from_value(changed).unwrap();
+    let comparison = compare(&original, &changed).unwrap();
+    assert_eq!(comparison.exit_code(), 1);
+    assert_eq!(comparison.changes[0].area, "service");
+    assert!(baseline.apply(&changed).unwrap().new_warnings > 0);
+    let mut invalid = serde_json::to_value(&changed).unwrap();
+    invalid["services"][0]["volumes_from"] = json!(["source:bad"]);
+    assert!(
+        serde_json::from_value::<Report>(invalid)
+            .unwrap()
+            .validate_snapshot()
+            .is_err()
+    );
+}

@@ -147,7 +147,7 @@ fn service_state(service: &ServiceReport, comparison: &mut Comparison) -> Value 
     {
         comparison.uncertain("An inspected target image identity is missing.");
     }
-    json!({"image":service.image,"image_id":service.image_id})
+    json!({"image":service.image,"image_id":service.image_id,"volumes_from":service.volumes_from})
 }
 
 fn observed(mount: &ObservedMount, comparison: &mut Comparison) -> Value {

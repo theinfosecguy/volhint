@@ -1,0 +1,377 @@
+use crate::{
+    Compose, Container, Mount, Report, actual_origins, actual_subpaths, limits,
+    normalize_bind_source, normalize_path, volume_name,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+#[derive(Clone)]
+pub(super) struct InheritedMount {
+    pub mount: Mount,
+    pub origin: &'static str,
+}
+
+pub(super) struct Reference<'a> {
+    source: &'a str,
+    external: bool,
+    read_only: bool,
+}
+
+impl<'a> Reference<'a> {
+    pub fn parse(value: &'a str, compose: bool) -> Result<Self, &'static str> {
+        let (external, value) = if compose {
+            value
+                .strip_prefix("container:")
+                .map_or((false, value), |source| (true, source))
+        } else {
+            (true, value)
+        };
+        let (source, read_only) = match value.split_once(':') {
+            Some((source, "ro")) => (source, true),
+            Some((source, "rw")) => (source, false),
+            Some(_) => return Err("Unsupported volumes_from access mode or reference."),
+            None => (value, false),
+        };
+        let source = if external {
+            source.strip_prefix('/').unwrap_or(source)
+        } else {
+            source
+        };
+        if source.is_empty()
+            || source.len() > 256
+            || !source
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+        {
+            return Err("Invalid volumes_from source identity.");
+        }
+        Ok(Self {
+            source,
+            external,
+            read_only,
+        })
+    }
+
+    pub fn canonical(&self) -> String {
+        format!(
+            "{}{}:{}",
+            if self.external { "container:" } else { "" },
+            self.source,
+            if self.read_only { "ro" } else { "rw" }
+        )
+    }
+}
+
+type Mounts = BTreeMap<String, InheritedMount>;
+type Resolution = Result<Rc<Mounts>, &'static str>;
+type Links = Vec<(usize, bool)>;
+
+#[derive(Default)]
+pub(super) struct Desired {
+    pub references: Vec<String>,
+    pub links: Links,
+    pub mounts: Mounts,
+}
+
+pub(super) struct Inheritance<'a> {
+    compose: &'a Compose,
+    by_service: &'a BTreeMap<&'a str, Vec<&'a Container>>,
+    service_by_container: BTreeMap<usize, &'a crate::Service>,
+    identities: BTreeMap<&'a str, Option<&'a Container>>,
+    cache: BTreeMap<usize, Resolution>,
+    visiting: BTreeSet<usize>,
+    pub used: BTreeSet<usize>,
+    remaining: usize,
+}
+
+pub(super) fn key(container: &Container) -> usize {
+    container as *const Container as usize
+}
+
+impl<'a> Inheritance<'a> {
+    pub fn new(
+        compose: &'a Compose,
+        containers: &'a [Container],
+        by_service: &'a BTreeMap<&'a str, Vec<&'a Container>>,
+    ) -> Self {
+        let mut identities: BTreeMap<&str, Option<&Container>> = BTreeMap::new();
+        for container in containers {
+            for identity in [
+                container.id.as_str(),
+                container.name.strip_prefix('/').unwrap_or(&container.name),
+            ] {
+                if identity.is_empty() {
+                    continue;
+                }
+                identities
+                    .entry(identity)
+                    .and_modify(|existing| {
+                        if existing.is_some_and(|previous| !std::ptr::eq(previous, container)) {
+                            *existing = None;
+                        }
+                    })
+                    .or_insert(Some(container));
+            }
+        }
+        let service_by_container = by_service
+            .iter()
+            .flat_map(|(name, containers)| {
+                containers
+                    .iter()
+                    .map(|container| (key(container), &compose.services[*name]))
+            })
+            .collect();
+        Self {
+            compose,
+            by_service,
+            service_by_container,
+            identities,
+            cache: BTreeMap::new(),
+            visiting: BTreeSet::new(),
+            used: BTreeSet::new(),
+            remaining: limits::MAX_FINDINGS,
+        }
+    }
+
+    fn step(&mut self, report: &mut Report) -> Result<(), &'static str> {
+        if report.limited || self.remaining == 0 {
+            report.limit();
+            return Err("Inheritance analysis resource limit reached.");
+        }
+        self.remaining -= 1;
+        Ok(())
+    }
+
+    fn source(&self, reference: &Reference<'_>) -> Result<&'a Container, &'static str> {
+        if reference.external {
+            self.identities.get(reference.source).copied().flatten().ok_or("A volumes_from container source is missing or ambiguous in supplied inspections.")
+        } else {
+            match self.by_service.get(reference.source).map(Vec::as_slice) {
+                Some([container]) => Ok(*container),
+                _ => Err("A volumes_from service source is missing or has ambiguous replicas."),
+            }
+        }
+    }
+
+    pub fn desired(
+        &mut self,
+        value: Option<&serde_json::Value>,
+        report: &mut Report,
+    ) -> Result<Desired, &'static str> {
+        let mut desired = Desired::default();
+        let values = match value {
+            None | Some(serde_json::Value::Null) => return Ok(desired),
+            Some(serde_json::Value::Array(values)) => values,
+            _ => return Err("volumes_from must be a list of source references."),
+        };
+        for value in values {
+            self.step(report)?;
+            let reference = Reference::parse(
+                value
+                    .as_str()
+                    .ok_or("volumes_from contains a non-string reference.")?,
+                true,
+            )?;
+            let source = self.source(&reference)?;
+            let resolved = self.resolve(source, report)?;
+            desired.links.push((key(source), reference.read_only));
+            desired.references.push(reference.canonical());
+            self.extend(&mut desired.mounts, &resolved, reference.read_only, report)?;
+        }
+        Ok(desired)
+    }
+
+    pub fn links(
+        &mut self,
+        container: &Container,
+        report: &mut Report,
+    ) -> Result<Vec<(usize, bool)>, &'static str> {
+        container
+            .host_config
+            .as_ref()
+            .and_then(|host| host.volumes_from.as_ref())
+            .ok_or("HostConfig.VolumesFrom evidence is missing.")?
+            .iter()
+            .map(|value| {
+                self.step(report)?;
+                let reference = Reference::parse(value, false)?;
+                Ok((key(self.source(&reference)?), reference.read_only))
+            })
+            .collect()
+    }
+
+    fn extend(
+        &mut self,
+        mounts: &mut Mounts,
+        source: &Mounts,
+        read_only: bool,
+        report: &mut Report,
+    ) -> Result<(), &'static str> {
+        for (target, inherited) in source {
+            self.step(report)?;
+            if !report.reserve(&(target, &inherited.mount, inherited.origin)) {
+                return Err("Inheritance evidence resource limit reached.");
+            }
+            let mut inherited = inherited.clone();
+            // Engine inheritance can restrict a source mount, but cannot make it writable.
+            inherited.mount.read_only |= read_only;
+            mounts.insert(target.clone(), inherited);
+        }
+        Ok(())
+    }
+
+    pub fn resolve(&mut self, container: &'a Container, report: &mut Report) -> Resolution {
+        self.used.insert(key(container));
+        if let Some(cached) = self.cache.get(&key(container)) {
+            return cached.clone();
+        }
+        if self.visiting.len() >= 128 || !self.visiting.insert(key(container)) {
+            return Err("Cyclic or excessively deep volumes_from inheritance.");
+        }
+        let resolved = self.resolve_inner(container, report).map(Rc::new);
+        self.visiting.remove(&key(container));
+        self.cache.insert(key(container), resolved.clone());
+        resolved
+    }
+
+    fn resolve_inner(
+        &mut self,
+        container: &'a Container,
+        report: &mut Report,
+    ) -> Result<Mounts, &'static str> {
+        self.step(report)?;
+        let mut inherited = BTreeMap::new();
+        for value in container
+            .host_config
+            .as_ref()
+            .and_then(|host| host.volumes_from.as_ref())
+            .into_iter()
+            .flatten()
+        {
+            self.step(report)?;
+            let reference = Reference::parse(value, false)?;
+            let source = self.source(&reference)?;
+            let source_mounts = self.resolve(source, report)?;
+            self.extend(&mut inherited, &source_mounts, reference.read_only, report)?;
+        }
+        let mut direct = BTreeMap::new();
+        for (target, origin) in actual_origins(container) {
+            let target = normalize_path(&target)?;
+            if origin == "volume_origin_unknown" {
+                return Err("An inherited source has conflicting direct mount origin evidence.");
+            }
+            direct.insert(target, origin);
+        }
+        let subpaths = actual_subpaths(container);
+        let mut named_sources = BTreeMap::new();
+        if let Some(service) = self.service_by_container.get(&key(container)).copied() {
+            for mount in &service.volumes {
+                self.step(report)?;
+                if mount.kind == "volume"
+                    && let Some(source) = mount
+                        .source
+                        .as_deref()
+                        .and_then(|source| volume_name(self.compose, source))
+                {
+                    named_sources.insert(normalize_path(&mount.target)?, source);
+                }
+            }
+        }
+        let anonymous_targets: BTreeSet<_> = container
+            .config
+            .as_ref()
+            .and_then(|config| config.volumes.as_ref())
+            .into_iter()
+            .flat_map(|volumes| volumes.keys())
+            .filter_map(|target| normalize_path(target).ok())
+            .collect();
+        let mut mounts = BTreeMap::new();
+        let actual = container
+            .mounts
+            .as_ref()
+            .ok_or("A volumes_from source is missing its Mounts evidence.")?;
+        for actual in actual {
+            self.step(report)?;
+            let target = normalize_path(&actual.destination)?;
+            let source = match actual.kind.as_str() {
+                "bind" => Some(normalize_bind_source(
+                    actual
+                        .source
+                        .as_deref()
+                        .ok_or("An inherited bind source is missing.")?,
+                )?),
+                "volume" => Some(
+                    actual
+                        .name
+                        .clone()
+                        .filter(|name| !name.is_empty())
+                        .ok_or("An inherited volume engine name is missing.")?,
+                ),
+                _ => return Err("A volumes_from source contains an unsupported mount type."),
+            };
+            let read_only = !actual
+                .rw
+                .ok_or("An inherited mount access mode is missing.")?;
+            let parent = inherited
+                .get(&target)
+                .filter(|_| !direct.contains_key(&target));
+            let subpath = match subpaths.get(&target) {
+                Some(Ok(path)) => (!path.is_empty()).then(|| path.clone()),
+                Some(Err(reason)) => return Err(reason),
+                None => parent.and_then(|inherited| inherited.mount.subpath().map(str::to_owned)),
+            };
+            if let Some(parent) = parent
+                && (parent.mount.kind != actual.kind
+                    || parent.mount.source != source
+                    || parent.mount.read_only != read_only
+                    || parent.mount.subpath() != subpath.as_deref())
+            {
+                return Err(
+                    "An inherited source mount conflicts with its source container evidence.",
+                );
+            }
+            let named = named_sources.get(&target) == source.as_ref();
+            let origin = if actual.kind == "bind" {
+                "bind"
+            } else if let Some(parent) = parent {
+                parent.origin
+            } else if named {
+                "named_volume"
+            } else {
+                direct
+                    .get(&target)
+                    .copied()
+                    .or_else(|| {
+                        (container.host_config.is_some() && anonymous_targets.contains(&target))
+                            .then_some("anonymous_volume")
+                    })
+                    .unwrap_or("volume_origin_unknown")
+            };
+            let mount = Mount {
+                kind: actual.kind.clone(),
+                resolved_source: if actual.kind == "volume" {
+                    source.clone()
+                } else {
+                    None
+                },
+                source,
+                target: target.clone(),
+                read_only,
+                volume: subpath.map(|subpath| crate::ComposeVolumeOptions {
+                    subpath: Some(subpath),
+                }),
+                declaration: None,
+            };
+            if !report.reserve(&mount) {
+                return Err("Inheritance evidence resource limit reached.");
+            }
+            if mounts
+                .insert(target, InheritedMount { mount, origin })
+                .is_some()
+            {
+                return Err("A volumes_from source has duplicate mount targets.");
+            }
+        }
+        Ok(mounts)
+    }
+}

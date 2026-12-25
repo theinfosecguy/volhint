@@ -30,6 +30,8 @@ struct ServiceContext {
     image: String,
     image_id: Option<String>,
     image_volumes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    volumes_from: Vec<String>,
     configured_mounts: Vec<ConfiguredMount>,
     observed_containers: Vec<ContainerContext>,
 }
@@ -484,6 +486,7 @@ impl ServiceContext {
             image: service.image.clone().ok_or("Image reference is missing.")?,
             image_id: service.image_id.clone(),
             image_volumes,
+            volumes_from: service.volumes_from.clone(),
             configured_mounts,
             observed_containers,
         })
@@ -512,6 +515,13 @@ impl ServiceContext {
 
     fn validate(&self, actual_mounts_requested: bool) -> Result<(), &'static str> {
         self.validate_identity(actual_mounts_requested)?;
+        for reference in &self.volumes_from {
+            if !crate::inheritance::Reference::parse(reference, true)
+                .is_ok_and(|parsed| parsed.canonical() == *reference)
+            {
+                return Err("Invalid baseline volumes_from reference.");
+            }
+        }
         unique_paths(
             self.configured_mounts
                 .iter()
