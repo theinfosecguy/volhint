@@ -2728,6 +2728,14 @@ fn baseline_json_caps_identical_warning_occurrences_and_ignores_saved_statuses()
     assert_eq!(duplicate.len(), 2);
     let mut reviewed = (*duplicate[0]).clone();
     let mut new = (*duplicate[1]).clone();
+    assert_eq!(
+        reviewed.as_object_mut().unwrap().remove("container"),
+        Some(json!("/project-a-db-1"))
+    );
+    assert_eq!(
+        new.as_object_mut().unwrap().remove("container"),
+        Some(json!("/project-a-db-2"))
+    );
     reviewed.as_object_mut().unwrap().remove("baseline_status");
     new.as_object_mut().unwrap().remove("baseline_status");
     assert_eq!(reviewed, new);
