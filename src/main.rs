@@ -1,4 +1,5 @@
 mod docker;
+mod guidance;
 mod input;
 
 use serde::Serialize;
@@ -276,6 +277,9 @@ fn display(report: &Report) -> String {
                 .unwrap_or_default(),
             finding.message.escape_debug()
         ));
+        if let Some(hint) = guidance::hint(finding) {
+            out.push_str(&format!("  Hint: {hint}\n"));
+        }
     }
     if report.findings.is_empty() {
         out.push_str("\nNo storage warning observed within this check's scope.\n");
