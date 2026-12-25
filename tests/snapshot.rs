@@ -95,7 +95,10 @@ fn finding_container_references_are_optional_and_checked_with_available_evidence
         .remove("container");
     let legacy: Report = serde_json::from_value(value.clone()).unwrap();
     assert!(legacy.findings[0].container.is_none());
-    assert_eq!(serde_json::to_value(legacy).unwrap(), value);
+    assert_eq!(
+        serde_json::to_value(legacy).unwrap(),
+        canonical(value.clone())
+    );
 
     value["complete"] = json!(false);
     value["services"][0]["containers"] = json!([]);
@@ -261,10 +264,7 @@ fn schema_three_metadata_and_observed_alias_are_validated() {
     value["daemon_id"] = json!("fixture-daemon");
     let report: Report = serde_json::from_value(value.clone()).unwrap();
     report.validate_snapshot().unwrap();
-    assert_eq!(
-        serde_json::to_value(report).unwrap(),
-        canonical(value.clone())
-    );
+    assert_eq!(serde_json::to_value(report).unwrap(), value);
     for (field, replacement) in [
         ("tool_version", Value::Null),
         ("tool_version", json!("")),

@@ -35,6 +35,7 @@ fn repeated_long_paths_are_bounded_before_the_finding_count_limit() {
     assert_eq!(report.exit_code(), 2);
     assert!(report.services.len() < 50);
     assert!(report.findings.len() < 50);
+    assert!(report.validate_snapshot().is_ok());
 }
 
 #[test]

@@ -269,10 +269,12 @@ fn configured_mount_text_shows_paths_modes_and_absent_sources_safely() {
 }
 
 #[test]
-fn normalized_image_volume_aliases_emit_one_warning_per_target() {
+fn normalized_image_volume_aliases_save_compare_and_baseline() {
     let dir = Temp::new();
     let compose = dir.0.join("compose.json");
     let images = dir.0.join("images.json");
+    let saved = dir.0.join("report.json");
+    let reviewed = dir.0.join("reviewed.json");
     fs::write(&compose, br#"{"services":{"app":{"image":"fixture:1"}}}"#).unwrap();
     for (volumes, targets) in [
         (json!({"/data":{}}), json!(["/data"])),
@@ -311,6 +313,32 @@ fn normalized_image_volume_aliases_emit_one_warning_per_target() {
         assert_eq!(report["complete"], true);
         assert_eq!(report["services"][0]["image_volumes"], targets);
         assert_eq!(report["findings"].as_array().unwrap().len(), warnings);
+        fs::write(&saved, output.stdout).unwrap();
+        let diff = command()
+            .arg("diff")
+            .arg(&saved)
+            .arg(&saved)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(diff.status.code(), Some(0));
+        assert!(diff.stderr.is_empty());
+        let comparison: Value = serde_json::from_slice(&diff.stdout).unwrap();
+        assert_eq!(comparison["complete"], true);
+        assert_eq!(comparison["changes"], json!([]));
+        let baseline = command().arg("baseline").arg(&saved).output().unwrap();
+        assert_eq!(baseline.status.code(), Some(0));
+        assert!(baseline.stderr.is_empty());
+        fs::write(&reviewed, baseline.stdout).unwrap();
+        let accepted = audit().arg("--baseline").arg(&reviewed).output().unwrap();
+        assert_eq!(accepted.status.code(), Some(0));
+        assert!(accepted.stderr.is_empty());
+        let report: Value = serde_json::from_slice(&accepted.stdout).unwrap();
+        assert_eq!(report["findings"].as_array().unwrap().len(), warnings);
+        assert_eq!(
+            report["baseline_summary"],
+            json!({"existing_warnings":warnings, "new_warnings":0, "stale_warnings":0})
+        );
     }
 }
 
