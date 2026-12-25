@@ -177,3 +177,105 @@ fn windows_drive_colon_in_host_binds_does_not_reclassify_another_volume() {
         );
     }
 }
+
+#[test]
+fn desktop_metadata_proves_rewritten_bind_declarations_without_aliasing_linux_sources() {
+    use volhint::{DaemonInfo, audit_with_daemon_info};
+    for kind in ["secret", "config", "bind"] {
+        let mut desired = json!({"name":"fixture","services":{"db":{"image":"fixture:1",
+            "volumes":[{"type":"volume","source":"data","target":"/data"},
+                {"type":"volume","target":"/warning"}]}},
+            "volumes":{"data":{"name":"engine-data"}}});
+        if kind == "bind" {
+            desired["services"]["db"]["volumes"]
+                .as_array_mut()
+                .unwrap()
+                .push(
+                    json!({"type":"bind","source":"/Users/fixture/entry","target":"/entry",
+                    "read_only":true,"bind":{"create_host_path":false}}),
+                );
+        } else {
+            let key = format!("{kind}s");
+            desired["services"]["db"][&key] = json!([{"source":"entry","target":"/entry"}]);
+            desired[&key] = json!({"entry":{"file":"/Users/fixture/entry"}});
+        }
+        let compose: Compose = serde_json::from_value(desired).unwrap();
+        let images: Vec<Image> = serde_json::from_value(json!([{"Id":"sha256:fixture",
+            "RepoTags":["fixture:1"],"Os":"linux","Config":{}}]))
+        .unwrap();
+        let actual = json!([{"Id":"db-id","Name":"/fixture-db-1","Image":"sha256:fixture",
+            "Config":{"Labels":{"com.docker.compose.project":"fixture","com.docker.compose.service":"db"}},
+            "HostConfig":{"Mounts":[{"Type":"volume","Source":"engine-data","Target":"/data"},
+                {"Type":"volume","Target":"/warning"},
+                {"Type":"bind","Source":"/host_mnt/Users/fixture/entry","Target":"/entry","ReadOnly":true}]},
+            "Mounts":[{"Type":"volume","Name":"engine-data","Destination":"/data","RW":true},
+                {"Type":"volume","Name":"warning-cache","Destination":"/warning","RW":true},
+                {"Type":"bind","Source":"/host_mnt/Users/fixture/entry","Destination":"/entry","RW":false}]}]);
+        let containers: Vec<Container> = serde_json::from_value(actual.clone()).unwrap();
+        let metadata: DaemonInfo =
+            serde_json::from_value(json!({"OperatingSystem":"Docker Desktop"})).unwrap();
+        let report = audit_with_daemon_info(&compose, &images, Some(&containers), Some(&metadata));
+        assert_eq!(report.exit_code(), 1, "{kind}");
+        assert_eq!(report.findings.len(), 1, "{kind}");
+        assert_eq!(report.findings[0].code, "CSA003");
+        assert_eq!(
+            report.services[0].containers[0].mounts[2].source.as_deref(),
+            Some("/Users/fixture/entry")
+        );
+        report.validate_snapshot().unwrap();
+        let mut exact = actual.clone();
+        exact[0]["HostConfig"]["Mounts"][2]["Source"] = json!("/Users/fixture/entry");
+        exact[0]["Mounts"][2]["Source"] = json!("/Users/fixture/entry");
+        let exact: Vec<Container> = serde_json::from_value(exact).unwrap();
+        let exact = audit(&compose, &images, Some(&exact));
+        assert_eq!(compare(&report, &exact).unwrap().exit_code(), 0);
+        assert_eq!(
+            Baseline::from_report(&report)
+                .unwrap()
+                .apply(&exact)
+                .unwrap()
+                .existing_warnings,
+            1
+        );
+        for os in [None, Some("Ubuntu 24.04"), Some("docker desktop")] {
+            let metadata = os.map(|os| {
+                serde_json::from_value::<DaemonInfo>(json!({"OperatingSystem":os})).unwrap()
+            });
+            let report =
+                audit_with_daemon_info(&compose, &images, Some(&containers), metadata.as_ref());
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|finding| finding.code == "CSA005"),
+                "{kind} {os:?}"
+            );
+        }
+        for change in ["source", "mode", "missing", "conflict"] {
+            let mut changed = actual.clone();
+            match change {
+                "source" => {
+                    changed[0]["Mounts"][2]["Source"] = json!("/host_mnt/Users/fixture/other")
+                }
+                "mode" => changed[0]["Mounts"][2]["RW"] = json!(true),
+                "missing" => {
+                    changed[0]["HostConfig"]["Mounts"]
+                        .as_array_mut()
+                        .unwrap()
+                        .remove(2);
+                }
+                "conflict" => changed[0]["HostConfig"]["Binds"] = json!(["/other:/entry:ro"]),
+                _ => unreachable!(),
+            }
+            let changed: Vec<Container> = serde_json::from_value(changed).unwrap();
+            let report = audit_with_daemon_info(&compose, &images, Some(&changed), Some(&metadata));
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|finding| finding.code == "CSA005"),
+                "{kind} {change}"
+            );
+        }
+    }
+}

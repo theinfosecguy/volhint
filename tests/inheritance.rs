@@ -525,7 +525,7 @@ fn missing_external_sources_and_ambiguous_service_replicas_stay_unknown() {
             )
         );
     }
-    assert_eq!(inspect(desired(), None).exit_code(), 2);
+    assert_eq!(inspect(desired(), None).exit_code(), 0);
     let mut actual = containers();
     let mut duplicate = actual[0].clone();
     duplicate["Id"] = json!("source-second");
@@ -684,5 +684,155 @@ fn declaration_changes_are_visible_to_diff_and_warning_baselines() {
             .unwrap()
             .validate_snapshot()
             .is_err()
+    );
+}
+
+#[test]
+fn preflight_derives_recursive_configured_intent_without_deployed_containers() {
+    for actual in [None, Some(json!([]))] {
+        let report = inspect(desired(), actual);
+        assert_eq!(
+            report.exit_code(),
+            0,
+            "{}",
+            serde_json::to_string(&report).unwrap()
+        );
+        report.validate_snapshot().unwrap();
+        assert_eq!(app(&report).volumes_from, ["source:rw"]);
+        let value = serde_json::to_value(app(&report)).unwrap();
+        assert_eq!(value["configured_mounts"][1]["source"], "engine-data");
+    }
+    let mut configured = desired();
+    configured["services"]["middle"] = json!({"image":"fixture:1","volumes_from":["source:ro"]});
+    configured["services"]["app"]["volumes_from"] = json!(["middle:rw"]);
+    let report = inspect(configured.clone(), None);
+    assert_eq!(report.exit_code(), 0);
+    let value = serde_json::to_value(app(&report)).unwrap();
+    assert!(
+        value["configured_mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|mount| mount["read_only"] == true)
+    );
+    configured["services"]["app"]["volumes"] =
+        json!([{"type":"bind","source":"/override","target":"/data"}]);
+    let report = inspect(configured, None);
+    assert_eq!(report.exit_code(), 0);
+    let value = serde_json::to_value(app(&report)).unwrap();
+    assert_eq!(
+        value["configured_mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|mount| mount["target"] == "/data")
+            .unwrap()["source"],
+        "/override"
+    );
+}
+
+#[test]
+fn preflight_inheritance_preserves_anonymous_warnings_and_unresolved_sources() {
+    let mut configured = desired();
+    configured["services"]["source"]["volumes"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    let report = inspect(configured, None);
+    assert_eq!(report.exit_code(), 1);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|finding| finding.code == "CSA003" && finding.service.as_deref() == Some("app"))
+    );
+    for change in ["missing", "external", "cycle", "image", "subpath"] {
+        let mut configured = desired();
+        match change {
+            "missing" => configured["services"]["app"]["volumes_from"] = json!(["missing"]),
+            "external" => {
+                configured["services"]["app"]["volumes_from"] = json!(["container:external"])
+            }
+            "cycle" => configured["services"]["source"]["volumes_from"] = json!(["app"]),
+            "image" => configured["services"]["source"]["image"] = json!("unavailable"),
+            "subpath" => {
+                configured["services"]["source"]["volumes"][0]["volume"] =
+                    json!({"subpath":"../escape"})
+            }
+            _ => unreachable!(),
+        }
+        let report = inspect(configured, None);
+        assert_eq!(report.exit_code(), 2, "{change}");
+        assert!(
+            report.findings.iter().any(
+                |finding| finding.code == "CSA007" && finding.service.as_deref() == Some("app")
+            ),
+            "{change}"
+        );
+        assert!(
+            !report.findings.iter().any(
+                |finding| finding.code == "CSA001" && finding.service.as_deref() == Some("app")
+            ),
+            "{change}"
+        );
+        report.validate_snapshot().unwrap();
+        assert!(Baseline::from_report(&report).is_err());
+    }
+}
+
+#[test]
+fn desktop_metadata_normalizes_prefixed_inherited_source_declarations() {
+    let mut configured = desired();
+    configured["services"]["source"]["volumes"][1]["source"] = json!("/Users/fixture/child");
+    let mut actual = containers();
+    actual[0]["HostConfig"]["Binds"] = json!(["/host_mnt/Users/fixture/child:/bind:rw"]);
+    for container in actual.as_array_mut().unwrap() {
+        container["Mounts"][1]["Source"] = json!("/host_mnt/Users/fixture/child");
+    }
+    let configured: Compose = serde_json::from_value(configured).unwrap();
+    let actual: Vec<Container> = serde_json::from_value(actual).unwrap();
+    let images: Vec<Image> = serde_json::from_value(
+        json!([{"Id":"sha256:fixture","RepoTags":["fixture:1"],"Config":{"Volumes":{"/data":{}}}}]),
+    )
+    .unwrap();
+    let metadata: volhint::DaemonInfo =
+        serde_json::from_value(json!({"OperatingSystem":"Docker Desktop"})).unwrap();
+    let report =
+        volhint::audit_with_daemon_info(&configured, &images, Some(&actual), Some(&metadata));
+    assert_eq!(
+        report.exit_code(),
+        0,
+        "{}",
+        serde_json::to_string(&report).unwrap()
+    );
+    assert_eq!(
+        app(&report).containers[0].mounts[1].source.as_deref(),
+        Some("/Users/fixture/child")
+    );
+}
+
+#[test]
+fn preflight_tmpfs_source_override_does_not_inherit_hidden_storage() {
+    let mut configured = desired();
+    configured["services"]["middle"] = json!({"image":"fixture:1",
+        "volumes_from":["source"],"tmpfs":["/data"]});
+    configured["services"]["app"]["volumes_from"] = json!(["middle"]);
+    let report = inspect(configured, None);
+    assert_eq!(report.exit_code(), 1);
+    report.validate_snapshot().unwrap();
+    let value = serde_json::to_value(app(&report)).unwrap();
+    assert_eq!(value["configured_mounts"].as_array().unwrap().len(), 1);
+    assert_eq!(value["configured_mounts"][0]["target"], "/bind");
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|finding| finding.code == "CSA001" && finding.service.as_deref() == Some("app"))
+    );
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|finding| finding.code == "CSA003" && finding.service.as_deref() == Some("app"))
     );
 }

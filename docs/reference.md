@@ -49,11 +49,16 @@ these read operations:
 docker compose [COMPOSE OPTIONS] config --format json
 docker context inspect --format '{{.Name}}' -- CONTEXT
 docker info --format '{{.ID}}'
+docker info --format '{"OperatingSystem":{{json .OperatingSystem}}}'
 docker compose [COMPOSE OPTIONS] config --images -- SERVICE
 docker image inspect -- IMAGE
 docker compose [COMPOSE OPTIONS] ps --all --quiet
 docker container inspect -- ID [...]
 ```
+
+Host operating-system metadata is queried only when inspected bind sources use
+`/host_mnt`, before the final daemon identity check. Only that formatted field is
+collected; full `docker info` output is never retained.
 
 Context metadata is checked only if Compose configuration fails with a nonempty
 `DOCKER_CONTEXT`. An invalid selected context receives context guidance before
@@ -89,6 +94,20 @@ docker container inspect my-container > containers.json
 volhint --compose resolved.json --images images.json \
   --containers containers.json --json
 ```
+
+For a Docker Desktop capture whose bind sources are rewritten in both
+`HostConfig` and `Mounts`, capture minimal metadata from the same daemon and pass
+it with `--daemon-info daemon.json`:
+
+```sh
+docker info --format '{"OperatingSystem":{{json .OperatingSystem}}}' > daemon.json
+volhint --compose resolved.json --images images.json \
+  --containers containers.json --daemon-info daemon.json --json
+```
+
+The metadata input is optional, uses the same bounded JSON reader, and is not
+included in the report. Only the exact `Docker Desktop` operating-system value
+establishes the additional rewrite proof. Unrelated Linux paths remain distinct.
 
 `--containers` is optional. Image and container inspections are JSON arrays;
 the Compose input must use resolved long mount syntax. Container association
@@ -222,13 +241,20 @@ and 2 means unknown or failed evidence. See the [lineage workflow](workflows.md#
   Docker Desktop's `/host_mnt` prefix for absolute macOS sources and Windows drive to
   `/run/desktop/mnt/host/<drive>` rewrites are recognized only when the inspected
   bind declaration or proved inheritance establishes the matching host source.
-  Reports retain that canonical host path. Other rewrites, missing declaration
-  evidence and symlink equivalence require manual review.
+  When both inspected sources use `/host_mnt`, minimal daemon metadata must also
+  establish Docker Desktop. Reports retain the canonical host path, so saved
+  comparisons and reviewed baselines use the same source identity. Other rewrites,
+  missing declaration evidence and symlink equivalence require manual review.
 - Only bind, volume, and tmpfs mounts are assessed. Named volume subpaths are
   compared using relative paths and inspected `HostConfig.Mounts.VolumeOptions`;
-  missing deployed options remain unknown. `volumes_from` uses supplied source
+  missing deployed options remain unknown. Rejected configured subpaths remain raw
+  evidence in incomplete saved reports and can be compared; they never establish
+  applied content or authorize a baseline. `volumes_from` uses supplied source
   container inspections and `HostConfig.VolumesFrom` links, including recursive
-  inheritance. Direct mounts override inherited targets; later inheritance
+  inheritance. Before deployment, with no containers supplied or an empty capture,
+  it derives inherited intent from resolved Compose mounts and available source
+  image declarations. This establishes configuration, not deployed storage.
+  Direct mounts override inherited targets; later inheritance
   sources override earlier ones. `ro` restricts access and `rw` preserves the
   source's access mode. Missing sources, ambiguous replicas, cycles and excessive
   depth remain unknown. External `container:` sources must be supplied in offline

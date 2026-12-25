@@ -572,7 +572,14 @@ fn malformed_inputs_and_arguments_exit_two_without_echoing_values() {
 
 #[test]
 fn file_options_require_a_path_before_the_next_option() {
-    for option in ["--compose", "--images", "--containers", "--docker", "-f"] {
+    for option in [
+        "--compose",
+        "--images",
+        "--containers",
+        "--daemon-info",
+        "--docker",
+        "-f",
+    ] {
         for next in [
             Some("--json"),
             Some("--help"),
@@ -591,6 +598,7 @@ fn file_options_require_a_path_before_the_next_option() {
             Some("--compose"),
             Some("--images"),
             Some("--containers"),
+            Some("--daemon-info"),
             Some("-f"),
             None,
         ] {
@@ -719,6 +727,7 @@ fn equals_options_preserve_validation_and_baseline_behavior() {
         "--compose",
         "--images",
         "--containers",
+        "--daemon-info",
         "--baseline",
         "--timeout",
         "--project-name",
@@ -3533,5 +3542,150 @@ fn orphan_argument_validation_is_private_and_does_not_collect() {
         assert_eq!(output.status.code(), Some(2));
         assert!(output.stdout.is_empty());
         assert!(!String::from_utf8_lossy(&output.stderr).contains("private-value-canary"));
+    }
+}
+
+#[test]
+fn offline_desktop_metadata_is_optional_bounded_and_redacted() {
+    let directory = Temp::new();
+    let containers = directory.0.join("containers.json");
+    let metadata = directory.0.join("daemon.json");
+    let mut actual: Value =
+        serde_json::from_slice(&fs::read(fixture("shadowed-containers.json")).unwrap()).unwrap();
+    actual[0]["HostConfig"]["Binds"] = json!(["/host_mnt/host/data:/data:rw"]);
+    actual[0]["Mounts"][0]["Source"] = json!("/host_mnt/host/data");
+    fs::write(&containers, serde_json::to_vec(&actual).unwrap()).unwrap();
+    for (os, expected_findings) in [("Docker Desktop", 1), ("Ubuntu 24.04", 2)] {
+        fs::write(
+            &metadata,
+            serde_json::to_vec(&json!({"OperatingSystem":os,"Ignored":"private-info"})).unwrap(),
+        )
+        .unwrap();
+        let output = command()
+            .arg("--compose")
+            .arg(fixture("shadowed-compose.json"))
+            .arg("--images")
+            .arg(fixture("images.json"))
+            .arg("--containers")
+            .arg(&containers)
+            .arg(format!("--daemon-info={}", metadata.display()))
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stderr.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("private-info"));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            report["findings"].as_array().unwrap().len(),
+            expected_findings
+        );
+        assert!(report["daemon_id"].is_null());
+    }
+    fs::write(
+        &metadata,
+        br#"{"OperatingSystem":{"private-info":"secret"}}"#,
+    )
+    .unwrap();
+    let output = offline()
+        .arg("--daemon-info")
+        .arg(&metadata)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("private-info"));
+    let output = command()
+        .arg("--live")
+        .arg("--daemon-info")
+        .arg(&metadata)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("Live mode does not accept offline JSON inputs")
+    );
+    let output = offline()
+        .arg("--daemon-info")
+        .arg(&metadata)
+        .arg("--daemon-info")
+        .arg(&metadata)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("can only be supplied once"));
+}
+
+#[cfg(unix)]
+#[test]
+fn live_desktop_metadata_query_is_minimal_and_precedes_daemon_recheck() {
+    let script = r#"#!/usr/bin/python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+with open(os.environ['AUDIT_TEST_LOG'], 'a') as log:
+    log.write(json.dumps(args) + '\n')
+if args[:2] == ['compose', '-f']:
+    if args[3] == 'config':
+        print(pathlib.Path(os.environ['AUDIT_TEST_COMPOSE']).read_text())
+    elif args[3] == 'ps':
+        print('aaaaaaaaaaaa')
+    else:
+        sys.exit(99)
+elif args == ['info', '--format', '{{.ID}}']:
+    print('fixture-daemon')
+elif args == ['info', '--format', '{"OperatingSystem":{{json .OperatingSystem}}}']:
+    if os.environ['AUDIT_TEST_OS'] == 'failure':
+        print('private-daemon-error', file=sys.stderr)
+        sys.exit(9)
+    print(json.dumps({'OperatingSystem': os.environ['AUDIT_TEST_OS']}))
+elif args[:2] == ['image', 'inspect']:
+    print(pathlib.Path(os.environ['AUDIT_TEST_IMAGES']).read_text())
+elif args[:2] == ['container', 'inspect']:
+    actual = json.loads(pathlib.Path(os.environ['AUDIT_TEST_CONTAINERS']).read_text())
+    actual[0]['HostConfig']['Binds'] = ['/host_mnt/host/data:/data:rw']
+    actual[0]['Mounts'][0]['Source'] = '/host_mnt/host/data'
+    print(json.dumps(actual))
+else:
+    sys.exit(99)
+"#;
+    for (os, expected_findings) in [("Docker Desktop", 1), ("Ubuntu 24.04", 2), ("failure", 0)] {
+        let (output, log) = fake_docker(script, |command, compose| {
+            command
+                .env("AUDIT_TEST_OS", os)
+                .args(["--live", "-f"])
+                .arg(compose)
+                .arg("--json")
+                .output()
+                .unwrap()
+        });
+        let calls: Vec<Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            calls[5],
+            json!([
+                "info",
+                "--format",
+                r#"{"OperatingSystem":{{json .OperatingSystem}}}"#
+            ])
+        );
+        if os == "failure" {
+            assert_eq!(output.status.code(), Some(2));
+            assert!(output.stdout.is_empty());
+            assert!(!String::from_utf8_lossy(&output.stderr).contains("private-daemon-error"));
+            assert_eq!(calls.len(), 6);
+        } else {
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stderr.is_empty());
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(
+                report["findings"].as_array().unwrap().len(),
+                expected_findings
+            );
+            assert_eq!(calls.len(), 7);
+            assert_eq!(calls[6], json!(["info", "--format", "{{.ID}}"]));
+        }
     }
 }

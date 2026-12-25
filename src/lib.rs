@@ -176,6 +176,18 @@ struct ImageConfig {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
+pub struct DaemonInfo {
+    operating_system: String,
+}
+
+impl DaemonInfo {
+    fn desktop(&self) -> bool {
+        self.operating_system == "Docker Desktop"
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
 pub struct Container {
     id: String,
     name: String,
@@ -183,6 +195,18 @@ pub struct Container {
     config: Option<ContainerConfig>,
     host_config: Option<HostConfig>,
     mounts: Option<Vec<ActualMount>>,
+}
+
+impl Container {
+    pub fn has_desktop_bind_candidate(&self) -> bool {
+        self.mounts.iter().flatten().any(|mount| {
+            mount.kind == "bind"
+                && mount
+                    .source
+                    .as_deref()
+                    .is_some_and(|source| source == "/host_mnt" || source.starts_with("/host_mnt/"))
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -590,11 +614,19 @@ fn actual_bind_sources(container: &Container) -> BTreeMap<String, Option<&str>> 
 fn normalize_actual_bind_source(
     path: &str,
     declared: Option<&str>,
+    desktop: bool,
 ) -> Result<String, &'static str> {
     let observed = normalize_bind_source(path)?;
-    let Some(declared) = declared.and_then(|source| normalize_bind_source(source).ok()) else {
+    let Some(mut declared) = declared.and_then(|source| normalize_bind_source(source).ok()) else {
         return Ok(observed);
     };
+    if desktop && declared == observed {
+        if let Some(host) = declared.strip_prefix("/host_mnt/") {
+            declared = format!("/{host}");
+        } else if declared == "/host_mnt" {
+            declared = "/".to_owned();
+        }
+    }
     let mac_alias = declared.starts_with('/')
         && observed
             .strip_prefix("/host_mnt")
@@ -722,6 +754,35 @@ fn image_indexes(images: &[Image]) -> ImageIndexes<'_> {
         }
     }
     (image_ids, image_hex_ids, image_names)
+}
+
+fn service_image<'a>(
+    service: &Service,
+    images: &'a [Image],
+    (image_ids, image_hex_ids, image_names): &ImageIndexes<'_>,
+) -> Option<&'a Image> {
+    service.image.as_deref().and_then(|reference| {
+        if let Some(hex) = image_id_hex(reference) {
+            let index = if hex.len() == 64 {
+                image_hex_ids.get(hex).copied()
+            } else if let Some(index) = image_names.get(&image_key(reference)) {
+                Some(*index)
+            } else {
+                let mut matches = image_hex_ids
+                    .range(hex..)
+                    .take_while(|(id, _)| id.starts_with(hex));
+                let (_, index) = matches.next()?;
+                matches.next().is_none().then_some(*index)
+            };
+            return index.map(|index| &images[index]);
+        }
+        image_ids
+            .get(reference)
+            .into_iter()
+            .chain(image_names.get(&image_key(reference)))
+            .min()
+            .map(|&index| &images[index])
+    })
 }
 
 fn associate_containers<'a>(
@@ -984,19 +1045,35 @@ fn configured_mounts(
     )
 }
 
-pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container]>) -> Report {
-    let mut report = Report {
+fn new_report(project_name: Option<&str>, actual_mounts_requested: bool) -> Report {
+    Report {
         schema_version: 4,
         tool_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-        project_name: compose.name.clone().filter(|name| !name.is_empty()),
+        project_name: project_name
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned),
         daemon_id: None,
         complete: true,
-        actual_mounts_requested: containers.is_some(),
+        actual_mounts_requested,
         services: Vec::new(),
         findings: Vec::new(),
         used_bytes: 0,
         limited: false,
-    };
+    }
+}
+
+pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container]>) -> Report {
+    audit_with_daemon_info(compose, images, containers, None)
+}
+
+pub fn audit_with_daemon_info(
+    compose: &Compose,
+    images: &[Image],
+    containers: Option<&[Container]>,
+    daemon_info: Option<&DaemonInfo>,
+) -> Report {
+    let desktop = daemon_info.is_some_and(DaemonInfo::desktop);
+    let mut report = new_report(compose.name.as_deref(), containers.is_some());
     if compose.services.is_empty() {
         report.finding(
             "CSA006",
@@ -1007,10 +1084,20 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
             "No services to inspect.",
         );
     }
-    let (image_ids, image_hex_ids, image_names) = image_indexes(images);
+    let indexes = image_indexes(images);
+    let service_images: BTreeMap<_, _> = compose
+        .services
+        .iter()
+        .map(|(name, service)| (name.as_str(), service_image(service, images, &indexes)))
+        .collect();
     let (by_service, unassociated) = associate_containers(compose, containers, &report);
-    let mut inheritance =
-        inheritance::Inheritance::new(compose, containers.unwrap_or_default(), &by_service);
+    let mut inheritance = inheritance::Inheritance::new(
+        compose,
+        containers.unwrap_or_default(),
+        &by_service,
+        &service_images,
+        desktop,
+    );
     for (name, service) in &compose.services {
         if !report.reserve(&(name, &service.image)) {
             break;
@@ -1046,28 +1133,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
             .iter()
             .map(|mount| (mount.target.as_str(), mount))
             .collect();
-        let image = service.image.as_deref().and_then(|reference| {
-            if let Some(hex) = image_id_hex(reference) {
-                let index = if hex.len() == 64 {
-                    image_hex_ids.get(hex).copied()
-                } else if let Some(index) = image_names.get(&image_key(reference)) {
-                    Some(*index)
-                } else {
-                    let mut matches = image_hex_ids
-                        .range(hex..)
-                        .take_while(|(id, _)| id.starts_with(hex));
-                    let (_, index) = matches.next()?;
-                    matches.next().is_none().then_some(*index)
-                };
-                return index.map(|index| &images[index]);
-            }
-            image_ids
-                .get(reference)
-                .into_iter()
-                .chain(image_names.get(&image_key(reference)))
-                .min()
-                .map(|&index| &images[index])
-        });
+        let image = service_images[name.as_str()];
         let image_volumes = match image {
             Some(image) if image.os.as_deref().is_some_and(|os| os != "linux") => {
                 report.finding(
@@ -1494,7 +1560,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                     source: if actual.kind == "volume" {
                         actual.name.clone()
                     } else if actual.kind == "bind" {
-                        match actual.source.as_deref().map(|source| normalize_actual_bind_source(source, bind_source(&target))) {
+                        match actual.source.as_deref().map(|source| normalize_actual_bind_source(source, bind_source(&target), desktop)) {
                             Some(Ok(source)) => Some(source),
                             _ => {
                                 report.finding("CSA007", "unknown", Some(name), Some(container_name), Some(&actual.destination),
@@ -1539,7 +1605,8 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 let mut mismatch = actual.kind != configured.kind;
                 if configured.kind == "bind" {
                     mismatch |= actual.source.as_deref().and_then(|p| {
-                        normalize_actual_bind_source(p, bind_source(&configured.target)).ok()
+                        normalize_actual_bind_source(p, bind_source(&configured.target), desktop)
+                            .ok()
                     }) != configured.source;
                 } else if configured.kind == "volume"
                     && actual.kind == "volume"
@@ -1555,7 +1622,16 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                         report.finding("CSA006", "unknown", Some(name), Some(container_name), Some(&configured.target), "Named volume's engine name could not be resolved from the Compose volume declarations and project name.");
                     }
                 }
-                if configured.kind == "volume" && actual.kind == "volume" {
+                if configured.kind == "volume"
+                    && actual.kind == "volume"
+                    && configured.subpath().is_none_or(|path| {
+                        normalize_subpath(path).is_ok()
+                            && configured
+                                .source
+                                .as_ref()
+                                .is_some_and(|source| !source.is_empty())
+                    })
+                {
                     match subpaths.get(&configured.target) {
                         Some(Ok(path)) => mismatch |= path != configured.subpath().unwrap_or(""),
                         None if configured.subpath().is_some() => report.finding("CSA006", "unknown", Some(name), Some(container_name), Some(&configured.target), "Observed volume subpath options are missing; the selected content could not be compared."),

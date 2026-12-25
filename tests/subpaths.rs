@@ -156,6 +156,46 @@ fn unsafe_or_ambiguous_subpaths_are_unknown_and_rejected_when_saved() {
 }
 
 #[test]
+fn rejected_configured_subpaths_remain_comparable_without_authorizing_baselines() {
+    for path in ["./a", "../x", "/absolute", "tree\\child"] {
+        let report = inspect(desired(path), None);
+        assert!(!report.complete);
+        report.validate_snapshot().unwrap();
+        assert_eq!(report.services[0].configured_mounts.len(), 2);
+        let saved: Report = serde_json::from_value(serde_json::to_value(&report).unwrap()).unwrap();
+        let comparison = compare(&report, &saved).unwrap();
+        assert_eq!(comparison.exit_code(), 2);
+        assert!(comparison.changes.is_empty());
+        assert!(Baseline::from_report(&saved).is_err());
+        let comparison = compare(&saved, &inspect(desired("valid"), None)).unwrap();
+        assert_eq!(comparison.exit_code(), 2);
+        assert_eq!(
+            comparison.changes[0].before.as_ref().unwrap()["subpath"],
+            path
+        );
+        let deployed = inspect(desired(path), Some(container(json!({"Subpath":""}))));
+        assert!(!deployed.complete);
+        deployed.validate_snapshot().unwrap();
+        assert!(
+            !deployed
+                .findings
+                .iter()
+                .any(|finding| finding.code == "CSA005")
+        );
+        assert!(
+            deployed.services[0].containers[0].mounts[0]
+                .subpath
+                .as_deref()
+                == Some("")
+        );
+        let mut unmarked = serde_json::to_value(&saved).unwrap();
+        unmarked["findings"] = json!([]);
+        let unmarked: Report = serde_json::from_value(unmarked).unwrap();
+        assert!(unmarked.validate_snapshot().is_err());
+    }
+}
+
+#[test]
 fn unrelated_subpath_changes_remain_in_diff_without_reopening_warning() {
     let mut configured = desired("one");
     configured["services"]["app"]["volumes"]

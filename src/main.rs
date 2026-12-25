@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use volhint::baseline::{Baseline, BaselineSummary};
 use volhint::compare::{Comparison, compare};
-use volhint::{Compose, Container, Image, Report, audit};
+use volhint::{Compose, Container, DaemonInfo, Image, Report, audit_with_daemon_info};
 
 static STDIN_READ: AtomicBool = AtomicBool::new(false);
 
@@ -29,7 +29,7 @@ const HELP: &str = concat!(
 Read-only checks of image-declared volumes, resolved Compose mounts and optional deployed mounts.
 
 Offline:
-  volhint --compose resolved.json --images images.json [--containers containers.json] [--json]
+  volhint --compose resolved.json --images images.json [--containers containers.json] [--daemon-info daemon.json] [--json]
 Live (local images only, never pulls or starts containers):
   volhint --live [-f compose.yaml] [-f override.yaml] [COMPOSE OPTIONS] [--docker PATH] [--timeout SECONDS] [--json]
   Compose options: -p/--project-name NAME, --profile NAME, --env-file FILE, --project-directory DIR
@@ -59,6 +59,7 @@ struct Args {
     compose: Option<PathBuf>,
     images: Option<PathBuf>,
     containers: Option<PathBuf>,
+    daemon_info: Option<PathBuf>,
     baseline: Option<PathBuf>,
     docker: Option<PathBuf>,
     files: Vec<PathBuf>,
@@ -101,6 +102,7 @@ fn is_option(value: &OsStr) -> bool {
                 | "--compose"
                 | "--images"
                 | "--containers"
+                | "--daemon-info"
                 | "--baseline"
                 | "--docker"
                 | "-f"
@@ -148,8 +150,8 @@ fn arguments() -> Result<Option<Args>, String> {
                 }
             }
             Some(
-                option @ ("--compose" | "--images" | "--containers" | "--baseline" | "--docker"
-                | "-f"),
+                option @ ("--compose" | "--images" | "--containers" | "--daemon-info"
+                | "--baseline" | "--docker" | "-f"),
             ) => {
                 let path = attached
                     .map(OsStr::to_os_string)
@@ -170,6 +172,11 @@ fn arguments() -> Result<Option<Args>, String> {
                     "--containers" => {
                         if args.containers.replace(path.into()).is_some() {
                             return Err("--containers can only be supplied once.".into());
+                        }
+                    }
+                    "--daemon-info" => {
+                        if args.daemon_info.replace(path.into()).is_some() {
+                            return Err("--daemon-info can only be supplied once.".into());
                         }
                     }
                     "--baseline" => {
@@ -220,7 +227,11 @@ fn arguments() -> Result<Option<Args>, String> {
         }
     }
     if args.live {
-        if args.compose.is_some() || args.images.is_some() || args.containers.is_some() {
+        if args.compose.is_some()
+            || args.images.is_some()
+            || args.containers.is_some()
+            || args.daemon_info.is_some()
+        {
             return Err("Live mode does not accept offline JSON inputs.".into());
         }
     } else if args.compose.is_none()
@@ -484,8 +495,25 @@ fn live(args: &Args) -> Result<Report, String> {
             "container inspection",
         )?
     };
+    let daemon_info = if containers.iter().any(Container::has_desktop_bind_candidate) {
+        Some(parse::<DaemonInfo>(
+            &docker.checked(
+                &[
+                    "info",
+                    "--format",
+                    r#"{"OperatingSystem":{{json .OperatingSystem}}}"#,
+                ]
+                .map(str::to_owned),
+                "Docker host operating system",
+            )?,
+            "daemon information",
+        )?)
+    } else {
+        None
+    };
     check_daemon(&docker, &daemon_id)?;
-    let mut report = audit(&compose, &images, Some(&containers));
+    let mut report =
+        audit_with_daemon_info(&compose, &images, Some(&containers), daemon_info.as_ref());
     report.daemon_id = Some(daemon_id);
     docker.check("storage analysis")?;
     Ok(report)
@@ -900,7 +928,17 @@ fn run() -> Result<i32, String> {
             .as_ref()
             .map(|p| read(p, "container inspection", timeout))
             .transpose()?;
-        audit(&compose, &images, containers.as_deref())
+        let daemon_info: Option<DaemonInfo> = args
+            .daemon_info
+            .as_ref()
+            .map(|path| read(path, "daemon information", timeout))
+            .transpose()?;
+        audit_with_daemon_info(
+            &compose,
+            &images,
+            containers.as_deref(),
+            daemon_info.as_ref(),
+        )
     };
     let assessment = args
         .baseline

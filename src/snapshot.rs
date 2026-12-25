@@ -47,6 +47,16 @@ impl Report {
                 return Err("Snapshot contains an invalid Docker daemon identity.".to_owned());
             }
         }
+        let rejected_subpaths: BTreeSet<_> = self
+            .findings
+            .iter()
+            .filter(|finding| {
+                finding.code == "CSA007"
+                    && finding.level == "unknown"
+                    && finding.container.is_none()
+            })
+            .filter_map(|finding| Some((finding.service.as_deref()?, finding.target.as_deref()?)))
+            .collect();
         let mut services = BTreeSet::new();
         let mut containers = BTreeSet::new();
         let mut container_references = BTreeSet::new();
@@ -92,7 +102,10 @@ impl Report {
                         || path.is_empty()
                         || !crate::normalize_subpath(path)
                             .is_ok_and(|normalized| normalized == path)
-                }) {
+                }) && (self.complete
+                    || !rejected_subpaths
+                        .contains(&(service.service.as_str(), mount.target.as_str())))
+                {
                     return Err(
                         "Snapshot contains invalid configured volume subpath evidence.".to_owned(),
                     );

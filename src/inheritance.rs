@@ -75,6 +75,11 @@ pub(super) struct Desired {
 
 pub(super) struct Inheritance<'a> {
     compose: &'a Compose,
+    service_images: &'a BTreeMap<&'a str, Option<&'a crate::Image>>,
+    configured_only: bool,
+    configured_cache: BTreeMap<&'a str, Resolution>,
+    configured_visiting: BTreeSet<&'a str>,
+    desktop: bool,
     by_service: &'a BTreeMap<&'a str, Vec<&'a Container>>,
     service_by_container: BTreeMap<usize, &'a crate::Service>,
     identities: BTreeMap<&'a str, Option<&'a Container>>,
@@ -93,6 +98,8 @@ impl<'a> Inheritance<'a> {
         compose: &'a Compose,
         containers: &'a [Container],
         by_service: &'a BTreeMap<&'a str, Vec<&'a Container>>,
+        service_images: &'a BTreeMap<&'a str, Option<&'a crate::Image>>,
+        desktop: bool,
     ) -> Self {
         let mut identities: BTreeMap<&str, Option<&Container>> = BTreeMap::new();
         for container in containers {
@@ -123,6 +130,11 @@ impl<'a> Inheritance<'a> {
             .collect();
         Self {
             compose,
+            service_images,
+            configured_only: containers.is_empty(),
+            configured_cache: BTreeMap::new(),
+            configured_visiting: BTreeSet::new(),
+            desktop,
             by_service,
             service_by_container,
             identities,
@@ -172,13 +184,113 @@ impl<'a> Inheritance<'a> {
                     .ok_or("volumes_from contains a non-string reference.")?,
                 true,
             )?;
-            let source = self.source(&reference)?;
-            let resolved = self.resolve(source, report)?;
-            desired.links.push((key(source), reference.read_only));
+            let resolved = if self.configured_only && !reference.external {
+                self.resolve_configured(reference.source, report)?
+            } else {
+                let source = self.source(&reference)?;
+                desired.links.push((key(source), reference.read_only));
+                self.resolve(source, report)?
+            };
             desired.references.push(reference.canonical());
             self.extend(&mut desired.mounts, &resolved, reference.read_only, report)?;
         }
         Ok(desired)
+    }
+
+    fn resolve_configured(&mut self, name: &str, report: &mut Report) -> Resolution {
+        self.step(report)?;
+        let (name, service) = self
+            .compose
+            .services
+            .get_key_value(name)
+            .ok_or("A volumes_from service source is absent from Compose.")?;
+        if let Some(cached) = self.configured_cache.get(name.as_str()) {
+            return cached.clone();
+        }
+        if self.configured_visiting.len() >= 128 || !self.configured_visiting.insert(name.as_str())
+        {
+            return Err("Cyclic or excessively deep volumes_from inheritance.");
+        }
+        let resolved = self
+            .resolve_configured_inner(name, service, report)
+            .map(Rc::new);
+        self.configured_visiting.remove(name.as_str());
+        self.configured_cache
+            .insert(name.as_str(), resolved.clone());
+        resolved
+    }
+
+    fn resolve_configured_inner(
+        &mut self,
+        name: &str,
+        service: &crate::Service,
+        report: &mut Report,
+    ) -> Result<Mounts, &'static str> {
+        let mut mounts = self.desired(service.volumes_from.as_ref(), report)?.mounts;
+        let mut proof = crate::new_report(None, false);
+        let (direct, _, direct_targets, _) =
+            crate::configured_mounts(self.compose, name, service, &mut proof);
+        if !proof.complete {
+            return Err("A volumes_from source has unsupported configured mount evidence.");
+        }
+        for mut mount in direct {
+            self.step(report)?;
+            if mount.kind == "tmpfs" {
+                mounts.remove(&mount.target);
+                continue;
+            }
+            let origin = if mount.kind == "bind" {
+                "bind"
+            } else if mount.source.as_ref().is_none_or(|source| source.is_empty()) {
+                "anonymous_volume"
+            } else {
+                mount.source =
+                    Some(mount.resolved_source.clone().ok_or(
+                        "A volumes_from source volume engine name could not be resolved.",
+                    )?);
+                "named_volume"
+            };
+            mount.declaration = None;
+            if !report.reserve(&mount) {
+                return Err("Inheritance evidence resource limit reached.");
+            }
+            mounts.insert(mount.target.clone(), InheritedMount { mount, origin });
+        }
+        let image = self
+            .service_images
+            .get(name)
+            .copied()
+            .flatten()
+            .filter(|image| image.os.as_deref().is_none_or(|os| os == "linux"))
+            .and_then(|image| image.config.as_ref())
+            .ok_or("A volumes_from source is missing supported image volume declarations.")?;
+        for target in image.volumes.iter().flat_map(|volumes| volumes.keys()) {
+            self.step(report)?;
+            let target = normalize_path(target)?;
+            if mounts.contains_key(&target) || direct_targets.contains(&target) {
+                continue;
+            }
+            let mount = Mount {
+                kind: "volume".to_owned(),
+                source: None,
+                target: target.clone(),
+                read_only: Some(false),
+                resolved_source: None,
+                declaration: None,
+                volume: None,
+            };
+            if !report.reserve(&mount) {
+                return Err("Inheritance evidence resource limit reached.");
+            }
+            mounts.insert(
+                target,
+                InheritedMount {
+                    mount,
+                    origin: "anonymous_volume",
+                },
+            );
+        }
+        Ok(mounts)
     }
 
     pub fn links(
@@ -306,6 +418,7 @@ impl<'a> Inheritance<'a> {
                     bind_sources.get(&target).copied().unwrap_or_else(|| {
                         parent.and_then(|parent| parent.mount.source.as_deref())
                     }),
+                    self.desktop,
                 )?),
                 "volume" => Some(
                     actual
