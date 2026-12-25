@@ -457,7 +457,6 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                     .split_once(':')
                     .is_some_and(|(_, options)| tmpfs_read_only(options)),
                 volume: None,
-                resolved_source: None,
             }
         }));
         let mut seen = BTreeSet::new();
@@ -577,7 +576,13 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
             }
         };
         // Charge shared image declarations before expanding them for every service.
-        if !report.reserve(&(name, &service.image, &image_volumes, &mounts)) {
+        if !report.reserve(&(
+            name,
+            &service.image,
+            image.and_then(|image| image.id.as_deref()),
+            &image_volumes,
+            &mounts,
+        )) {
             report.services.push(ServiceReport {
                 service: name.clone(),
                 image: service.image.clone(),
