@@ -123,3 +123,74 @@ impl Docker {
         }
     }
 }
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::SystemTime;
+
+    struct Temp(PathBuf);
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn literal(value: &str) -> String {
+        format!("'{}'", value.replace('\'', "''"))
+    }
+
+    #[test]
+    fn job_timeout_stops_ready_descendants_including_an_exited_parent() {
+        let directory = Temp(std::env::temp_dir().join(format!(
+            "volhint-job-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()
+        )));
+        fs::create_dir(&directory.0).unwrap();
+        for (index, timeout) in [(0, false), (1, true), (2, true)] {
+            let ready = directory.0.join(format!("ready-{index}"));
+            let late = directory.0.join(format!("late-{index}"));
+            let child_script = format!(
+                "$ErrorActionPreference='Stop'; Set-Content -LiteralPath {} -Value ready; Start-Sleep -Seconds {}; Set-Content -LiteralPath {} -Value survived",
+                literal(ready.to_str().unwrap()),
+                if timeout { 5 } else { 1 },
+                literal(late.to_str().unwrap())
+            );
+            let arguments = literal(&format!(
+                "-NoProfile -NonInteractive -Command \"{child_script}\""
+            ));
+            let script = format!(
+                "$ErrorActionPreference='Stop'; $child=Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList {arguments} -NoNewWindow -PassThru; {}",
+                if index == 2 {
+                    "exit 0"
+                } else {
+                    "$child.WaitForExit()"
+                }
+            );
+            let docker = Docker {
+                executable: "powershell.exe".into(),
+                deadline: Instant::now() + Duration::from_secs(if timeout { 3 } else { 15 }),
+            };
+            let result = docker.output(
+                &["-NoProfile", "-NonInteractive", "-Command", &script],
+                "owned cleanup fixture",
+            );
+            assert!(
+                ready.is_file(),
+                "the owned child must start before cleanup can be assessed"
+            );
+            if timeout {
+                assert!(result.unwrap_err().contains("timed out"));
+                // Helpers end after five seconds even if job cleanup regresses.
+                thread::sleep(Duration::from_millis(5200));
+                assert!(!late.exists(), "a timed-out job descendant remained alive");
+            } else {
+                assert!(result.unwrap().0.success());
+                assert_eq!(fs::read_to_string(late).unwrap().trim(), "survived");
+            }
+        }
+    }
+}

@@ -2592,3 +2592,42 @@ else:
         assert!(!error.contains("private-canary"));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn timeout_stops_a_ready_descendant_from_writing_after_return() {
+    for (ending, timeout) in [("wait", 5), ("wait", 1), ("exit 0", 1)] {
+        let script = format!(
+            "#!/bin/sh\n(printf ready > \"$AUDIT_TEST_READY\"; sleep 2; printf survived > \"$AUDIT_TEST_LATE\") &\n{ending}\n"
+        );
+        fake_docker(&script, |command, compose| {
+            let ready = compose.with_file_name("child-ready");
+            let late = compose.with_file_name("child-late");
+            let output = command
+                .env("AUDIT_TEST_READY", &ready)
+                .env("AUDIT_TEST_LATE", &late)
+                .args(["--live", "-f"])
+                .arg(compose)
+                .args(["--timeout", &timeout.to_string()])
+                .output()
+                .unwrap();
+            assert!(
+                ready.is_file(),
+                "the owned child must start before cleanup can be assessed"
+            );
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(2));
+            assert!(output.stdout.is_empty());
+            if timeout == 1 {
+                assert!(error.contains("timed out"), "{error}");
+                // The child is bounded even if process-group cleanup regresses.
+                std::thread::sleep(Duration::from_millis(2200));
+                assert!(!late.exists(), "a timed-out descendant remained alive");
+            } else {
+                assert!(!error.contains("timed out"), "{error}");
+                assert_eq!(fs::read_to_string(late).unwrap(), "survived");
+            }
+            output
+        });
+    }
+}
