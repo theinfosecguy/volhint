@@ -2099,7 +2099,7 @@ fn named_pipe_inputs_accept_a_delayed_writer_and_bound_an_empty_writer() {
                 .unwrap()
                 .success()
         );
-        let process = TestProcess::spawn(
+        let mut process = TestProcess::spawn(
             command()
                 .arg("--compose")
                 .arg(&fifo)

@@ -311,6 +311,9 @@ impl io::Read for PipeReader {
             return Ok(0);
         }
         loop {
+            if docker::interrupted() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             match io::Read::read(&mut self.file, buffer) {
                 Ok(0) if !self.received_data => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
