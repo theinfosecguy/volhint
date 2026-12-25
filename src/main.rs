@@ -194,10 +194,10 @@ fn arguments() -> Result<Option<Args>, String> {
                     "--project-directory" => Some(&mut project_directory),
                     _ => None,
                 };
-                if let Some(seen) = seen {
-                    if std::mem::replace(seen, true) {
-                        return Err(format!("{option} can only be supplied once."));
-                    }
+                if let Some(seen) = seen
+                    && std::mem::replace(seen, true)
+                {
+                    return Err(format!("{option} can only be supplied once."));
                 }
                 if attached.is_some() {
                     args.compose_options.push(arg.clone());
