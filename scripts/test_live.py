@@ -165,6 +165,7 @@ class Experiment:
         self.work = self.art / 'work'
         self.work.mkdir(mode=0o700)
         self.audit = audit.resolve(strict=True)
+        self.audit_env = dict(os.environ)
         self.volumes = set()
         self.image_id = None
         self.image_allowed = False
@@ -213,6 +214,7 @@ class Experiment:
         return self.call(DOCKER + list(args), **kwargs)
 
     def compose(self, *args, **kwargs):
+        kwargs.setdefault('env', self.audit_env)
         return self.docker('compose', '-p', self.project, '-f', str(self.work / 'compose.json'),
                            *args, **kwargs)
 
@@ -278,13 +280,17 @@ class Experiment:
         } for name in SERVICES}
         services['named']['secrets'] = ['token', {'source': 'token', 'target': '/custom/token'}]
         services['named']['configs'] = ['settings', {'source': 'settings', 'target': '/custom/settings'}]
+        services['named']['secrets'].append({'source': 'env_token', 'target': '/custom/env-token'})
+        services['named']['configs'].append({'source': 'inline_settings', 'target': '/custom/inline-settings'})
+        copy_environment = 'VOLHINT_LIVE_COPY_' + self.run_id.upper()
+        self.audit_env[copy_environment] = f'stress-sentinel-{self.run_id}'
         write_json(self.work / 'compose.json', {
             'name': self.project, 'services': services,
-            'secrets': {'token': {'file': './secret.txt'}},
-            'configs': {'settings': {'file': './settings.txt'}},
+            'secrets': {'token': {'file': './secret.txt'}, 'env_token': {'environment': copy_environment}},
+            'configs': {'settings': {'file': './settings.txt'},
+                        'inline_settings': {'content': f'file-sentinel-{self.run_id}'}},
             'volumes': {'stable': {'labels': {LABEL: self.run_id}}},
         })
-        self.audit_env = dict(os.environ)
 
     def tokens(self):
         tokens = {}
@@ -383,6 +389,11 @@ class Experiment:
                 ('tmpfs', 'VH100', 'info'),
             }, f'{stage} {mode}: unexpected/missing finding'
             named = next(service for service in report['services'] if service['service'] == 'named')
+            copies = {entry['target']: entry['declaration'] for entry in named['copied_files']}
+            assert copies == {
+                '/custom/env-token': {'kind': 'secret', 'source': 'env_token'},
+                '/custom/inline-settings': {'kind': 'config', 'source': 'inline_settings'},
+            }
             declarations = {mount['target']: mount for mount in named['configured_mounts']
                             if mount.get('declaration')}
             assert set(declarations) == {'/run/secrets/token', '/custom/token',
@@ -393,6 +404,8 @@ class Experiment:
                        and observed[target]['read_only'] is True
                        for target, mount in declarations.items())
             audits[mode] = report
+        for target, canary in [('/custom/env-token', 'stress'), ('/custom/inline-settings', 'file')]:
+            assert self.compose('exec', '-T', 'named', 'cat', target).stdout == f'{canary}-sentinel-{self.run_id}'
         offline_evidence = dict(audits['offline'], daemon_id=audits['live']['daemon_id'])
         assert canonical_report(offline_evidence) == canonical_report(audits['live']), f'{stage}: live/offline disagreement beyond mount order'
         workflows = self.workflows(directory, audits['live'])
