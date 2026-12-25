@@ -1140,7 +1140,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                         match actual.source.as_deref().map(normalize_bind_source) {
                             Some(Ok(source)) => Some(source),
                             _ => {
-                                report.finding("CSA007", "unknown", Some(name), Some(&actual.destination),
+                                report.finding("CSA007", "unknown", Some(name), Some(container_name), Some(&actual.destination),
                                     "Observed bind source is missing or is not a supported absolute host path.");
                                 actual.source.clone()
                             }
