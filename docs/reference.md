@@ -7,21 +7,27 @@
 ```sh
 volhint --live -f compose.yaml --json
 volhint --live -f compose.yaml -f override.yaml --timeout 60 --json
+volhint --live -p production --profile database --env-file .env.prod --project-directory ./app -f compose.yaml
 ```
 
 `-f` paths are passed unchanged to `docker compose` and can be repeated in the
-same order. Omit `--json` for a readable inventory. `--help` or `-h` prints usage
+same order. `-p`/`--project-name`, `--profile`, `--env-file`, and
+`--project-directory` are also passed unchanged to every Compose command,
+including build-only image resolution. Repeat `--profile` and `--env-file` in
+Compose order; project name and directory accept one value each. All commands
+inherit the same working directory and `PWD`. These options require `--live`.
+Omit `--json` for a readable inventory. `--help` or `-h` prints usage
 and the installed version.
 Live inspection requires local images, Docker daemon access, and the Compose
 plugin. Volhint uses Docker's normal connection environment and invokes only
 these read operations:
 
 ```text
-docker compose -f FILE [...] config --format json
+docker compose [COMPOSE OPTIONS] config --format json
 docker version --format '{{.Server.Version}}'
-docker compose -f FILE [...] config --images -- SERVICE
+docker compose [COMPOSE OPTIONS] config --images -- SERVICE
 docker image inspect -- IMAGE
-docker compose -f FILE [...] ps --all --quiet
+docker compose [COMPOSE OPTIONS] ps --all --quiet
 docker container inspect -- ID [...]
 ```
 

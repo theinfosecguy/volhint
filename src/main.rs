@@ -5,6 +5,7 @@ mod input;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
@@ -29,7 +30,8 @@ Read-only checks of image-declared volumes, resolved Compose mounts and optional
 Offline:
   volhint --compose resolved.json --images images.json [--containers containers.json] [--json]
 Live (local images only, never pulls or starts containers):
-  volhint --live -f compose.yaml [-f override.yaml] [--timeout SECONDS] [--json]
+  volhint --live -f compose.yaml [-f override.yaml] [COMPOSE OPTIONS] [--timeout SECONDS] [--json]
+  Compose options: -p/--project-name NAME, --profile NAME, --env-file FILE, --project-directory DIR
 Compare saved reports:
   volhint diff before.json after.json [--json]
 Review existing warnings for CI:
@@ -53,14 +55,40 @@ struct Args {
     containers: Option<PathBuf>,
     baseline: Option<PathBuf>,
     files: Vec<PathBuf>,
+    compose_options: Vec<OsString>,
     live: bool,
     json: bool,
     timeout: Option<Duration>,
 }
 
+fn is_option(value: &OsStr) -> bool {
+    matches!(
+        value.to_str(),
+        Some(
+            "--help"
+                | "-h"
+                | "--live"
+                | "--json"
+                | "--timeout"
+                | "--compose"
+                | "--images"
+                | "--containers"
+                | "--baseline"
+                | "-f"
+                | "-p"
+                | "--project-name"
+                | "--profile"
+                | "--env-file"
+                | "--project-directory"
+        )
+    )
+}
+
 fn arguments() -> Result<Option<Args>, String> {
     let mut args = Args::default();
     let mut input = env::args_os().skip(1);
+    let mut project_name = false;
+    let mut project_directory = false;
     while let Some(arg) = input.next() {
         match arg.to_str() {
             Some("--help" | "-h") => return Ok(None),
@@ -79,23 +107,7 @@ fn arguments() -> Result<Option<Args>, String> {
             Some(option @ ("--compose" | "--images" | "--containers" | "--baseline" | "-f")) => {
                 let path = input
                     .next()
-                    .filter(|value| {
-                        !matches!(
-                            value.to_str(),
-                            Some(
-                                "--help"
-                                    | "-h"
-                                    | "--live"
-                                    | "--json"
-                                    | "--timeout"
-                                    | "--compose"
-                                    | "--images"
-                                    | "--containers"
-                                    | "--baseline"
-                                    | "-f"
-                            )
-                        )
-                    })
+                    .filter(|value| !is_option(value))
                     .ok_or_else(|| format!("{option} requires a file path."))?;
                 match option {
                     "--compose" => {
@@ -118,8 +130,34 @@ fn arguments() -> Result<Option<Args>, String> {
                             return Err("--baseline can only be supplied once.".into());
                         }
                     }
-                    _ => args.files.push(path.into()),
+                    _ => {
+                        args.files.push(path.clone().into());
+                        args.compose_options.extend([option.into(), path]);
+                    }
                 }
+            }
+            Some(
+                option @ ("-p"
+                | "--project-name"
+                | "--profile"
+                | "--env-file"
+                | "--project-directory"),
+            ) => {
+                let value = input
+                    .next()
+                    .filter(|value| !is_option(value) && !value.is_empty())
+                    .ok_or_else(|| format!("{option} requires a value."))?;
+                let seen = match option {
+                    "-p" | "--project-name" => Some(&mut project_name),
+                    "--project-directory" => Some(&mut project_directory),
+                    _ => None,
+                };
+                if let Some(seen) = seen {
+                    if std::mem::replace(seen, true) {
+                        return Err(format!("{option} can only be supplied once."));
+                    }
+                }
+                args.compose_options.extend([option.into(), value]);
             }
             _ => return Err("Unknown option. Use --help for usage.".into()),
         }
@@ -132,8 +170,10 @@ fn arguments() -> Result<Option<Args>, String> {
         {
             return Err("Live mode requires -f and does not accept offline JSON inputs.".into());
         }
-    } else if args.compose.is_none() || args.images.is_none() || !args.files.is_empty() {
-        return Err("Offline mode requires --compose and --images; -f requires --live.".into());
+    } else if args.compose.is_none() || args.images.is_none() || !args.compose_options.is_empty() {
+        return Err(
+            "Offline mode requires --compose and --images; Compose options require --live.".into(),
+        );
     }
     Ok(Some(args))
 }
@@ -215,17 +255,10 @@ fn stream(
 
 fn live(args: &Args) -> Result<Report, String> {
     let docker = docker::Docker::new(args.timeout.unwrap_or(Duration::from_secs(30)))?;
-    let mut compose_args = vec!["compose".to_owned()];
-    for file in &args.files {
-        let file = file.to_str().ok_or("Compose file path is not UTF-8.")?;
-        compose_args.extend(["-f".to_owned(), file.to_owned()]);
-    }
+    let mut compose_args = vec![OsString::from("compose")];
+    compose_args.extend(args.compose_options.iter().cloned());
     let mut config_args = compose_args.clone();
-    config_args.extend([
-        "config".to_owned(),
-        "--format".to_owned(),
-        "json".to_owned(),
-    ]);
+    config_args.extend(["config", "--format", "json"].map(OsString::from));
     let mut compose: Compose = parse(
         &docker.checked(&config_args, "Compose configuration")?,
         "Compose",
@@ -240,7 +273,7 @@ fn live(args: &Args) -> Result<Report, String> {
             && service.build.as_ref().is_some_and(|build| !build.is_null())
         {
             let mut resolve = compose_args.clone();
-            resolve.extend(["config", "--images", "--", name].map(str::to_owned));
+            resolve.extend(["config", "--images", "--", name].map(OsString::from));
             let bytes = docker.checked(&resolve, "Compose build image resolution")?;
             image_bytes_remaining = image_bytes_remaining
                 .checked_sub(bytes.len() as u64)
@@ -288,7 +321,7 @@ fn live(args: &Args) -> Result<Report, String> {
         }
     }
     let mut ps = compose_args;
-    ps.extend(["ps".to_owned(), "--all".to_owned(), "--quiet".to_owned()]);
+    ps.extend(["ps", "--all", "--quiet"].map(OsString::from));
     let ids = docker.checked(&ps, "Compose container listing")?;
     let ids = std::str::from_utf8(&ids).map_err(|_| "Invalid container listing output.")?;
     let ids: Vec<_> = ids.split_whitespace().collect();

@@ -1,5 +1,6 @@
 use crate::input::read_limited;
 use process_wrap::std::{CommandWrap, KillOnDrop};
+use std::ffi::OsStr;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -26,7 +27,7 @@ impl Docker {
         })
     }
 
-    pub fn checked(&self, args: &[String], stage: &str) -> Result<Vec<u8>, String> {
+    pub fn checked(&self, args: &[impl AsRef<OsStr>], stage: &str) -> Result<Vec<u8>, String> {
         let (status, output) = self.output(args, stage)?;
         if status.success() {
             Ok(output)
@@ -37,7 +38,11 @@ impl Docker {
         }
     }
 
-    pub fn output(&self, args: &[String], stage: &str) -> Result<(ExitStatus, Vec<u8>), String> {
+    pub fn output(
+        &self,
+        args: &[impl AsRef<OsStr>],
+        stage: &str,
+    ) -> Result<(ExitStatus, Vec<u8>), String> {
         let mut command = Command::new("docker");
         command
             .args(args)

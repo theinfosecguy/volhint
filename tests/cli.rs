@@ -256,6 +256,11 @@ fn file_options_require_a_path_before_the_next_option() {
             Some("-h"),
             Some("--live"),
             Some("--timeout"),
+            Some("-p"),
+            Some("--project-name"),
+            Some("--profile"),
+            Some("--env-file"),
+            Some("--project-directory"),
             Some("--compose"),
             Some("--images"),
             Some("--containers"),
@@ -405,6 +410,174 @@ fn live_file_option_accepts_unusual_filenames() {
             log,
             format!("[compose]\n[-f]\n[{name}]\n[config]\n[--format]\n[json]\n")
         );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn live_compose_context_is_shared_by_config_image_resolution_and_ps() {
+    let script = r#"#!/usr/bin/python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+with open(os.environ['AUDIT_TEST_LOG'], 'a') as log:
+    log.write(json.dumps({'args': args, 'cwd': os.getcwd(), 'pwd': os.environ['PWD']}) + '\n')
+if args[0] == 'compose':
+    if 'config' in args:
+        if '--images' in args:
+            print('custom-project-app')
+        else:
+            print(pathlib.Path(os.environ['AUDIT_TEST_COMPOSE']).read_text())
+    elif 'ps' in args:
+        print('aaaaaaaaaaaa')
+    else:
+        sys.exit(99)
+elif args[:2] == ['version', '--format']:
+    print('28.0.0')
+elif args[:2] == ['image', 'inspect']:
+    print('[{"Id":"sha256:build","RepoTags":["custom-project-app"],"Config":{"Volumes":{}}}]')
+elif args[:2] == ['container', 'inspect']:
+    print(pathlib.Path(os.environ['AUDIT_TEST_CONTAINERS']).read_text())
+else:
+    sys.exit(99)
+"#;
+    for project_option in ["-p", "--project-name"] {
+        for case in ["selected", "foreign-project", "empty-profile"] {
+            let mut expected = Vec::new();
+            let mut cwd = PathBuf::new();
+            let (output, log) = fake_docker(script, |command, compose| {
+                cwd = compose.parent().unwrap().to_owned();
+                let config = cwd.join("resolved.json");
+                fs::write(&config, serde_json::to_vec(&json!({
+                    "name":"custom-project",
+                    "services": if case == "empty-profile" { json!({}) } else { json!({"app":{"build":{}}}) }
+                })).unwrap()).unwrap();
+                let containers = cwd.join("containers.json");
+                fs::write(&containers, serde_json::to_vec(&json!([{
+                    "Id":"aaaaaaaaaaaa", "Name":"/custom-project-app-1", "Image":"sha256:build",
+                    "Config":{"Labels":{"com.docker.compose.project": if case == "foreign-project" { "other" } else { "custom-project" }, "com.docker.compose.service":"app"},"Volumes":{}},
+                    "HostConfig":{"Mounts":[]}, "Mounts":[]
+                }])).unwrap()).unwrap();
+                expected = [
+                    "compose",
+                    "--env-file",
+                    "first env",
+                    "-f",
+                    "compose.yaml",
+                    project_option,
+                    "custom-project",
+                    "--profile",
+                    "database",
+                    "--env-file",
+                    "second env",
+                    "--project-directory",
+                    "project dir",
+                    "--profile",
+                    "jobs",
+                ]
+                .map(str::to_owned)
+                .to_vec();
+                command
+                    .current_dir(&cwd)
+                    .env("PWD", &cwd)
+                    .env("AUDIT_TEST_COMPOSE", config)
+                    .env("AUDIT_TEST_CONTAINERS", containers)
+                    .arg("--live")
+                    .args(&expected[1..])
+                    .arg("--json")
+                    .output()
+                    .unwrap()
+            });
+            assert_eq!(
+                output.status.code(),
+                Some(if case == "selected" { 0 } else { 2 }),
+                "{project_option} {case}"
+            );
+            assert!(output.stderr.is_empty());
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["complete"], case == "selected");
+            if case == "selected" {
+                assert_eq!(
+                    report["services"][0]["containers"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            } else {
+                assert!(
+                    report["findings"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|finding| finding["code"] == "CSA006")
+                );
+            }
+            let calls: Vec<Value> = log
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            for call in &calls {
+                assert_eq!(call["cwd"], cwd.to_str().unwrap());
+                assert_eq!(call["pwd"], cwd.to_str().unwrap());
+            }
+            let compose_calls: Vec<_> = calls
+                .iter()
+                .filter(|call| call["args"][0] == "compose")
+                .collect();
+            let mut suffixes = vec![vec!["config", "--format", "json"]];
+            if case != "empty-profile" {
+                suffixes.push(vec!["config", "--images", "--", "app"]);
+            }
+            suffixes.push(vec!["ps", "--all", "--quiet"]);
+            assert_eq!(compose_calls.len(), suffixes.len());
+            for (call, suffix) in compose_calls.iter().zip(suffixes) {
+                let mut full = expected.clone();
+                full.extend(suffix.into_iter().map(str::to_owned));
+                assert_eq!(call["args"], json!(full));
+            }
+        }
+    }
+}
+
+#[test]
+fn compose_context_options_validate_values_and_live_mode() {
+    for option in [
+        "-p",
+        "--project-name",
+        "--profile",
+        "--env-file",
+        "--project-directory",
+    ] {
+        for next in [None, Some("--json"), Some("--profile"), Some("")] {
+            let mut cmd = command();
+            cmd.args(["--live", "-f", "compose.yaml", option]);
+            if let Some(next) = next {
+                cmd.arg(next);
+            }
+            let output = cmd.output().unwrap();
+            assert_eq!(output.status.code(), Some(2));
+            assert!(output.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains(&format!("{option} requires a value."))
+            );
+        }
+        let output = offline().args([option, "private-value"]).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("private-value"));
+    }
+    for args in [
+        vec!["-p", "one", "--project-name", "two"],
+        vec!["--project-directory", "one", "--project-directory", "two"],
+    ] {
+        let output = command()
+            .args(["--live", "-f", "compose.yaml"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("can only be supplied once"));
     }
 }
 
