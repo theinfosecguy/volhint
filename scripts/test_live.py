@@ -358,7 +358,14 @@ class Experiment:
         assert len(containers) == 5
         config = json.loads(self.compose('config', '--format', 'json').stdout)
         images = json.loads(self.docker('image', 'inspect', self.image).stdout)
-        for name, data in [('compose', config), ('containers', containers), ('images', images)]:
+        daemon_output = self.docker('info', '--format',
+                                    '{"OperatingSystem":{{json .OperatingSystem}}}').stdout
+        assert len(daemon_output.encode()) <= 65536, 'Daemon operating-system output exceeds 64 KiB'
+        daemon_info = json.loads(daemon_output)
+        assert (isinstance(daemon_info, dict) and set(daemon_info) == {'OperatingSystem'}
+                and isinstance(daemon_info['OperatingSystem'], str)), 'Invalid daemon operating-system output'
+        for name, data in [('compose', config), ('containers', containers), ('images', images),
+                           ('daemon-info', daemon_info)]:
             write_json(directory / f'{name}.json', data)
         tokens = self.tokens()
         assert not (self.work / 'parent/db/token').exists(), 'Parent bind unexpectedly received child token'
@@ -366,7 +373,8 @@ class Experiment:
         audits = {}
         for mode, arguments in {
             'offline': ['--compose', str(directory / 'compose.json'), '--images',
-                        str(directory / 'images.json'), '--containers', str(directory / 'containers.json')],
+                        str(directory / 'images.json'), '--containers', str(directory / 'containers.json'),
+                        '--daemon-info', str(directory / 'daemon-info.json')],
             'live': ['--live', '-f', str(self.work / 'compose.json')],
         }.items():
             result = self.call([str(self.audit), *arguments, '--json'], check=False,

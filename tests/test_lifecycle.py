@@ -380,6 +380,46 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(json.loads((directory / 'workflows.json').read_text()), result)
         self.assertTrue((directory / 'reviewed.json').is_file())
 
+    def test_snapshot_offline_audit_captures_minimal_daemon_context(self):
+        (self.experiment.work / 'exact').mkdir()
+        (self.experiment.work / 'exact/token').write_text('token')
+        for index, operating_system in enumerate(['Docker Desktop', 'Ubuntu 24.04']):
+            with self.subTest(operating_system=operating_system):
+                metadata = {'OperatingSystem': operating_system}
+                with patch.object(self.experiment, 'own_containers', return_value=[{}] * 5), \
+                     patch.object(self.experiment, 'compose', return_value=subprocess.CompletedProcess([], 0, '{}', '')), \
+                     patch.object(self.experiment, 'tokens', return_value={'bind': 'token'}), \
+                     patch.object(self.experiment, 'docker', side_effect=[
+                         subprocess.CompletedProcess([], 0, '[]', ''),
+                         subprocess.CompletedProcess([], 0, json.dumps(metadata), '')]) as docker, \
+                     patch.object(self.experiment, 'call', side_effect=RuntimeError('offline audit captured')) as call:
+                    stage = f'daemon-context-{index}'
+                    with self.assertRaisesRegex(RuntimeError, 'offline audit captured'):
+                        self.experiment.snapshot(stage)
+                self.assertEqual([item.args for item in docker.call_args_list], [
+                    ('image', 'inspect', self.experiment.image),
+                    ('info', '--format', '{"OperatingSystem":{{json .OperatingSystem}}}')])
+                directory = self.experiment.art / stage
+                self.assertEqual(json.loads((directory / 'daemon-info.json').read_text()), metadata)
+                self.assertEqual(call.call_args.args[0], [str(self.experiment.audit),
+                    '--compose', str(directory / 'compose.json'), '--images', str(directory / 'images.json'),
+                    '--containers', str(directory / 'containers.json'),
+                    '--daemon-info', str(directory / 'daemon-info.json'), '--json'])
+
+    def test_snapshot_rejects_invalid_or_oversized_daemon_context(self):
+        for index, output in enumerate(['{}', '{"OperatingSystem":42}',
+                                        json.dumps({'OperatingSystem': 'x' * 65536})]):
+            with self.subTest(index=index), \
+                 patch.object(self.experiment, 'own_containers', return_value=[{}] * 5), \
+                 patch.object(self.experiment, 'compose', return_value=subprocess.CompletedProcess([], 0, '{}', '')), \
+                 patch.object(self.experiment, 'docker', side_effect=[
+                     subprocess.CompletedProcess([], 0, '[]', ''),
+                     subprocess.CompletedProcess([], 0, output, '')]), \
+                 patch.object(self.experiment, 'call') as call:
+                with self.assertRaises(AssertionError):
+                    self.experiment.snapshot(f'invalid-daemon-context-{index}')
+                call.assert_not_called()
+
     def test_timeout_stops_descendants(self):
         ready = self.directory / 'child-ready'
         marker = self.directory / 'orphan-marker'
