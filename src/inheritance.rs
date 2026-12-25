@@ -407,7 +407,7 @@ impl<'a> Inheritance<'a> {
             let mut proof = crate::new_report(None, false);
             let (configured, _, _, _) =
                 crate::configured_mounts(self.compose, name, service, &mut proof);
-            if proof.limited {
+            if proof.limited || !report.reserve(&configured) {
                 report.limit();
                 return Err("Inheritance evidence resource limit reached.");
             }
