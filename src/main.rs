@@ -1,6 +1,7 @@
 mod docker;
 mod guidance;
 mod input;
+mod orphans;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -34,6 +35,8 @@ Live (local images only, never pulls or starts containers):
   Compose options: -p/--project-name NAME, --profile NAME, --env-file FILE, --project-directory DIR
 Compare saved reports:
   volhint diff before.json after.json [--json]
+Check captured anonymous volumes after replacement:
+  volhint orphans before.json [--docker PATH] [--timeout SECONDS] [--json]
 Review existing warnings for CI:
   volhint baseline report.json > reviewed.json
   volhint --live -f compose.yaml --baseline reviewed.json [--json]
@@ -736,6 +739,79 @@ fn saved_command(command: &str) -> Result<i32, String> {
     })
 }
 
+fn orphans_command() -> Result<i32, String> {
+    let mut report_path = None;
+    let mut docker_path = None;
+    let mut timeout = None;
+    let mut json = false;
+    let mut arguments = env::args_os().skip(2);
+    while let Some(arg) = arguments.next() {
+        let (option, attached) = option_parts(&arg);
+        match option.to_str() {
+            Some("--help" | "-h") if attached.is_none() => {
+                io::stdout()
+                    .write_all(HELP.as_bytes())
+                    .map_err(|_| "Could not write help.")?;
+                return Ok(0);
+            }
+            Some("--version") if attached.is_none() => return version(),
+            Some("--json") if attached.is_none() && !json => json = true,
+            Some("--timeout") => {
+                let seconds = attached
+                    .map(OsStr::to_os_string)
+                    .or_else(|| arguments.next())
+                    .and_then(|value| value.to_str().and_then(|value| value.parse::<u64>().ok()))
+                    .filter(|seconds| (1..=3600).contains(seconds))
+                    .ok_or("--timeout requires an integer from 1 to 3600 seconds.")?;
+                if timeout.replace(Duration::from_secs(seconds)).is_some() {
+                    return Err("--timeout can only be supplied once.".to_owned());
+                }
+            }
+            Some("--docker") => {
+                let path = attached
+                    .map(OsStr::to_os_string)
+                    .or_else(|| arguments.next())
+                    .filter(|path| !path.is_empty() && (attached.is_some() || !is_option(path)))
+                    .ok_or("--docker requires an executable path.")?;
+                if docker_path.replace(PathBuf::from(path)).is_some() {
+                    return Err("--docker can only be supplied once.".to_owned());
+                }
+            }
+            _ if arg != "-" && arg.as_encoded_bytes().starts_with(b"-") => {
+                return Err(format!(
+                    "Unknown option {:?} for orphan checks. Use --help for usage.",
+                    option
+                ));
+            }
+            _ => {
+                if report_path.replace(PathBuf::from(arg)).is_some() {
+                    return Err("orphans requires one saved live audit report.".to_owned());
+                }
+            }
+        }
+    }
+    let timeout = timeout.unwrap_or(Duration::from_secs(30));
+    let before: Report = read(
+        &report_path.ok_or("orphans requires one saved live audit report.")?,
+        "saved audit report",
+        timeout,
+    )?;
+    let docker = docker::Docker::new(
+        docker_path
+            .as_deref()
+            .unwrap_or(std::path::Path::new("docker")),
+        timeout,
+    )?;
+    let report = orphans::collect(&before, &docker)?;
+    let mut stdout = io::stdout().lock();
+    if json {
+        write_json(&report, &mut stdout)?;
+    } else {
+        write_text(&report.display(), &mut stdout)?;
+    }
+    Ok(report.exit_code())
+}
+
 #[derive(Serialize)]
 struct BaselineAudit<'a> {
     #[serde(flatten)]
@@ -745,6 +821,9 @@ struct BaselineAudit<'a> {
 
 fn run() -> Result<i32, String> {
     let first = env::args_os().nth(1);
+    if first.as_deref() == Some(OsStr::new("orphans")) {
+        return orphans_command();
+    }
     if let Some(command @ ("diff" | "baseline")) = first.as_deref().and_then(|arg| arg.to_str()) {
         return saved_command(command);
     }

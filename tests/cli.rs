@@ -3036,3 +3036,275 @@ fn windows_bind_replay_keeps_json_and_text_outputs_private() {
         }
     }
 }
+
+#[cfg(unix)]
+fn orphan_snapshot() -> Value {
+    json!({"schema_version":2,"tool_version":env!("CARGO_PKG_VERSION"),
+    "project_name":"fixture","daemon_id":"fixture-daemon", "complete":true,
+    "actual_mounts_requested":true,"findings":[],"services":[{
+        "service":"db","image":"fixture:1","image_id":"sha256:fixture","image_volumes":["/data"],
+        "configured_mounts":[],"containers":[{
+            "id":"old-container","name":"/fixture-db-1","image":"sha256:fixture",
+            "mounts":[{"type":"volume","source":"anonymous-captured","target":"/data",
+                "classification":"anonymous_volume","read_only":false}]
+        }]
+    }]})
+}
+
+#[cfg(unix)]
+const ORPHAN_DOCKER: &str = r#"#!/usr/bin/python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+log = pathlib.Path(os.environ['AUDIT_TEST_LOG'])
+previous = log.read_text().splitlines() if log.exists() else []
+with log.open('a') as output:
+    output.write(json.dumps(args) + '\n')
+mode = os.environ.get('AUDIT_TEST_ORPHAN_MODE', 'orphan')
+if args == ['info', '--format', '{{.ID}}']:
+    print('private-daemon-canary' if mode == 'different-daemon' or (mode == 'daemon-switch' and previous) else 'fixture-daemon')
+elif args == ['volume', 'inspect', '--', 'anonymous-captured']:
+    if mode == 'missing':
+        print('untrusted-partial-output')
+        print('private-value-canary', file=sys.stderr)
+        sys.exit(1)
+    if mode == 'malformed-inspect':
+        print('private-value-canary')
+    elif mode == 'wrong-name':
+        print('[{"Name":"private-value-canary"}]')
+    elif mode == 'extra-volumes':
+        print('[{"Name":"anonymous-captured"},{"Name":"extra-volume"}]')
+    else:
+        print('[{"Name":"anonymous-captured","Options":{"PASSWORD":"private-value-canary"}}]')
+elif args == ['ps', '--all', '--quiet', '--filter', 'volume=anonymous-captured']:
+    if mode in ['stopped-attachment', 'foreign-attachment']:
+        print('aaaaaaaaaaaa')
+    elif mode == 'listing-error':
+        print('private-value-canary')
+        sys.exit(1)
+    elif mode == 'invalid-attachment':
+        print('private-value-canary')
+    elif mode == 'timeout':
+        import time
+        time.sleep(60)
+    elif mode == 'oversized':
+        sys.stdout.write('a' * (64 * 1024 * 1024 + 1))
+else:
+    sys.exit(99)
+"#;
+
+#[cfg(unix)]
+fn run_orphans(value: &Value, mode: &str, json: bool) -> (Output, String) {
+    fake_docker(ORPHAN_DOCKER, |command, compose| {
+        let report = compose.with_extension("report.json");
+        fs::write(&report, serde_json::to_vec(value).unwrap()).unwrap();
+        command
+            .arg("orphans")
+            .arg(report)
+            .env("AUDIT_TEST_ORPHAN_MODE", mode);
+        if mode == "timeout" {
+            command.args(["--timeout", "1"]);
+        }
+        if json {
+            command.arg("--json");
+        }
+        command.output().unwrap()
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn orphan_checks_only_captured_anonymous_names_and_deduplicates_replicas() {
+    let mut saved = orphan_snapshot();
+    let mut replica = saved["services"][0]["containers"][0].clone();
+    replica["id"] = json!("replica");
+    replica["name"] = json!("/fixture-db-2");
+    saved["services"][0]["containers"]
+        .as_array_mut()
+        .unwrap()
+        .push(replica);
+    for (index, classification) in ["named_volume", "explicit_or_reused_volume"]
+        .into_iter()
+        .enumerate()
+    {
+        saved["services"][0]["containers"][0]["mounts"].as_array_mut().unwrap().push(json!({
+            "type":"volume","source":format!("uncaptured-name-{index}"),"target":format!("/other-{index}"),
+            "classification":classification,"read_only":false
+        }));
+    }
+    let (output, log) = run_orphans(&saved, "orphan", true);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report,
+        json!({"schema_version":1,"complete":true,"project_name":"fixture",
+        "daemon_id":"fixture-daemon","candidate_count":1,"orphans":["anonymous-captured"],"uncertainties":[]})
+    );
+    let calls: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        calls,
+        vec![
+            json!(["info", "--format", "{{.ID}}"]),
+            json!(["volume", "inspect", "--", "anonymous-captured"]),
+            json!([
+                "ps",
+                "--all",
+                "--quiet",
+                "--filter",
+                "volume=anonymous-captured"
+            ]),
+            json!(["info", "--format", "{{.ID}}"])
+        ]
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(!text.contains("private-value-canary"));
+    let (output, _) = run_orphans(&saved, "orphan", false);
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains("Unattached captured volume: anonymous-captured")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn orphan_checks_include_stopped_and_other_project_attachments() {
+    for mode in ["stopped-attachment", "foreign-attachment"] {
+        let (output, _) = run_orphans(&orphan_snapshot(), mode, true);
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["complete"], true);
+        assert_eq!(report["candidate_count"], 1);
+        assert_eq!(report["orphans"], json!([]));
+    }
+    let mut saved = orphan_snapshot();
+    saved["services"][0]["containers"] = json!([]);
+    let (output, log) = run_orphans(&saved, "orphan", true);
+    assert_eq!(output.status.code(), Some(0));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["candidate_count"], 0);
+    assert_eq!(report["orphans"], json!([]));
+    assert_eq!(log.lines().count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn orphan_missing_or_failed_evidence_stays_unknown_and_private() {
+    for mode in [
+        "missing",
+        "malformed-inspect",
+        "wrong-name",
+        "extra-volumes",
+        "listing-error",
+        "invalid-attachment",
+    ] {
+        let (output, _) = run_orphans(&orphan_snapshot(), mode, true);
+        assert_eq!(output.status.code(), Some(2), "{mode}");
+        assert!(output.stderr.is_empty());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["complete"], false);
+        assert_eq!(report["orphans"], json!([]));
+        assert!(!report["uncertainties"].as_array().unwrap().is_empty());
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("private-value-canary"));
+    }
+    let mut saved = orphan_snapshot();
+    saved["complete"] = json!(false);
+    saved["services"][0]["containers"][0]["mounts"][0]["classification"] =
+        json!("volume_origin_unknown");
+    let (output, log) = run_orphans(&saved, "orphan", true);
+    assert_eq!(output.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["candidate_count"], 0);
+    assert_eq!(report["orphans"], json!([]));
+    assert_eq!(log.lines().count(), 2);
+    saved["services"][0]["containers"][0]["mounts"][0]["classification"] =
+        json!("anonymous_volume");
+    let (output, _) = run_orphans(&saved, "orphan", true);
+    assert_eq!(output.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["orphans"], json!(["anonymous-captured"]));
+    assert_eq!(report["complete"], false);
+}
+
+#[cfg(unix)]
+#[test]
+fn orphan_checks_require_known_identity_and_discard_cross_daemon_evidence() {
+    for field in ["project_name", "daemon_id"] {
+        let mut saved = orphan_snapshot();
+        saved.as_object_mut().unwrap().remove(field);
+        let (output, log) = run_orphans(&saved, "orphan", true);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(log.is_empty());
+    }
+    for source in [
+        Value::Null,
+        json!(""),
+        json!("--private-value-canary"),
+        json!("private-value-canary\n"),
+    ] {
+        let mut saved = orphan_snapshot();
+        saved["services"][0]["containers"][0]["mounts"][0]["source"] = source;
+        let (output, log) = run_orphans(&saved, "orphan", true);
+        assert_eq!(output.status.code(), Some(2));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["candidate_count"], 0);
+        assert_eq!(log.lines().count(), 2);
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("private-value-canary"));
+    }
+    for mode in ["different-daemon", "daemon-switch"] {
+        let (output, _) = run_orphans(&orphan_snapshot(), mode, true);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("private-daemon-canary"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn orphan_checks_reuse_override_equals_stdin_and_deadline_boundaries() {
+    let saved = orphan_snapshot();
+    let (output, log) = fake_docker(ORPHAN_DOCKER, |command, compose| {
+        let dir = compose.parent().unwrap();
+        let executable = dir.join("selected docker;literal");
+        fs::rename(dir.join("docker"), &executable).unwrap();
+        let report = dir.join("stdin.json");
+        fs::write(&report, serde_json::to_vec(&saved).unwrap()).unwrap();
+        command
+            .arg("orphans")
+            .arg("-")
+            .arg(format!("--docker={}", executable.display()))
+            .args(["--timeout=2", "--json"])
+            .stdin(fs::File::open(report).unwrap())
+            .output()
+            .unwrap()
+    });
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(log.lines().count(), 4);
+    for mode in ["timeout", "oversized"] {
+        let (output, _) = run_orphans(&saved, mode, true);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
+fn orphan_argument_validation_is_private_and_does_not_collect() {
+    for arguments in [
+        vec!["orphans"],
+        vec!["orphans", "one", "two"],
+        vec!["orphans", "one", "--timeout=0"],
+        vec!["orphans", "one", "--timeout=private-value-canary"],
+        vec!["orphans", "one", "--timeout=1", "--timeout=2"],
+        vec!["orphans", "one", "--docker=first", "--docker=second"],
+        vec!["orphans", "one", "--json=private-value-canary"],
+    ] {
+        let output = command().args(arguments).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("private-value-canary"));
+    }
+}

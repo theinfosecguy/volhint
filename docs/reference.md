@@ -186,6 +186,14 @@ Add `--baseline FILE` to live or offline audits to fail on new warnings while
 retaining all findings. Incomplete evidence still exits 2. See the
 [workflow recipes and matching rules](workflows.md).
 
+`volhint orphans BEFORE.json [--docker PATH] [--timeout SECONDS] [--json]`
+checks only proven anonymous volume names captured in a saved live report, using
+matching project and daemon metadata. It runs `docker volume inspect -- NAME`
+and `docker ps --all --quiet --filter volume=NAME`; the attachment query includes
+stopped containers and other projects. No deletion commands are run. Exit 0 means
+no orphan among captured candidates, 1 means an existing unattached candidate,
+and 2 means unknown or failed evidence. See the [lineage workflow](workflows.md#check-captured-anonymous-volumes-after-replacement).
+
 ## Deliberate limits
 
 - Reports have a 64 MiB output limit and an analysis budget of 100,000 findings
