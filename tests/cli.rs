@@ -100,6 +100,115 @@ fn human_report_names_the_selected_project_and_explains_unmatched_services() {
 }
 
 #[test]
+fn replica_findings_escape_names_in_text_and_preserve_raw_json_identity() {
+    let dir = Temp::new();
+    let compose_path = dir.0.join("compose.json");
+    let containers_path = dir.0.join("containers.json");
+    fs::write(
+        &compose_path,
+        serde_json::to_vec(&json!({
+            "name":"fixture", "services":{"db":{"image":"audit-fixture:1", "volumes":[
+                {"type":"volume","source":"db","target":"/data/db"}]}},
+            "volumes":{"db":{"name":"fixture_db"}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let name = "/fixture-db-2\x1b[31m\n\r\t\u{202e}";
+    let replica = |id: &str, name: &str, source: &str| {
+        json!({
+            "Id":id, "Name":name, "Image":"sha256:fixture",
+            "Config":{"Labels":{"com.docker.compose.service":"db", "com.docker.compose.project":"fixture"}},
+            "HostConfig":{"Mounts":[{"Type":"volume","Source":source,"Target":"/data/db"}]},
+            "Mounts":[{"Type":"volume","Name":source,"Destination":"/data/db","RW":true}]
+        })
+    };
+    fs::write(
+        &containers_path,
+        serde_json::to_vec(&json!([
+            replica("replica-1", "/fixture-db-1", "fixture_db"),
+            replica("replica-2", name, "other")
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    for json_output in [false, true] {
+        let mut cmd = command();
+        cmd.arg("--compose")
+            .arg(&compose_path)
+            .arg("--images")
+            .arg(fixture("images.json"))
+            .arg("--containers")
+            .arg(&containers_path);
+        if json_output {
+            cmd.arg("--json");
+        }
+        let output = cmd.output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stderr.is_empty());
+        if json_output {
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["findings"].as_array().unwrap().len(), 1);
+            assert_eq!(report["findings"][0]["container"], name);
+            assert_eq!(report["findings"][0]["target"], "/data/db");
+        } else {
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(text.contains(&format!(
+                "[warning CSA005] db container {} /data/db:",
+                name.escape_debug()
+            )));
+            assert!(!text.contains('\x1b'));
+            assert!(!text.contains('\r'));
+            assert!(!text.contains('\t'));
+            assert!(!text.contains('\u{202e}'));
+        }
+    }
+}
+
+#[test]
+fn empty_deployed_inventory_explains_project_and_profile_selection() {
+    let dir = Temp::new();
+    let containers = dir.0.join("containers.json");
+    fs::write(&containers, b"[]").unwrap();
+    let make_command = || {
+        let mut cmd = command();
+        cmd.arg("--compose")
+            .arg(fixture("shadowed-compose.json"))
+            .arg("--images")
+            .arg(fixture("images.json"));
+        cmd
+    };
+    let output = make_command()
+        .arg("--containers")
+        .arg(&containers)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains(
+        "No deployed containers were reported. Check the Compose project and profile options"
+    ));
+    let output = make_command().output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        !String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("No deployed containers were reported")
+    );
+    let output = make_command()
+        .arg("--containers")
+        .arg(&containers)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["complete"], true);
+    assert_eq!(report["actual_mounts_requested"], true);
+    assert_eq!(report["services"][0]["containers"], json!([]));
+}
+
+#[test]
 fn configured_mount_text_shows_paths_modes_and_absent_sources_safely() {
     let dir = Temp::new();
     let path = dir.0.join("compose.json");

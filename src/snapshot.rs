@@ -49,6 +49,7 @@ impl Report {
         }
         let mut services = BTreeSet::new();
         let mut containers = BTreeSet::new();
+        let mut container_references = BTreeSet::new();
         for service in &self.services {
             if service.service.is_empty() || !services.insert(service.service.as_str()) {
                 return Err("Snapshot contains an empty or duplicate service name.".to_owned());
@@ -85,6 +86,14 @@ impl Report {
                 if container.id.is_empty() || !containers.insert(container.id.as_str()) {
                     return Err("Snapshot contains an empty or duplicate container ID.".to_owned());
                 }
+                container_references.insert((
+                    service.service.as_str(),
+                    if container.name.is_empty() {
+                        container.id.as_str()
+                    } else {
+                        container.name.as_str()
+                    },
+                ));
                 let mut observed = BTreeSet::new();
                 for mount in &container.mounts {
                     target(&mount.target)?;
@@ -142,6 +151,17 @@ impl Report {
                 .is_some_and(|name| !services.contains(name))
             {
                 return Err("Snapshot finding references an unknown service.".to_owned());
+            }
+            if let Some(container) = finding.container.as_deref()
+                && (container.is_empty()
+                    || !self.actual_mounts_requested
+                    // Incomplete evidence can omit unassociated or unassessed containers.
+                    || self.complete
+                        && !finding.service.as_deref().is_some_and(|service| {
+                            container_references.contains(&(service, container))
+                        }))
+            {
+                return Err("Snapshot finding references an unknown container.".to_owned());
             }
             // Incomplete audits preserve rejected raw targets in their findings.
             if let Some(path) = &finding.target

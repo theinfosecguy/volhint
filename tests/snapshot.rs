@@ -68,6 +68,46 @@ fn current_audits_preserve_new_observed_evidence() {
 }
 
 #[test]
+fn finding_container_references_are_optional_and_checked_with_available_evidence() {
+    let mut value = snapshot();
+    value["findings"] = json!([{"code":"CSA005","level":"warning","service":"db",
+        "container":"/fixture-db-1","target":"/data","message":"Synthetic drift."}]);
+    assert!(validate(value.clone()).is_ok());
+    for identity in ["", "/absent-container", "container-1"] {
+        let mut invalid = value.clone();
+        invalid["findings"][0]["container"] = json!(identity);
+        assert!(validate(invalid).is_err(), "{identity}");
+    }
+    let mut other = value["services"][0].clone();
+    other["service"] = json!("other");
+    other["containers"][0]["id"] = json!("container-2");
+    other["containers"][0]["name"] = json!("/other-1");
+    value["services"].as_array_mut().unwrap().push(other);
+    value["findings"][0]["container"] = json!("/other-1");
+    assert!(validate(value.clone()).is_err());
+    value["services"].as_array_mut().unwrap().pop();
+    value["services"][0]["containers"][0]["name"] = json!("");
+    value["findings"][0]["container"] = json!("container-1");
+    assert!(validate(value.clone()).is_ok());
+    value["findings"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("container");
+    let legacy: Report = serde_json::from_value(value.clone()).unwrap();
+    assert!(legacy.findings[0].container.is_none());
+    assert_eq!(serde_json::to_value(legacy).unwrap(), value);
+
+    value["complete"] = json!(false);
+    value["services"][0]["containers"] = json!([]);
+    value["findings"][0]["container"] = json!("/missing-evidence-1");
+    assert!(validate(value.clone()).is_ok());
+    value["findings"][0]["service"] = Value::Null;
+    assert!(validate(value.clone()).is_ok());
+    value["actual_mounts_requested"] = json!(false);
+    assert!(validate(value).is_err());
+}
+
+#[test]
 fn saved_mount_access_modes_are_preserved_and_legacy_missing_modes_stay_unknown() {
     for mode in [json!(false), json!(true)] {
         let mut value = snapshot();
@@ -221,7 +261,7 @@ fn schema_three_metadata_and_observed_alias_are_validated() {
     value["daemon_id"] = json!("fixture-daemon");
     let report: Report = serde_json::from_value(value.clone()).unwrap();
     report.validate_snapshot().unwrap();
-    assert_eq!(serde_json::to_value(report).unwrap(), value);
+    assert_eq!(serde_json::to_value(report).unwrap(), canonical(value.clone()));
     for (field, replacement) in [
         ("tool_version", Value::Null),
         ("tool_version", json!("")),

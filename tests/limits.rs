@@ -1,5 +1,5 @@
 use serde_json::json;
-use volhint::{Compose, Image, audit};
+use volhint::{Compose, Container, Image, audit};
 
 fn fanout(services: usize, paths: Vec<String>) -> volhint::Report {
     let compose: Compose = serde_json::from_value(json!({
@@ -89,5 +89,32 @@ fn shared_image_identity_is_charged_before_saved_report_expansion() {
     assert_eq!(report.exit_code(), 2);
     assert!(report.services.len() < 100);
     assert_eq!(report.findings.last().unwrap().level, "unknown");
+    assert!(report.validate_snapshot().is_ok());
+}
+
+#[test]
+fn repeated_replica_names_are_charged_before_copying_into_findings() {
+    let compose: Compose = serde_json::from_value(json!({
+        "name":"fixture", "services":{"db":{"image":"fixture:1", "volumes":
+            (0..1_000).map(|i| json!({"type":"bind","source":"/host",
+                "target":format!("/data/p{i}")})).collect::<Vec<_>>()}}
+    }))
+    .unwrap();
+    let images: Vec<Image> = serde_json::from_value(json!([{
+        "Id":"sha256:fixture", "RepoTags":["fixture:1"], "Config":{}
+    }]))
+    .unwrap();
+    let name = format!("/{}", "replica".repeat(150_000));
+    let containers: Vec<Container> = serde_json::from_value(json!([{
+        "Id":"replica", "Name":name, "Image":"sha256:fixture",
+        "Config":{"Labels":{"com.docker.compose.project":"fixture", "com.docker.compose.service":"db"}},
+        "Mounts":[]
+    }])).unwrap();
+    let report = audit(&compose, &images, Some(&containers));
+    assert!(!report.complete);
+    assert_eq!(report.exit_code(), 2);
+    assert!(report.findings.len() < 50);
+    assert_eq!(report.findings[0].container.as_deref(), Some(name.as_str()));
+    assert!(report.findings.last().unwrap().container.is_none());
     assert!(report.validate_snapshot().is_ok());
 }

@@ -137,12 +137,17 @@ been collected successfully.
 Text reports show configured mount paths and `ro`/`rw` modes, with
 `<anonymous>`, `<memory>`, or `<missing>` for absent sources. Terminal control
 characters in text reports and comparisons are escaped.
+Findings from deployed evidence name the affected container, using its ID when
+the name is empty. Their optional JSON `container` field preserves the raw
+identity. Service and image findings omit it; older saved reports still load.
 
 The JSON schema has `schema_version: 3`, `tool_version`, `project_name`, `daemon_id`, `complete`,
 `actual_mounts_requested`, `services`, and `findings`. `complete` describes this
 check's evidence, not overall persistence safety. No deployed containers is a
 valid preflight state, and appears as an empty `containers` list. Without
 `--containers`, only the image/configuration comparison runs.
+When deployed evidence was requested but no containers are reported, text output
+suggests checking the Compose project and profile options.
 Containers with a case-insensitive `com.docker.compose.oneoff=true` label are
 excluded from normal service replicas after their project and service labels
 are checked. Missing, false or unrecognized one-off labels retain normal auditing.

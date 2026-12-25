@@ -122,6 +122,7 @@ fn new_warnings_and_additional_occurrences_fail_ci() {
         code: "CSA005".into(),
         level: "warning".into(),
         service: Some("db".into()),
+        container: None,
         target: None,
         message: "Changed image identity.".into(),
         baseline_status: None,
@@ -334,6 +335,7 @@ fn deleted_warnings_become_stale_and_info_is_not_recorded() {
         code: "CSA100".into(),
         level: "info".into(),
         service: Some("db".into()),
+        container: None,
         target: Some("/tmp".into()),
         message: "Intentional tmpfs.".into(),
         baseline_status: None,
@@ -388,6 +390,36 @@ fn named_mismatch(engine_name: &str, image_id: &str) -> Report {
         "Mounts":[{"Type":"volume", "Name":"actual", "Destination":"/data/db", "RW":true}]
     }])).unwrap();
     audit(&compose, &images, Some(&containers))
+}
+
+#[test]
+fn replica_finding_names_are_visible_without_becoming_baseline_identity() {
+    let mut original = named_mismatch("approved", "sha256:expected");
+    let container = &mut original.services[0].containers[0];
+    container.id = "ephemeral-container-id-a".into();
+    container.name = "/ephemeral-replica-a".into();
+    for finding in &mut original.findings {
+        finding.container = Some(container.name.clone());
+    }
+    let baseline = Baseline::from_report(&original).unwrap();
+    let saved = serde_json::to_string(&baseline).unwrap();
+    assert!(!saved.contains("ephemeral-container-id-a"));
+    assert!(!saved.contains("/ephemeral-replica-a"));
+    let mut recreated = original.clone();
+    let container = &mut recreated.services[0].containers[0];
+    container.id = "ephemeral-container-id-b".into();
+    container.name = "/ephemeral-replica-b".into();
+    for finding in &mut recreated.findings {
+        finding.container = Some(container.name.clone());
+    }
+    let summary = baseline.apply(&recreated).unwrap();
+    assert_eq!(summary.existing_warnings, 2);
+    assert_eq!(summary.new_warnings, 0);
+    assert_eq!(summary.stale_warnings, 0);
+    assert_eq!(
+        serde_json::to_value(baseline).unwrap(),
+        baseline_value(&recreated)
+    );
 }
 
 #[test]

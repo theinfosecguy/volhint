@@ -519,9 +519,17 @@ fn display(report: &Report, baseline: Option<&BaselineSummary>) -> String {
             out.push_str("  no deployed container matched this service; actual mounts were not compared. For live inspection, check the selected project, profiles and Docker context.\n");
         }
     }
+    if report.actual_mounts_requested
+        && report
+            .services
+            .iter()
+            .all(|service| service.containers.is_empty())
+    {
+        out.push_str("\nNo deployed containers were reported. Check the Compose project and profile options; configuration and image checks are shown above.\n");
+    }
     for (index, finding) in report.findings.iter().enumerate() {
         out.push_str(&format!(
-            "\n[{} {}{}] {}{}: {}\n",
+            "\n[{} {}{}] {}{}{}: {}\n",
             finding.level,
             finding.code,
             baseline
@@ -536,6 +544,11 @@ fn display(report: &Report, baseline: Option<&BaselineSummary>) -> String {
                 .as_deref()
                 .unwrap_or("project")
                 .escape_debug(),
+            finding
+                .container
+                .as_ref()
+                .map(|container| format!(" container {}", container.escape_debug()))
+                .unwrap_or_default(),
             finding
                 .target
                 .as_ref()

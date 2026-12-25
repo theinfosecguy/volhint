@@ -17,6 +17,82 @@ fn container(mounts: Value, host: Value) -> Value {
 }
 
 #[test]
+fn deployed_findings_identify_only_the_affected_replica() {
+    let desired = compose(json!([{"type":"volume","source":"db","target":"/data/db"}]));
+    let regular = container(
+        json!([{"Type":"volume","Name":"fixture_db","Destination":"/data/db","RW":true}]),
+        json!({}),
+    )[0]
+    .clone();
+    for (field, value, message) in [
+        ("/Image", json!("sha256:other"), "different image ID"),
+        ("/Image", Value::Null, "Image evidence is missing"),
+        ("/Mounts", Value::Null, "Mounts evidence is missing"),
+        ("/Mounts", json!([]), "Configured mount is absent"),
+        ("/Mounts/0/RW", Value::Null, "RW mode is missing"),
+        ("/Mounts/0/Name", json!("other"), "differs from Compose"),
+        (
+            "/Mounts/0/Type",
+            json!("unsupported"),
+            "Unsupported observed mount type",
+        ),
+        (
+            "/HostConfig",
+            json!({"Mounts":[{"Target":"/data/db","VolumeOptions":{"Subpath":"child"}}]}),
+            "Observed volume subpath",
+        ),
+        (
+            "/Mounts",
+            json!([{"Type":"volume","Name":"extra","Destination":"/extra","RW":true}]),
+            "cannot establish this volume's origin",
+        ),
+    ] {
+        let mut changed = regular.clone();
+        changed["Id"] = json!("replica-2");
+        changed["Name"] = json!("/fixture-db-2");
+        *changed.pointer_mut(field).unwrap() = value;
+        let report = inspect(desired.clone(), Some(json!([regular.clone(), changed])));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.message.contains(message)),
+            "{field}: {message}"
+        );
+        assert!(
+            report.findings.iter().all(|finding| {
+                finding.service.as_deref() == Some("db")
+                    && finding.container.as_deref() == Some("/fixture-db-2")
+            }),
+            "{field}: {message}"
+        );
+    }
+}
+
+#[test]
+fn empty_container_names_fall_back_to_ids_and_service_findings_stay_service_wide() {
+    let mut actual = container(
+        json!([{"Type":"volume","Name":"anonymous","Destination":"/data/db","RW":true}]),
+        json!({}),
+    );
+    actual[0]["Name"] = json!("");
+    actual[0]["Image"] = json!("sha256:other");
+    let report = inspect(
+        compose(json!([{"type":"volume","target":"/data/db"}])),
+        Some(actual),
+    );
+    assert_eq!(report.findings.len(), 2);
+    assert_eq!(report.findings[0].code, "CSA003");
+    assert!(report.findings[0].container.is_none());
+    assert_eq!(report.findings[1].code, "CSA005");
+    assert_eq!(
+        report.findings[1].container.as_deref(),
+        Some("aaaaaaaaaaaa")
+    );
+    assert!(report.validate_snapshot().is_ok());
+}
+
+#[test]
 fn proven_compose_oneoffs_are_excluded_from_normal_replicas() {
     let desired = compose(json!([{"type":"volume","source":"db","target":"/data/db"}]));
     let regular = container(
@@ -95,6 +171,11 @@ fn oneoff_labels_cannot_bypass_offline_project_association() {
         assert_eq!(report.exit_code(), 2);
         assert!(report.services[0].containers.is_empty());
         assert_eq!(report.findings.len(), 1);
+        assert_eq!(
+            report.findings[0].container.as_deref(),
+            Some("/fixture-db-1")
+        );
+        assert!(report.validate_snapshot().is_ok());
         assert!(
             report.findings[0]
                 .message
