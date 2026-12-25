@@ -86,6 +86,18 @@ check's evidence, not overall persistence safety. No deployed containers is a
 valid preflight state, and appears as an empty `containers` list. Without
 `--containers`, only the image/configuration comparison runs.
 
+Schema 1 also carries optional inspected `services[].image_id`, configured
+`resolved_source` for named engine volumes, deployed `containers[].image`, and
+observed `mounts[].read_only`. Older reports without these fields still load,
+but comparison and baselines treat missing evidence conservatively.
+
+`volhint diff BEFORE.json AFTER.json [--json]` compares saved reports. Exit 1
+means changes and exit 2 means invalid or incomparable evidence.
+`volhint baseline REPORT.json` emits a versioned reviewed-warning baseline.
+Add `--baseline FILE` to live or offline audits to fail on new warnings while
+retaining all findings. Incomplete evidence still exits 2. See the
+[workflow recipes and matching rules](workflows.md).
+
 ## Deliberate limits
 
 - Reports have a 64 MiB output limit and an analysis budget of 100,000 findings

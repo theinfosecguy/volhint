@@ -10,6 +10,8 @@ use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
+use volhint::baseline::{Baseline, BaselineSummary};
+use volhint::compare::{Comparison, compare};
 use volhint::{Compose, Container, Image, Report, audit};
 
 const HELP: &str = concat!(
@@ -24,9 +26,15 @@ Offline:
   volhint --compose resolved.json --images images.json [--containers containers.json] [--json]
 Live (local images only, never pulls or starts containers):
   volhint --live -f compose.yaml [-f override.yaml] [--timeout SECONDS] [--json]
+Compare saved reports:
+  volhint diff before.json after.json [--json]
+Review existing warnings for CI:
+  volhint baseline report.json > reviewed.json
+  volhint --live -f compose.yaml --baseline reviewed.json [--json]
 
 Inputs are standard Docker JSON: compose config --format json, image inspect, container inspect.
 Exit 0: no warning observed in supported checks; 1: warning(s); 2: incomplete evidence or an error.
+Diff exits 1 for changes. With --baseline, only new warnings cause exit 1; all findings remain visible.
 This does not establish application persistence, backup coverage or upgrade safety.
 Live collection defaults to a 30-second total deadline (1..3600 seconds).
 Each JSON file and Docker output is limited to 64 MiB. Inputs must be regular files.
@@ -39,6 +47,7 @@ struct Args {
     compose: Option<PathBuf>,
     images: Option<PathBuf>,
     containers: Option<PathBuf>,
+    baseline: Option<PathBuf>,
     files: Vec<PathBuf>,
     live: bool,
     json: bool,
@@ -63,7 +72,7 @@ fn arguments() -> Result<Option<Args>, String> {
                     return Err("--timeout can only be supplied once.".into());
                 }
             }
-            Some(option @ ("--compose" | "--images" | "--containers" | "-f")) => {
+            Some(option @ ("--compose" | "--images" | "--containers" | "--baseline" | "-f")) => {
                 let path = input
                     .next()
                     .filter(|value| {
@@ -78,6 +87,7 @@ fn arguments() -> Result<Option<Args>, String> {
                                     | "--compose"
                                     | "--images"
                                     | "--containers"
+                                    | "--baseline"
                                     | "-f"
                             )
                         )
@@ -97,6 +107,11 @@ fn arguments() -> Result<Option<Args>, String> {
                     "--containers" => {
                         if args.containers.replace(path.into()).is_some() {
                             return Err("--containers can only be supplied once.".into());
+                        }
+                    }
+                    "--baseline" => {
+                        if args.baseline.replace(path.into()).is_some() {
+                            return Err("--baseline can only be supplied once.".into());
                         }
                     }
                     _ => args.files.push(path.into()),
@@ -128,7 +143,7 @@ fn arguments() -> Result<Option<Args>, String> {
 fn parse<T: DeserializeOwned>(bytes: &[u8], label: &str) -> Result<T, String> {
     serde_json::from_slice(bytes).map_err(|e| {
         format!(
-            "Invalid {label} JSON or unsupported shape at line {}, column {}. Expected resolved Docker JSON; no input values were printed.",
+            "Invalid {label} JSON or unsupported shape at line {}, column {}. No input values were printed.",
             e.line(), e.column()
         )
     })
@@ -313,7 +328,97 @@ fn write_text(text: &str, stdout: &mut impl Write) -> Result<(), String> {
         .map_err(|_| "Could not write report.".into())
 }
 
+fn display_comparison(comparison: &Comparison) -> String {
+    let mut out = String::from("Storage comparison\n");
+    for change in &comparison.changes {
+        out.push_str(&format!(
+            "\n{} {}: {}{}{}\n",
+            change.kind,
+            change.area.replace('_', " "),
+            change.service.escape_debug(),
+            change
+                .target
+                .as_ref()
+                .map(|p| format!(" {}", p.escape_debug()))
+                .unwrap_or_default(),
+            change
+                .container
+                .as_ref()
+                .map(|p| format!(" ({})", p.escape_debug()))
+                .unwrap_or_default()
+        ));
+        for (label, value) in [("before", &change.before), ("after", &change.after)] {
+            if let Some(value) = value {
+                out.push_str(&format!("  {label}: {value}\n"));
+            }
+        }
+    }
+    if comparison.complete && comparison.changes.is_empty() {
+        out.push_str("\nNo storage changes found in the compared evidence.\n");
+    }
+    for reason in &comparison.uncertainties {
+        out.push_str(&format!("\nINCOMPLETE: {}\n", reason.escape_debug()));
+    }
+    out.push_str("\nChanges are review signals; application data, backups and migration compatibility are not checked.\n");
+    out
+}
+
+fn saved_command(command: &str) -> Result<i32, String> {
+    let mut paths = Vec::new();
+    let mut json = false;
+    for arg in env::args_os().skip(2) {
+        match arg.to_str() {
+            Some("--help" | "-h") => {
+                io::stdout()
+                    .write_all(HELP.as_bytes())
+                    .map_err(|_| "Could not write help.")?;
+                return Ok(0);
+            }
+            Some("--json") if command == "diff" && !json => json = true,
+            Some(value) if value.starts_with('-') => {
+                return Err("Unknown option for saved reports. Use --help for usage.".into());
+            }
+            _ => paths.push(PathBuf::from(arg)),
+        }
+    }
+    let expected = if command == "diff" { 2 } else { 1 };
+    if paths.len() != expected {
+        return Err(if command == "diff" {
+            "diff requires a before report and an after report."
+        } else {
+            "baseline requires one complete audit report."
+        }
+        .into());
+    }
+    let report: Report = read(&paths[0], "saved audit report")?;
+    let mut stdout = io::stdout().lock();
+    if command == "baseline" {
+        let baseline = Baseline::from_report(&report).map_err(str::to_owned)?;
+        write_json(&baseline, &mut stdout)?;
+        return Ok(0);
+    }
+    let after: Report = read(&paths[1], "saved audit report")?;
+    let comparison = compare(&report, &after)?;
+    if json {
+        write_json(&comparison, &mut stdout)?;
+    } else {
+        write_text(&display_comparison(&comparison), &mut stdout)?;
+    }
+    Ok(comparison.exit_code())
+}
+
+#[derive(Serialize)]
+struct BaselineAudit<'a> {
+    #[serde(flatten)]
+    report: &'a Report,
+    baseline_summary: &'a BaselineSummary,
+}
+
 fn run() -> Result<i32, String> {
+    let first = env::args_os().nth(1);
+    if let Some(command @ ("diff" | "baseline")) = first.as_deref().and_then(|arg| arg.to_str()) {
+        return saved_command(command);
+    }
     let Some(args) = arguments()? else {
         io::stdout()
             .write_all(HELP.as_bytes())
@@ -338,13 +443,41 @@ fn run() -> Result<i32, String> {
             .transpose()?;
         audit(&compose, &images, containers.as_deref())
     };
+    let assessment = args
+        .baseline
+        .as_ref()
+        .map(|path| {
+            let baseline: Baseline = read(path, "reviewed baseline")?;
+            baseline.apply(&report).map_err(str::to_owned)
+        })
+        .transpose()?;
     let mut stdout = io::stdout().lock();
     if args.json {
-        write_json(&report, &mut stdout)?;
+        if let Some(summary) = &assessment {
+            write_json(
+                &BaselineAudit {
+                    report: &report,
+                    baseline_summary: summary,
+                },
+                &mut stdout,
+            )?;
+        } else {
+            write_json(&report, &mut stdout)?;
+        }
     } else {
-        write_text(&display(&report), &mut stdout)?;
+        let mut text = display(&report);
+        if let Some(summary) = &assessment {
+            text.push_str(&format!(
+                "\nBaseline: {} reviewed warning(s), {} new warning(s), {} stale warning(s).",
+                summary.existing_warnings, summary.new_warnings, summary.stale_warnings
+            ));
+            text.push('\n');
+        }
+        write_text(&text, &mut stdout)?;
     }
-    Ok(report.exit_code())
+    Ok(assessment
+        .as_ref()
+        .map_or_else(|| report.exit_code(), |summary| summary.exit_code(&report)))
 }
 
 fn main() -> ExitCode {

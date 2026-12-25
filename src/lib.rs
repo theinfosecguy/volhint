@@ -31,8 +31,6 @@ pub struct Mount {
     #[serde(rename = "type")]
     kind: String,
     source: Option<String>,
-    #[serde(skip)]
-    resolved_source: Option<String>,
     target: String,
     #[serde(default)]
     read_only: bool,
@@ -582,6 +580,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
             report.services.push(ServiceReport {
                 service: name.clone(),
                 image: service.image.clone(),
+                image_id: None,
                 image_volumes: None,
                 configured_mounts: Vec::new(),
                 containers: Vec::new(),
