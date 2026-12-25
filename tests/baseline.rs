@@ -388,7 +388,7 @@ fn named_mismatch(engine_name: &str, image_id: &str) -> Report {
     let containers: Vec<Container> = serde_json::from_value(json!([{
         "Id":"container", "Name":"/fixture-db-1", "Image":"sha256:fixture",
         "Config":{"Labels":{"com.docker.compose.service":"db", "com.docker.compose.project":"fixture"}},
-        "HostConfig":{},
+        "HostConfig":{"Mounts":[{"Type":"volume", "Source":"actual", "Target":"/data/db"}]},
         "Mounts":[{"Type":"volume", "Name":"actual", "Destination":"/data/db", "RW":true}]
     }])).unwrap();
     audit(&compose, &images, Some(&containers))
