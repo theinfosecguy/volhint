@@ -312,7 +312,7 @@ fn volume_name(compose: &Compose, source: &str) -> Option<String> {
     })
 }
 
-fn actual_origins(container: &Container) -> BTreeMap<&str, &'static str> {
+fn actual_origins(container: &Container) -> BTreeMap<String, &'static str> {
     let mut origins = BTreeMap::new();
     let Some(host) = &container.host_config else {
         return origins;
@@ -321,7 +321,7 @@ fn actual_origins(container: &Container) -> BTreeMap<&str, &'static str> {
         return origins;
     }
     for mount in host.mounts.iter().flatten() {
-        origins.entry(mount.target.as_str()).or_insert_with(|| {
+        origins.entry(mount.target.clone()).or_insert_with(|| {
             if mount.source.as_ref().is_none_or(|s| s.is_empty()) {
                 "anonymous_volume"
             } else {
@@ -337,7 +337,19 @@ fn actual_origins(container: &Container) -> BTreeMap<&str, &'static str> {
             .map_or((source, "anonymous_volume"), |target| {
                 (target, "explicit_or_reused_volume")
             });
-        origins.entry(target).or_insert(origin);
+        origins.entry(target.to_owned()).or_insert(origin);
+    }
+    let mut normalized = BTreeMap::new();
+    for (target, origin) in origins {
+        let target = normalize_path(&target).unwrap_or(target);
+        normalized
+            .entry(target)
+            .and_modify(|previous| {
+                if *previous != origin {
+                    *previous = "volume_origin_unknown";
+                }
+            })
+            .or_insert(origin);
     }
     for target in container
         .config
@@ -346,9 +358,10 @@ fn actual_origins(container: &Container) -> BTreeMap<&str, &'static str> {
         .into_iter()
         .flat_map(|v| v.keys())
     {
-        origins.entry(target).or_insert("anonymous_volume");
+        let target = normalize_path(target).unwrap_or_else(|_| target.clone());
+        normalized.entry(target).or_insert("anonymous_volume");
     }
-    origins
+    normalized
 }
 
 fn tmpfs_read_only(options: &str) -> bool {
@@ -793,6 +806,9 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 let classification = match actual.kind.as_str() {
                     "bind" => "bind",
                     "tmpfs" => "tmpfs",
+                    "volume" if origins.get(&target) == Some(&"volume_origin_unknown") => {
+                        "volume_origin_unknown"
+                    }
                     "volume"
                         if configured.is_some_and(|m| {
                             m.resolved_source.as_ref().is_some_and(|source| {
@@ -803,7 +819,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                         "named_volume"
                     }
                     "volume" => origins
-                        .get(actual.destination.as_str())
+                        .get(&target)
                         .copied()
                         .unwrap_or("volume_origin_unknown"),
                     _ => "unsupported",

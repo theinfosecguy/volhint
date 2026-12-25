@@ -292,7 +292,7 @@ fn image_volume_ancestors_handle_deep_paths_with_long_sibling_mounts() {
 }
 
 #[test]
-fn origin_indexes_keep_raw_targets_and_first_evidence_precedence() {
+fn origin_indexes_normalize_targets_and_keep_first_raw_evidence_precedence() {
     for (target, host, classification) in [
         (
             "/data/db",
@@ -317,7 +317,7 @@ fn origin_indexes_keep_raw_targets_and_first_evidence_precedence() {
         (
             "//data//db/",
             json!({"Mounts":[{"Target":"/data/db"}]}),
-            "volume_origin_unknown",
+            "anonymous_volume",
         ),
     ] {
         let actual = container(
@@ -329,6 +329,99 @@ fn origin_indexes_keep_raw_targets_and_first_evidence_precedence() {
             report.services[0].containers[0].mounts[0].classification, classification,
             "{target}"
         );
+    }
+}
+
+#[test]
+fn direct_volume_origins_use_normalized_creation_and_observed_targets() {
+    for target in ["/data/db", "/data/db/", "//data//db/"] {
+        for observed in ["/data/db", "/data/db/", "//data//db/"] {
+            for use_bind in [false, true] {
+                for (volumes, source, classification) in [
+                    (json!([]), None, "anonymous_volume"),
+                    (
+                        json!([{"type":"volume","target":"/data/db"}]),
+                        None,
+                        "anonymous_volume",
+                    ),
+                    (
+                        json!([{"type":"volume","target":"/data/db"}]),
+                        Some("fixture_db"),
+                        "explicit_or_reused_volume",
+                    ),
+                    (
+                        json!([{"type":"volume","source":"db","target":"/data/db"}]),
+                        Some("fixture_db"),
+                        "named_volume",
+                    ),
+                ] {
+                    let host = if use_bind {
+                        json!({"Binds":[source.map_or_else(|| target.to_owned(), |source| format!("{source}:{target}:rw"))]})
+                    } else {
+                        json!({"Mounts":[{"Type":"volume","Source":source,"Target":target}]})
+                    };
+                    let actual = container(
+                        json!([{"Type":"volume","Name":"fixture_db","Destination":observed,"RW":true}]),
+                        host,
+                    );
+                    let report = inspect(compose(volumes), Some(actual));
+                    assert!(
+                        report.complete,
+                        "{target} {observed} {use_bind} {classification}: {}",
+                        serde_json::to_string(&report).unwrap()
+                    );
+                    assert_eq!(
+                        report.services[0].containers[0].mounts[0].classification,
+                        classification
+                    );
+                    assert_eq!(
+                        report.exit_code(),
+                        i32::from(classification != "named_volume")
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn conflicting_direct_alias_origins_and_missing_creation_evidence_remain_unknown() {
+    for named in [false, true] {
+        let desired = compose(if named {
+            json!([{"type":"volume","source":"db","target":"/data/db"}])
+        } else {
+            json!([])
+        });
+        for target in ["/data/db/", "//data//db/"] {
+            for host in [
+                json!({"Mounts":[{"Target":"/data/db"},{"Target":target,"Source":"fixture_db"}]}),
+                json!({"Mounts":[{"Target":"/data/db","Source":"fixture_db"},{"Target":target}]}),
+                json!({"Mounts":[{"Target":"/data/db"}],"Binds":[format!("fixture_db:{target}:rw")]}),
+                Value::Null,
+            ] {
+                let named_without_creation_metadata = named && host.is_null();
+                let actual = container(
+                    json!([{"Type":"volume","Name":"fixture_db","Destination":target,"RW":true}]),
+                    host,
+                );
+                let report = inspect(desired.clone(), Some(actual));
+                if named_without_creation_metadata {
+                    assert_eq!(report.exit_code(), 0);
+                    assert!(report.complete);
+                    assert_eq!(
+                        report.services[0].containers[0].mounts[0].classification,
+                        "named_volume"
+                    );
+                    continue;
+                }
+                assert_eq!(report.exit_code(), 2);
+                assert!(!report.complete);
+                assert_eq!(
+                    report.services[0].containers[0].mounts[0].classification,
+                    "volume_origin_unknown"
+                );
+            }
+        }
     }
 }
 
