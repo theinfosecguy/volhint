@@ -227,7 +227,72 @@ fn image_volumes_use_the_nearest_component_ancestor_and_exact_mounts() {
 }
 
 #[test]
-fn origin_indexes_keep_raw_targets_and_first_evidence_precedence() {
+fn image_volume_ancestors_skip_sibling_mounts_at_component_boundaries() {
+    for (targets, path, parent) in [
+        (
+            vec!["/data", "/data/db-a", "/data/db/log-a"],
+            "/data/db/log/cache",
+            Some("/data"),
+        ),
+        (
+            vec!["/data", "/data/db", "/data/db-a"],
+            "/data/db/log",
+            Some("/data/db"),
+        ),
+        (vec!["/", "/data-a"], "/data/db", Some("/")),
+        (vec!["/data", "/data/è"], "/data/é/log", Some("/data")),
+        (vec!["/data/è"], "/data/é/log", None),
+        (vec!["/database"], "/data/db", None),
+        (vec!["/data/db/child"], "/data/db", None),
+    ] {
+        let mounts: Vec<_> = targets
+            .iter()
+            .map(|target| json!({"type":"bind", "source":"/host", "target":target}))
+            .collect();
+        let desired = serde_json::from_value(compose(json!(mounts))).unwrap();
+        let images: Vec<Image> = serde_json::from_value(json!([
+            {"RepoTags":["audit-fixture:1"], "Config":{"Volumes":{path:{}}}}
+        ]))
+        .unwrap();
+        let report = audit(&desired, &images, None);
+        assert_eq!(report.findings.len(), 1, "{targets:?}: {path}");
+        let finding = &report.findings[0];
+        assert_eq!(finding.target.as_deref(), Some(path));
+        if let Some(parent) = parent {
+            assert_eq!(finding.code, "CSA002");
+            assert!(
+                finding
+                    .message
+                    .contains(&format!("bind mount at {parent}."))
+            );
+        } else {
+            assert_eq!(finding.code, "CSA001");
+        }
+    }
+}
+
+#[test]
+fn image_volume_ancestors_handle_deep_paths_with_long_sibling_mounts() {
+    let common = "/dir".repeat(400_000);
+    let path = format!("{common}/y");
+    let desired = serde_json::from_value(compose(json!([
+        {"type":"bind", "source":"/host", "target":"/dir"},
+        {"type":"bind", "source":"/host", "target":format!("{common}/x")}
+    ])))
+    .unwrap();
+    let images: Vec<Image> = serde_json::from_value(json!([
+        {"RepoTags":["audit-fixture:1"], "Config":{"Volumes":{&path:{}}}}
+    ]))
+    .unwrap();
+    let report = audit(&desired, &images, None);
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].code, "CSA002");
+    assert_eq!(report.findings[0].target.as_deref(), Some(path.as_str()));
+    assert!(report.findings[0].message.contains("bind mount at /dir."));
+}
+
+#[test]
+fn origin_indexes_normalize_targets_and_keep_first_raw_evidence_precedence() {
     for (target, host, classification) in [
         (
             "/data/db",
@@ -252,7 +317,7 @@ fn origin_indexes_keep_raw_targets_and_first_evidence_precedence() {
         (
             "//data//db/",
             json!({"Mounts":[{"Target":"/data/db"}]}),
-            "volume_origin_unknown",
+            "anonymous_volume",
         ),
     ] {
         let actual = container(
@@ -264,6 +329,99 @@ fn origin_indexes_keep_raw_targets_and_first_evidence_precedence() {
             report.services[0].containers[0].mounts[0].classification, classification,
             "{target}"
         );
+    }
+}
+
+#[test]
+fn direct_volume_origins_use_normalized_creation_and_observed_targets() {
+    for target in ["/data/db", "/data/db/", "//data//db/"] {
+        for observed in ["/data/db", "/data/db/", "//data//db/"] {
+            for use_bind in [false, true] {
+                for (volumes, source, classification) in [
+                    (json!([]), None, "anonymous_volume"),
+                    (
+                        json!([{"type":"volume","target":"/data/db"}]),
+                        None,
+                        "anonymous_volume",
+                    ),
+                    (
+                        json!([{"type":"volume","target":"/data/db"}]),
+                        Some("fixture_db"),
+                        "explicit_or_reused_volume",
+                    ),
+                    (
+                        json!([{"type":"volume","source":"db","target":"/data/db"}]),
+                        Some("fixture_db"),
+                        "named_volume",
+                    ),
+                ] {
+                    let host = if use_bind {
+                        json!({"Binds":[source.map_or_else(|| target.to_owned(), |source| format!("{source}:{target}:rw"))]})
+                    } else {
+                        json!({"Mounts":[{"Type":"volume","Source":source,"Target":target}]})
+                    };
+                    let actual = container(
+                        json!([{"Type":"volume","Name":"fixture_db","Destination":observed,"RW":true}]),
+                        host,
+                    );
+                    let report = inspect(compose(volumes), Some(actual));
+                    assert!(
+                        report.complete,
+                        "{target} {observed} {use_bind} {classification}: {}",
+                        serde_json::to_string(&report).unwrap()
+                    );
+                    assert_eq!(
+                        report.services[0].containers[0].mounts[0].classification,
+                        classification
+                    );
+                    assert_eq!(
+                        report.exit_code(),
+                        i32::from(classification != "named_volume")
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn conflicting_direct_alias_origins_and_missing_creation_evidence_remain_unknown() {
+    for named in [false, true] {
+        let desired = compose(if named {
+            json!([{"type":"volume","source":"db","target":"/data/db"}])
+        } else {
+            json!([])
+        });
+        for target in ["/data/db/", "//data//db/"] {
+            for host in [
+                json!({"Mounts":[{"Target":"/data/db"},{"Target":target,"Source":"fixture_db"}]}),
+                json!({"Mounts":[{"Target":"/data/db","Source":"fixture_db"},{"Target":target}]}),
+                json!({"Mounts":[{"Target":"/data/db"}],"Binds":[format!("fixture_db:{target}:rw")]}),
+                Value::Null,
+            ] {
+                let named_without_creation_metadata = named && host.is_null();
+                let actual = container(
+                    json!([{"Type":"volume","Name":"fixture_db","Destination":target,"RW":true}]),
+                    host,
+                );
+                let report = inspect(desired.clone(), Some(actual));
+                if named_without_creation_metadata {
+                    assert_eq!(report.exit_code(), 0);
+                    assert!(report.complete);
+                    assert_eq!(
+                        report.services[0].containers[0].mounts[0].classification,
+                        "named_volume"
+                    );
+                    continue;
+                }
+                assert_eq!(report.exit_code(), 2);
+                assert!(!report.complete);
+                assert_eq!(
+                    report.services[0].containers[0].mounts[0].classification,
+                    "volume_origin_unknown"
+                );
+            }
+        }
     }
 }
 
@@ -280,6 +438,36 @@ fn missing_image_build_only_and_inheritance_are_incomplete() {
     let mut value = compose(json!([]));
     value["services"]["db"]["volumes_from"] = json!(["service:other"]);
     assert_eq!(inspect(value, None).exit_code(), 2);
+}
+
+#[test]
+fn image_volume_aliases_do_not_hide_invalid_declarations() {
+    let desired = serde_json::from_value(compose(json!([]))).unwrap();
+    let images: Vec<Image> = serde_json::from_value(json!([{
+        "Id":"sha256:fixture", "RepoTags":["audit-fixture:1"],
+        "Config":{"Volumes":{"/data":{}, "/data/":{}, "/data/../other":{}, "relative":{}}}
+    }]))
+    .unwrap();
+    let report = audit(&desired, &images, None);
+    assert_eq!(report.exit_code(), 2);
+    assert!(!report.complete);
+    assert_eq!(
+        report.services[0].image_volumes.as_deref(),
+        Some(&["/data".to_owned()][..])
+    );
+    for target in ["/data/../other", "relative"] {
+        assert!(report.findings.iter().any(|finding| {
+            finding.code == "CSA007" && finding.target.as_deref() == Some(target)
+        }));
+    }
+    assert_eq!(
+        report
+            .findings
+            .iter()
+            .filter(|f| f.code == "CSA001")
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -443,19 +631,115 @@ fn named_volume_with_hex_name_is_never_classified_by_its_shape() {
 }
 
 #[test]
+fn configured_named_volume_does_not_override_a_different_deployed_origin() {
+    let desired = compose(json!([{"type":"volume","source":"db","target":"/data/db"}]));
+    for (host, classification) in [
+        (json!({}), "anonymous_volume"),
+        (
+            json!({"Mounts":[{"Type":"volume","Source":"old-storage","Target":"/data/db"}]}),
+            "explicit_or_reused_volume",
+        ),
+        (Value::Null, "volume_origin_unknown"),
+    ] {
+        let actual = container(
+            json!([{"Type":"volume","Name":"old-storage","Destination":"/data/db","RW":true}]),
+            host,
+        );
+        let report = inspect(desired.clone(), Some(actual));
+        assert_eq!(
+            report.services[0].containers[0].mounts[0].classification,
+            classification
+        );
+        assert!(report.findings.iter().any(|f| f.code == "CSA005"));
+        assert_eq!(report.complete, classification != "volume_origin_unknown");
+        assert_eq!(
+            report.findings.iter().any(|f| f.code == "CSA003"),
+            classification == "anonymous_volume"
+        );
+    }
+}
+
+#[test]
+fn named_volume_classification_requires_a_resolved_engine_name() {
+    let mut desired = compose(json!([{"type":"volume","source":"db","target":"/data/db"}]));
+    desired["volumes"] = json!({});
+    let actual = container(
+        json!([{"Type":"volume","Name":"fixture_db","Destination":"/data/db","RW":true}]),
+        json!({"Binds":["fixture_db:/data/db:rw"]}),
+    );
+    let report = inspect(desired, Some(actual));
+    assert_eq!(report.exit_code(), 2);
+    assert_eq!(
+        report.services[0].containers[0].mounts[0].classification,
+        "explicit_or_reused_volume"
+    );
+    assert!(!report.findings.iter().any(|f| f.code == "CSA003"));
+}
+
+#[test]
+fn proven_anonymous_volumes_warn_with_missing_or_build_only_image_metadata() {
+    for service in [
+        json!({"image":"not-inspected:1"}),
+        json!({"build":{"context":"/tmp/build"}}),
+    ] {
+        let mut actual = container(
+            json!([{"Type":"volume","Name":"old-storage","Destination":"/extra","RW":true}]),
+            json!({}),
+        );
+        actual[0]["Config"]["Volumes"] = json!({"/extra":{}});
+        let report = inspect(
+            json!({"name":"fixture","services":{"db":service}}),
+            Some(actual),
+        );
+        assert_eq!(report.exit_code(), 2);
+        assert_eq!(
+            report.services[0].containers[0].mounts[0].classification,
+            "anonymous_volume"
+        );
+        assert!(report.findings.iter().any(|f| {
+            f.code == "CSA003" && f.level == "warning" && f.target.as_deref() == Some("/extra")
+        }));
+        assert!(report.findings.iter().any(|f| f.code == "CSA004"));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| { f.code == "CSA006" && f.target.as_deref() == Some("/extra") })
+        );
+    }
+}
+
+#[test]
+fn observed_anonymous_warning_does_not_duplicate_a_configured_or_image_warning() {
+    let actual = container(
+        json!([{"Type":"volume","Name":"old-storage","Destination":"/data/db","RW":true}]),
+        json!({}),
+    );
+    for (volumes, code) in [
+        (json!([{"type":"volume","target":"/data/db"}]), "CSA003"),
+        (json!([]), "CSA001"),
+    ] {
+        let report = inspect(compose(volumes), Some(actual.clone()));
+        assert_eq!(report.exit_code(), 1);
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].code, code);
+    }
+}
+
+#[test]
 fn unknown_actual_origin_and_extra_mounts_are_incomplete() {
     let mut actual = container(
         json!([{"Type":"volume","Name":"friendly-name","Destination":"/data/db","RW":true}]),
         Value::Null,
     );
-    assert_eq!(
-        inspect(compose(json!([])), Some(actual.clone())).exit_code(),
-        2
-    );
+    let report = inspect(compose(json!([])), Some(actual.clone()));
+    assert_eq!(report.exit_code(), 2);
+    assert!(!report.findings.iter().any(|f| f.code == "CSA003"));
     actual[0]["Mounts"] =
         json!([{"Type":"bind","Source":"/secret","Destination":"/run/secrets/config","RW":false}]);
     let report = inspect(compose(json!([])), Some(actual));
     assert_eq!(report.exit_code(), 2);
+    assert!(!report.findings.iter().any(|f| f.code == "CSA003"));
     assert!(
         report
             .findings

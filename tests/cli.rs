@@ -1,4 +1,4 @@
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::fs;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -62,6 +62,108 @@ fn offline_cli_json_and_human_reports_warn_without_environment_secrets() {
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("anonymous_volume"));
     assert!(!text.contains("never-print-this"));
+}
+
+#[test]
+fn configured_mount_text_shows_paths_modes_and_absent_sources_safely() {
+    let dir = Temp::new();
+    let path = dir.0.join("compose.json");
+    let control = "\u{202e}\u{2066}\u{2069}\x1b[31m\r\n\t\u{85}";
+    let compose = json!({"services":{"db":{
+        "image":"audit-fixture:1",
+        "environment":{"PASSWORD":"never-print-this"},
+        "volumes":[
+            {"type":"bind","source":"/h/data","target":"/data"},
+            {"type":"bind","source":"/h/資料-é","target":"/資料-é","read_only":true},
+            {"type":"volume","source":"data","target":"/named"},
+            {"type":"volume","target":"/anonymous"},
+            {"type":"volume","source":"","target":"/empty"},
+            {"type":"tmpfs","target":"/tmp","read_only":true},
+            {"type":"bind","target":"/missing"},
+            {"type":format!("other{control}"),"source":format!("source{control}"),
+                "target":format!("/target{control}")}
+        ]
+    }}});
+    fs::write(&path, serde_json::to_vec(&compose).unwrap()).unwrap();
+    let output = command()
+        .arg("--compose")
+        .arg(&path)
+        .arg("--images")
+        .arg(fixture("images.json"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stderr.is_empty());
+    let text = String::from_utf8(output.stdout).unwrap();
+    for expected in [
+        "configured bind: /h/data -> /data (rw)",
+        "configured bind: /h/資料-é -> /資料-é (ro)",
+        "configured volume: data -> /named (rw)",
+        "configured volume: <anonymous> -> /anonymous (rw)",
+        "configured volume: <anonymous> -> /empty (rw)",
+        "configured tmpfs: <memory> -> /tmp (ro)",
+        "configured bind: <missing> -> /missing (rw)",
+    ] {
+        assert!(text.contains(expected), "{expected}");
+    }
+    assert!(text.contains(&format!(
+        "configured other{}: source{} -> /target{} (rw)",
+        control.escape_debug(),
+        control.escape_debug(),
+        control.escape_debug()
+    )));
+    for character in control.chars().filter(|c| *c != '\n') {
+        if character.is_control() || matches!(character, '\u{202e}' | '\u{2066}' | '\u{2069}') {
+            assert!(!text.contains(character), "{character:?}");
+        }
+    }
+    assert!(!text.contains("never-print-this"));
+}
+
+#[test]
+fn normalized_image_volume_aliases_emit_one_warning_per_target() {
+    let dir = Temp::new();
+    let compose = dir.0.join("compose.json");
+    let images = dir.0.join("images.json");
+    fs::write(&compose, br#"{"services":{"app":{"image":"fixture:1"}}}"#).unwrap();
+    for (volumes, targets) in [
+        (json!({"/data":{}}), json!(["/data"])),
+        (
+            json!({"/data":{}, "/data/":{}, "//data///":{}}),
+            json!(["/data"]),
+        ),
+        (
+            json!({"/data":{}, "/other":{}, "//other/":{}}),
+            json!(["/data", "/other"]),
+        ),
+    ] {
+        fs::write(
+            &images,
+            serde_json::to_vec(&json!([{
+                "Id":"sha256:fixture", "RepoTags":["fixture:1"],
+                "Config":{"Volumes":volumes}
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+        let audit = || {
+            let mut cmd = command();
+            cmd.arg("--compose")
+                .arg(&compose)
+                .arg("--images")
+                .arg(&images)
+                .arg("--json");
+            cmd
+        };
+        let output = audit().output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stderr.is_empty());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let warnings = targets.as_array().unwrap().len();
+        assert_eq!(report["complete"], true);
+        assert_eq!(report["services"][0]["image_volumes"], targets);
+        assert_eq!(report["findings"].as_array().unwrap().len(), warnings);
+    }
 }
 
 #[test]
@@ -150,9 +252,10 @@ fn offline_file_options_accept_unusual_filenames() {
     ];
     let names = [
         std::ffi::OsString::from("file with spaces.json"),
+        "non-ascii-é.json".into(),
         "-input.json".into(),
         "./--json".into(),
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         {
             use std::os::unix::ffi::OsStringExt;
             std::ffi::OsString::from_vec(b"non-utf8-\xff.json".to_vec())
@@ -235,7 +338,7 @@ fn fake_docker(script: &str, test: impl FnOnce(&mut Command, &Path) -> Output) -
 fn live_file_option_accepts_unusual_filenames() {
     for name in ["file with spaces.yaml", "-input.yaml", "./--json"] {
         let (output, log) = fake_docker(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$AUDIT_TEST_LOG\"\nexit 3\n",
+            "#!/bin/sh\nprintf '[%s]\\n' \"$@\" >> \"$AUDIT_TEST_LOG\"\nexit 3\n",
             |command, compose| {
                 let dir = compose.parent().unwrap();
                 fs::copy(compose, dir.join(name)).unwrap();
@@ -248,10 +351,10 @@ fn live_file_option_accepts_unusual_filenames() {
         );
         assert_eq!(output.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&output.stderr).contains("Docker failed"));
-        assert!(log.ends_with(&format!(
-            "{} config --format json\n",
-            name.trim_start_matches("./")
-        )));
+        assert_eq!(
+            log,
+            format!("[compose]\n[-f]\n[{name}]\n[config]\n[--format]\n[json]\n")
+        );
     }
 }
 
@@ -438,19 +541,69 @@ fn live_failure_does_not_echo_docker_stderr() {
 
 #[cfg(unix)]
 #[test]
-fn live_file_path_preserves_symlinks_and_compose_project_resolution() {
+fn live_file_paths_preserve_compose_resolution_from_symlinked_working_directories() {
     use std::os::unix::fs::symlink;
-    let (output, log) = fake_docker(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$AUDIT_TEST_LOG\"\nexit 3\n",
-        |command, compose| {
-            let alias = compose.parent().unwrap().join("alias.yaml");
-            symlink(compose, &alias).unwrap();
-            command.arg("--live").arg("-f").arg(alias).output().unwrap()
-        },
-    );
-    assert_eq!(output.status.code(), Some(2));
-    assert!(log.contains("alias.yaml config --format json"));
-    assert!(!log.contains("compose.yaml config --format json"));
+    let script = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$AUDIT_TEST_LOG"
+case "$1 $2" in
+  'compose -f')
+    case "$4" in
+      config) cat "$AUDIT_TEST_COMPOSE" ;;
+      ps) printf 'aaaaaaaaaaaa\n' ;;
+      *) exit 99 ;;
+    esac ;;
+  'image inspect') cat "$AUDIT_TEST_IMAGES" ;;
+  'container inspect') cat "$AUDIT_TEST_CONTAINERS" ;;
+  *) exit 99 ;;
+esac
+"#;
+    for logical_cwd in [true, false] {
+        for case in [
+            "relative",
+            "dot-relative",
+            "symlink",
+            "absolute",
+            "physical",
+        ] {
+            let mut expected = PathBuf::new();
+            let (output, log) = fake_docker(script, |command, compose| {
+                let physical = compose.parent().unwrap().join("physical");
+                fs::create_dir(&physical).unwrap();
+                fs::copy(compose, physical.join("compose.yaml")).unwrap();
+                symlink("compose.yaml", physical.join("alias.yaml")).unwrap();
+                let logical = compose.parent().unwrap().join("logical");
+                symlink(&physical, &logical).unwrap();
+                let cwd = if logical_cwd { &logical } else { &physical };
+                expected = match case {
+                    "relative" => "compose.yaml".into(),
+                    "dot-relative" => "./compose.yaml".into(),
+                    "symlink" => "alias.yaml".into(),
+                    "absolute" => logical.join("alias.yaml"),
+                    _ => physical.join("compose.yaml"),
+                };
+                command
+                    .current_dir(cwd)
+                    .env("PWD", cwd)
+                    .args(["--live", "-f"])
+                    .arg(&expected)
+                    .arg("--json")
+                    .output()
+                    .unwrap()
+            });
+            assert_eq!(output.status.code(), Some(1), "{logical_cwd} {case}");
+            assert!(output.stderr.is_empty());
+            let calls: Vec<_> = log.lines().collect();
+            assert_eq!(calls.len(), 4);
+            assert_eq!(
+                calls[0],
+                format!("compose -f {} config --format json", expected.display())
+            );
+            assert_eq!(
+                calls[2],
+                format!("compose -f {} ps --all --quiet", expected.display())
+            );
+        }
+    }
 }
 
 #[cfg(unix)]

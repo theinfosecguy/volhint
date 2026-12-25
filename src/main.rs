@@ -1,10 +1,11 @@
 mod docker;
 mod input;
 
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::env;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -28,6 +29,7 @@ Exit 0: no warning observed in supported checks; 1: warning(s); 2: incomplete ev
 This does not establish application persistence, backup coverage or upgrade safety.
 Live collection defaults to a 30-second total deadline (1..3600 seconds).
 Each JSON file and Docker output is limited to 64 MiB. Inputs must be regular files.
+Reports are limited to 64 MiB and 100,000 findings; hitting a resource limit exits 2.
 "
 );
 
@@ -168,10 +170,8 @@ fn live(args: &Args) -> Result<Report, String> {
     let docker = docker::Docker::new(args.timeout.unwrap_or(Duration::from_secs(30)))?;
     let mut compose_args = vec!["compose".to_owned()];
     for file in &args.files {
-        let absolute = std::path::absolute(file)
-            .map_err(|_| "Could not make a Compose file path absolute.")?;
-        let absolute = absolute.to_str().ok_or("Compose file path is not UTF-8.")?;
-        compose_args.extend(["-f".to_owned(), absolute.to_owned()]);
+        let file = file.to_str().ok_or("Compose file path is not UTF-8.")?;
+        compose_args.extend(["-f".to_owned(), file.to_owned()]);
     }
     let mut config_args = compose_args.clone();
     config_args.extend([
@@ -236,12 +236,7 @@ fn display(report: &Report) -> String {
     for service in &report.services {
         out.push_str(&format!("\n{}\n", service.service.escape_debug()));
         for mount in &service.configured_mounts {
-            // Configured mounts are rendered from the same redacted report schema as JSON.
-            let mount = serde_json::to_value(mount).expect("serializable mount");
-            out.push_str(&format!(
-                "  configured {}: {} -> {}\n",
-                mount["type"], mount["source"], mount["target"]
-            ));
+            out.push_str(&format!("  configured {mount}\n"));
         }
         if let Some(paths) = &service.image_volumes {
             for path in paths {
@@ -292,6 +287,28 @@ fn display(report: &Report) -> String {
     out
 }
 
+fn write_json(value: &impl Serialize, stdout: &mut impl Write) -> Result<(), String> {
+    let mut budget = volhint::limits::ByteBudget::new(volhint::limits::MAX_REPORT_BYTES - 1);
+    // Check before emitting anything so a size limit never leaves truncated JSON.
+    serde_json::to_writer_pretty(&mut budget, value)
+        .map_err(|_| "Report exceeds the 64 MiB output limit.")?;
+    let mut buffered = BufWriter::new(stdout);
+    serde_json::to_writer_pretty(&mut buffered, value).map_err(|_| "Could not write report.")?;
+    buffered
+        .write_all(b"\n")
+        .and_then(|()| buffered.flush())
+        .map_err(|_| "Could not write report.".into())
+}
+
+fn write_text(text: &str, stdout: &mut impl Write) -> Result<(), String> {
+    if text.len() as u64 > volhint::limits::MAX_REPORT_BYTES {
+        return Err("Report exceeds the 64 MiB output limit.".into());
+    }
+    stdout
+        .write_all(text.as_bytes())
+        .map_err(|_| "Could not write report.".into())
+}
+
 fn run() -> Result<i32, String> {
     let Some(args) = arguments()? else {
         io::stdout()
@@ -319,15 +336,9 @@ fn run() -> Result<i32, String> {
     };
     let mut stdout = io::stdout().lock();
     if args.json {
-        serde_json::to_writer_pretty(&mut stdout, &report)
-            .map_err(|_| "Could not write report.")?;
-        stdout
-            .write_all(b"\n")
-            .map_err(|_| "Could not write report.")?;
+        write_json(&report, &mut stdout)?;
     } else {
-        stdout
-            .write_all(display(&report).as_bytes())
-            .map_err(|_| "Could not write report.")?;
+        write_text(&display(&report), &mut stdout)?;
     }
     Ok(report.exit_code())
 }
@@ -339,5 +350,18 @@ fn main() -> ExitCode {
             let _ = writeln!(io::stderr().lock(), "{}: {error}", env!("CARGO_PKG_NAME"));
             ExitCode::from(if docker::interrupted() { 130 } else { 2 })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_json_leaves_no_partial_output() {
+        let value = "x".repeat(volhint::limits::MAX_REPORT_BYTES as usize);
+        let mut output = Vec::new();
+        assert!(write_json(&value, &mut output).is_err());
+        assert!(output.is_empty());
     }
 }

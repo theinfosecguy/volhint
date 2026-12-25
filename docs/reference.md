@@ -9,8 +9,9 @@ volhint --live -f compose.yaml --json
 volhint --live -f compose.yaml -f override.yaml --timeout 60 --json
 ```
 
-`-f` can be repeated in the same order as `docker compose`. Omit `--json` for a
-readable inventory. `--help` or `-h` prints usage and the installed version.
+`-f` paths are passed unchanged to `docker compose` and can be repeated in the
+same order. Omit `--json` for a readable inventory. `--help` or `-h` prints usage
+and the installed version.
 Live inspection requires local images, Docker daemon access, and the Compose
 plugin. Volhint uses Docker's normal connection environment and invokes only
 these read operations:
@@ -62,7 +63,7 @@ option name.
 | --- | --- |
 | `CSA001` | Image-declared volume has no exact explicit mount. |
 | `CSA002` | Image-declared child volume hides part of a parent mount. |
-| `CSA003` | Compose explicitly requests an anonymous volume. |
+| `CSA003` | Compose requests an anonymous volume, or container evidence proves one is deployed. |
 | `CSA004` | Required image metadata is unavailable. |
 | `CSA005` | Observed mount or image differs from the supplied desired configuration. |
 | `CSA006` | Evidence is missing, unassociated, or insufficient to assess a mount. |
@@ -75,6 +76,10 @@ or incomplete evidence; incomplete evidence takes precedence over warnings.
 Operational errors go to stderr; a report is emitted only after inputs have
 been collected successfully.
 
+Text reports show configured mount paths and `ro`/`rw` modes, with
+`<anonymous>`, `<memory>`, or `<missing>` for absent sources. Terminal control
+characters in text reports and comparisons are escaped.
+
 The JSON schema has `schema_version: 1`, `complete`,
 `actual_mounts_requested`, `services`, and `findings`. `complete` describes this
 check's evidence, not overall persistence safety. No deployed containers is a
@@ -83,6 +88,10 @@ valid preflight state, and appears as an empty `containers` list. Without
 
 ## Deliberate limits
 
+- Reports have a 64 MiB output limit and an analysis budget of 100,000 findings
+  and 64 MiB of expanded evidence. Reaching an analysis budget retains the findings
+  collected so far, adds an unknown finding and exits 2. Remaining evidence is
+  not assessed. Oversized rendered output is rejected before any report is written.
 - Linux container paths only. Path comparison uses components (`/data` is not
   `/database`); repeated separators and trailing slashes are normalized. `.` and
   `..` components are reported as unknown rather than guessed across symlinks.
@@ -100,9 +109,12 @@ valid preflight state, and appears as an empty `containers` list. Without
   these mounts; Volhint does not interpret them.
 - A volume's name shape never determines its origin. Actual `HostConfig` and
   `Config.Volumes` evidence distinguish anonymous storage from an explicit or
-  reused volume. Compose may explicitly reattach a previously anonymous volume;
-  that is labeled `explicit_or_reused_volume`, not asserted to have a known
-  original provenance. Missing origin evidence makes the report incomplete.
+  reused volume. Named-volume classification requires the observed engine name
+  to match the resolved Compose volume name. Proven anonymous volumes remain
+  warnings even when image metadata is missing. Compose may explicitly reattach
+  a previously anonymous volume; that is labeled `explicit_or_reused_volume`,
+  not asserted to have a known original provenance. Missing origin evidence
+  makes the report incomplete.
 - Bind sources are compared as paths, without resolving host symlinks or remote
   daemon mappings. A path difference needs manual verification.
 - Live collection has a 30-second total deadline across Docker commands. Use
