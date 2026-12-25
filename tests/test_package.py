@@ -77,12 +77,14 @@ class PackagingTests(unittest.TestCase):
                         self.assertEqual(bundle.getmember(executable).mode, 0o755)
                         for path, expected in fixtures.items():
                             self.assertEqual(bundle.extractfile(f'{prefix}/{path}').read(), expected)
-                self.assertEqual(len(items), 13)
+                self.assertEqual(len(items), 16)
                 self.assertTrue(any(p.endswith('/LICENSE') for p in items))
                 self.assertTrue(any(p.endswith('/CHANGELOG.md') for p in items))
                 self.assertTrue(any(p.endswith('/SECURITY.md') for p in items))
                 self.assertTrue(any(p.endswith('/docs/reference.md') for p in items))
                 self.assertTrue(any(p.endswith('/docs/report.schema.json') for p in items))
+                for schema in ['diff', 'baseline', 'orphans']:
+                    self.assertTrue(any(p.endswith(f'/docs/{schema}.schema.json') for p in items))
                 self.assertTrue(any(p.endswith('/docs/workflows.md') for p in items))
                 self.assertTrue(any(p.endswith('/docs/postgresql.md') for p in items))
                 self.assertFalse(any('..' in Path(p).parts or p.startswith('/') for p in items))

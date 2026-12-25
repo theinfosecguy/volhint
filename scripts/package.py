@@ -122,6 +122,7 @@ def package(binary, target, output, tag=None):
         (ROOT / path, path, 0o644) for path in (
             'README.md', 'LICENSE', 'CONTRIBUTING.md', 'CHANGELOG.md', 'SECURITY.md',
             'docs/reference.md', 'docs/workflows.md', 'docs/postgresql.md', 'docs/report.schema.json',
+            'docs/diff.schema.json', 'docs/baseline.schema.json', 'docs/orphans.schema.json',
             'tests/fixtures/shadowed-compose.json', 'tests/fixtures/images.json',
             'tests/fixtures/shadowed-containers.json',
         )
