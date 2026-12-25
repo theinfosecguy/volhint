@@ -140,7 +140,7 @@ impl Baseline {
         let mut services = BTreeSet::new();
         let mut total = 0usize;
         for service in &self.services {
-            if !identifier(&service.service) || !services.insert(&service.service) {
+            if !compose_key(&service.service) || !services.insert(&service.service) {
                 return Err("Invalid or duplicate baseline service.");
             }
             service.context.validate(self.actual_mounts_requested)?;
@@ -337,8 +337,10 @@ impl ServiceContext {
                 ) {
                     return Err("Invalid baseline mount classification.");
                 }
-                if mount.kind == "volume" && mount.source.is_none() {
-                    return Err("Observed volume source is missing.");
+                if mount.kind == "volume"
+                    && mount.source.as_deref().is_none_or(|name| !identifier(name))
+                {
+                    return Err("Observed volume source is missing or invalid.");
                 }
             }
         }
@@ -347,10 +349,18 @@ impl ServiceContext {
 }
 
 fn identifier(value: &str) -> bool {
+    value
+        .bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && compose_key(value)
+}
+
+fn compose_key(value: &str) -> bool {
     !value.is_empty()
-        && value.bytes().enumerate().all(|(index, byte)| {
-            byte.is_ascii_alphanumeric() || index > 0 && matches!(byte, b'_' | b'.' | b'-')
-        })
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
 }
 
 fn text(value: &str) -> bool {
@@ -383,7 +393,7 @@ fn source(kind: &str, value: Option<&str>) -> Result<(), &'static str> {
     match (kind, value) {
         ("bind", Some(value)) => path(value),
         ("volume", None) | ("tmpfs", None) => Ok(()),
-        ("volume", Some(value)) if identifier(value) => Ok(()),
+        ("volume", Some(value)) if compose_key(value) => Ok(()),
         _ => Err("Invalid baseline mount type or source."),
     }
 }
