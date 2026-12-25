@@ -1,6 +1,8 @@
 use crate::{Report, ServiceReport, normalize_path};
 use serde::{Deserialize, Serialize};
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound::{Included, Unbounded};
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -192,7 +194,7 @@ impl Baseline {
             .collect();
         let mut warnings = BTreeMap::<_, Vec<usize>>::new();
         let mut unknown_services = BTreeSet::new();
-        let mut unknown_targets = BTreeMap::<_, BTreeSet<String>>::new();
+        let mut unknown_targets = BTreeMap::<_, BTreeMap<String, usize>>::new();
         for (index, finding) in report.findings.iter().enumerate() {
             if finding.level == "warning" {
                 warnings
@@ -207,7 +209,11 @@ impl Baseline {
                 if let Some(service) = finding.service.as_deref()
                     && let Some(Ok(target)) = finding.target.as_deref().map(normalize_path)
                 {
-                    unknown_targets.entry(service).or_default().insert(target);
+                    let length = target.len();
+                    unknown_targets
+                        .entry(service)
+                        .or_default()
+                        .insert(target, length);
                 } else {
                     unknown_services.insert(finding.service.as_deref());
                 }
@@ -255,9 +261,10 @@ impl Baseline {
                     && unknown_targets
                         .get(previous.service.as_str())
                         .is_some_and(|targets| {
-                            targets.contains(target)
-                                || covering(&before.configured, target)
-                                    .is_some_and(|parent| targets.contains(&parent.target))
+                            covering(targets, target).is_some_and(|&length| {
+                                covering(&before.configured, target)
+                                    .is_none_or(|parent| length >= parent.target.len())
+                            })
                         })
                 {
                     continue;
@@ -550,14 +557,17 @@ impl<'a> ContextIndex<'a> {
     }
 }
 
-fn covering<'a, T>(index: &'a BTreeMap<&str, T>, target: &'a str) -> Option<&'a T> {
+fn covering<'a, K: Borrow<str> + Ord, T>(index: &'a BTreeMap<K, T>, target: &str) -> Option<&'a T> {
     let mut upper = target;
     loop {
-        let (path, value) = index.range(..=upper).next_back()?;
-        if *path == "/"
-            || *path == target
+        let (path, value) = index
+            .range::<str, _>((Unbounded, Included(upper)))
+            .next_back()?;
+        let path: &str = path.borrow();
+        if path == "/"
+            || path == target
             || target
-                .strip_prefix(*path)
+                .strip_prefix(path)
                 .is_some_and(|rest| rest.starts_with('/'))
         {
             return Some(value);

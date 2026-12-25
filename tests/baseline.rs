@@ -796,4 +796,34 @@ fn unknown_target_evidence_blocks_only_affected_warning_reviews() {
             "{target:?}"
         );
     }
+    let mut deep = original.clone();
+    deep.services[0].image_volumes = Some(vec!["/data/x/db".into()]);
+    deep.services[0].containers[0].mounts[1].target = "/data/x/db".into();
+    deep.findings[0].target = Some("/data/x/db".into());
+    let baseline = Baseline::from_report(&deep).unwrap();
+    for target in ["/data/x", "/", "/data/x-other"] {
+        let mut changed = deep.clone();
+        changed.complete = false;
+        changed.services[0].containers[0].mounts.push(
+            serde_json::from_value(json!({
+                "kind":"bind", "source":"/unexpected", "target":target,
+                "classification":"bind", "read_only":false
+            }))
+            .unwrap(),
+        );
+        changed.findings.push(Finding {
+            code: "CSA006".into(),
+            level: "unknown".into(),
+            service: Some("db".into()),
+            target: Some(target.into()),
+            message: "Unconfigured bind.".into(),
+            baseline_status: None,
+        });
+        let summary = baseline.apply(&changed).unwrap();
+        assert_eq!(
+            summary.existing_warnings,
+            usize::from(target != "/data/x"),
+            "{target}"
+        );
+    }
 }
