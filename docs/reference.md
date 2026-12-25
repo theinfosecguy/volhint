@@ -70,7 +70,7 @@ Compose JSON to associate the supplied image inspection. Offline inspection does
 not infer default image names from project and service names.
 
 With `--compose` and `--images` only, the report compares configuration and image
-declarations without checking deployed mounts. File options require a path;
+declarations without checking deployed mounts. File options accept a path or `-` for standard input;
 use an explicit relative path such as `./--json` for a filename that is also an
 option name.
 
@@ -182,3 +182,18 @@ retaining all findings. Incomplete evidence still exits 2. See the
 
 For checks, stress workloads, and the isolated state-changing Docker lifecycle
 test, see [CONTRIBUTING.md](../CONTRIBUTING.md).
+
+
+## Pipe resolved input without saving captures
+
+```sh
+docker compose config --format json | volhint --compose - --images images.json
+volhint --compose <(docker compose config --format json) \
+  --images <(docker image inspect your-image:tag) --json
+```
+
+The second form uses Bash process substitution on Unix. Each stream retains the
+64 MiB input cap and defaults to a 30-second read deadline (`--timeout SECONDS`).
+Use `-` for only one input per invocation. A producer that stays open after
+writing JSON must close its output before the deadline. Docker JSON and reports
+can contain local names and paths; pipe only trusted producers.

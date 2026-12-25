@@ -1379,7 +1379,7 @@ fn oversized_json_files_and_invalid_timeouts_are_rejected() {
 
 #[cfg(unix)]
 #[test]
-fn named_pipe_inputs_are_rejected_without_waiting_for_a_writer() {
+fn empty_pipe_inputs_fail_without_waiting_for_a_writer() {
     let dir = Temp::new();
     let fifo = dir.0.join("input.json");
     assert!(
@@ -1400,7 +1400,7 @@ fn named_pipe_inputs_are_rejected_without_waiting_for_a_writer() {
     .output();
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("regular file"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid Compose JSON"));
 }
 
 fn baseline_scope_inputs() -> (Value, Value) {

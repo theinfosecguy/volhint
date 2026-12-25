@@ -9,10 +9,14 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
 use volhint::baseline::{Baseline, BaselineSummary};
 use volhint::compare::{Comparison, compare};
 use volhint::{Compose, Container, Image, Report, audit};
+
+static STDIN_READ: AtomicBool = AtomicBool::new(false);
 
 const HELP: &str = concat!(
     env!("CARGO_PKG_NAME"),
@@ -37,7 +41,7 @@ Exit 0: no warning observed in supported checks; 1: warning(s); 2: incomplete ev
 Diff exits 1 for changes. With --baseline, only new warnings cause exit 1; all findings remain visible.
 This does not establish application persistence, backup coverage or upgrade safety.
 Live collection defaults to a 30-second total deadline (1..3600 seconds).
-Each JSON file and Docker output is limited to 64 MiB. Inputs must be regular files.
+Each JSON file and Docker output is limited to 64 MiB. Use - for one stdin input; Unix pipes are accepted with a bounded read deadline.
 Reports are limited to 64 MiB and 100,000 findings or comparison changes; hitting a resource limit exits 2.
 "
 );
@@ -128,14 +132,8 @@ fn arguments() -> Result<Option<Args>, String> {
         {
             return Err("Live mode requires -f and does not accept offline JSON inputs.".into());
         }
-    } else if args.compose.is_none()
-        || args.images.is_none()
-        || !args.files.is_empty()
-        || args.timeout.is_some()
-    {
-        return Err(
-            "Offline mode requires --compose and --images; -f and --timeout require --live.".into(),
-        );
+    } else if args.compose.is_none() || args.images.is_none() || !args.files.is_empty() {
+        return Err("Offline mode requires --compose and --images; -f requires --live.".into());
     }
     Ok(Some(args))
 }
@@ -149,7 +147,14 @@ fn parse<T: DeserializeOwned>(bytes: &[u8], label: &str) -> Result<T, String> {
     })
 }
 
-fn read<T: DeserializeOwned>(path: &PathBuf, label: &str) -> Result<T, String> {
+fn read<T: DeserializeOwned>(path: &PathBuf, label: &str, timeout: Duration) -> Result<T, String> {
+    if path.as_os_str() == "-" {
+        if STDIN_READ.swap(true, Ordering::Relaxed) {
+            return Err("Standard input can only supply one JSON input per invocation.".into());
+        }
+        let bytes = stream(std::io::stdin(), label, timeout)?;
+        return parse(&bytes, label);
+    }
     let mut options = File::options();
     options.read(true);
     #[cfg(unix)]
@@ -164,9 +169,23 @@ fn read<T: DeserializeOwned>(path: &PathBuf, label: &str) -> Result<T, String> {
     let metadata = file
         .metadata()
         .map_err(|_| format!("Could not inspect {label} JSON file."))?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::FileTypeExt;
+        if metadata.file_type().is_fifo() {
+            let fd = file.as_raw_fd();
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0
+            {
+                return Err(format!("Could not open {label} JSON stream."));
+            }
+            return parse(&stream(file, label, timeout)?, label);
+        }
+    }
     if !metadata.is_file() {
         return Err(format!(
-            "The {label} JSON input must be a readable regular file."
+            "The {label} JSON input must be a readable regular file or pipe."
         ));
     }
     if metadata.len() > input::MAX_BYTES {
@@ -180,6 +199,18 @@ fn read<T: DeserializeOwned>(path: &PathBuf, label: &str) -> Result<T, String> {
         }
     })?;
     parse(&bytes, label)
+}
+
+fn stream(
+    reader: impl io::Read + Send + 'static,
+    label: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    input::read_timed(reader, timeout).map_err(|error| match error.kind() {
+        io::ErrorKind::TimedOut => format!("Timed out reading {label} JSON input."),
+        io::ErrorKind::InvalidData => format!("The {label} JSON input exceeds the 64 MiB limit."),
+        _ => format!("Could not read {label} JSON input."),
+    })
 }
 
 fn live(args: &Args) -> Result<Report, String> {
@@ -482,14 +513,14 @@ fn saved_command(command: &str) -> Result<i32, String> {
         }
         .into());
     }
-    let report: Report = read(&paths[0], "saved audit report")?;
+    let report: Report = read(&paths[0], "saved audit report", Duration::from_secs(30))?;
     let mut stdout = io::stdout().lock();
     if command == "baseline" {
         let baseline = Baseline::from_report(&report).map_err(str::to_owned)?;
         write_json(&baseline, &mut stdout)?;
         return Ok(0);
     }
-    let after: Report = read(&paths[1], "saved audit report")?;
+    let after: Report = read(&paths[1], "saved audit report", Duration::from_secs(30))?;
     let comparison = compare(&report, &after)?;
     if json {
         write_json(&comparison, &mut stdout)?;
@@ -517,21 +548,24 @@ fn run() -> Result<i32, String> {
             .map_err(|_| "Could not write help.")?;
         return Ok(0);
     };
+    let timeout = args.timeout.unwrap_or(Duration::from_secs(30));
     let mut report = if args.live {
         live(&args)?
     } else {
         let compose: Compose = read(
             args.compose.as_ref().expect("validated arguments"),
             "Compose",
+            timeout,
         )?;
         let images: Vec<Image> = read(
             args.images.as_ref().expect("validated arguments"),
             "image inspection",
+            timeout,
         )?;
         let containers: Option<Vec<Container>> = args
             .containers
             .as_ref()
-            .map(|p| read(p, "container inspection"))
+            .map(|p| read(p, "container inspection", timeout))
             .transpose()?;
         audit(&compose, &images, containers.as_deref())
     };
@@ -539,7 +573,7 @@ fn run() -> Result<i32, String> {
         .baseline
         .as_ref()
         .map(|path| {
-            let baseline: Baseline = read(path, "reviewed baseline")?;
+            let baseline: Baseline = read(path, "reviewed baseline", timeout)?;
             baseline.apply(&report).map_err(str::to_owned)
         })
         .transpose()?;
