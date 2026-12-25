@@ -874,16 +874,17 @@ fn closed_diagnostic_stream_keeps_error_exit_status() {
 
 #[cfg(unix)]
 fn fixture_interpreter_available(interpreter: &Path) -> bool {
-    let available = interpreter
-        .try_exists()
-        .expect("could not check fixture interpreter");
-    if !available {
-        eprintln!(
-            "skipping test: fixture interpreter {} is not installed",
-            interpreter.display()
-        );
+    match fs::symlink_metadata(interpreter) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!(
+                "skipping test: fixture interpreter {} is not installed",
+                interpreter.display()
+            );
+            false
+        }
+        Err(error) => panic!("could not check fixture interpreter: {error}"),
     }
-    available
 }
 
 #[cfg(unix)]
@@ -897,6 +898,13 @@ fn fixture_interpreter_guard_only_skips_missing_paths() {
     assert_eq!(
         Command::new(&interpreter).status().unwrap_err().kind(),
         std::io::ErrorKind::PermissionDenied
+    );
+    fs::remove_file(&interpreter).unwrap();
+    std::os::unix::fs::symlink(dir.0.join("missing"), &interpreter).unwrap();
+    assert!(fixture_interpreter_available(&interpreter));
+    assert_eq!(
+        Command::new(&interpreter).status().unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
     );
 }
 
