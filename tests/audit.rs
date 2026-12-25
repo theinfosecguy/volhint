@@ -39,7 +39,7 @@ fn deployed_findings_identify_only_the_affected_replica() {
         (
             "/HostConfig",
             json!({"Mounts":[{"Target":"/data/db","VolumeOptions":{"Subpath":"child"}}]}),
-            "Observed volume subpath",
+            "Volume subpath options",
         ),
         (
             "/Mounts",

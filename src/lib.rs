@@ -1008,7 +1008,14 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 match inheritance.resolve(container, &mut report) {
                     Ok(mounts) => Some(mounts),
                     Err(reason) => {
-                        report.finding("CSA006", "unknown", Some(name), None, reason);
+                        report.finding(
+                            "CSA006",
+                            "unknown",
+                            Some(name),
+                            Some(container_name),
+                            None,
+                            reason,
+                        );
                         None
                     }
                 }
@@ -1017,8 +1024,8 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
             };
             if !inheritance_unknown && (!expected_links.is_empty() || has_inherited) {
                 match inheritance.links(container, &mut report) {
-                    Ok(actual) if actual != expected_links => report.finding("CSA005", "warning", Some(name), None, "Observed volumes_from source containers or access modes differ from Compose."),
-                    Err(reason) => report.finding("CSA006", "unknown", Some(name), None, reason),
+                    Ok(actual) if actual != expected_links => report.finding("CSA005", "warning", Some(name), Some(container_name), None, "Observed volumes_from source containers or access modes differ from Compose."),
+                    Err(reason) => report.finding("CSA006", "unknown", Some(name), Some(container_name), None, reason),
                     _ => {}
                 }
             }
@@ -1238,7 +1245,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                         "named_volume"
                     }
                     "volume" => origins
-                        .get(&target)
+                        .get(&actual.destination)
                         .copied()
                         .unwrap_or("volume_origin_unknown"),
                     _ => "unsupported",
@@ -1319,6 +1326,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                         .and_then(|p| normalize_bind_source(p).ok())
                         != configured.source;
                 } else if configured.kind == "volume"
+                    && actual.kind == "volume"
                     && configured.source.as_ref().is_some_and(|s| !s.is_empty())
                 {
                     if let Some(expected) = configured.resolved_source.as_ref() {

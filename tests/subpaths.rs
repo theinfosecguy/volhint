@@ -232,3 +232,31 @@ fn observed_subpath_is_part_of_warning_baseline_context() {
     assert_eq!(summary.existing_warnings, 0);
     assert_eq!(summary.new_warnings, 2);
 }
+
+#[test]
+fn subpath_options_cannot_prove_content_for_a_different_volume() {
+    for (path, options) in [
+        ("tree/child", json!({"Subpath":"tree/child"})),
+        ("", json!({"Subpath":""})),
+        ("", json!({})),
+    ] {
+        let actual = container(options);
+        assert_eq!(inspect(desired(path), Some(actual.clone())).exit_code(), 0);
+        let mut conflicting = actual;
+        conflicting[0]["HostConfig"]["Mounts"][0]["Source"] = json!("unrelated-volume");
+        let report = inspect(desired(path), Some(conflicting));
+        assert!(!report.complete);
+        assert_eq!(report.exit_code(), 2);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.code == "CSA007")
+        );
+        assert!(
+            serde_json::to_value(&report).unwrap()["services"][0]["containers"][0]["mounts"][0]
+                .get("subpath")
+                .is_none()
+        );
+    }
+}
