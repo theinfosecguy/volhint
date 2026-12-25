@@ -1,7 +1,9 @@
+use crate::limits::{ByteBudget, MAX_FINDINGS, MAX_REPORT_BYTES};
 use crate::{ContainerReport, Mount, ObservedMount, Report, ServiceReport, normalize_path};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 
 #[derive(Serialize)]
 pub struct Comparison {
@@ -9,6 +11,10 @@ pub struct Comparison {
     pub complete: bool,
     pub changes: Vec<Change>,
     pub uncertainties: BTreeSet<String>,
+    #[serde(skip)]
+    used_bytes: u64,
+    #[serde(skip)]
+    limited: bool,
 }
 
 #[derive(Serialize)]
@@ -47,9 +53,26 @@ impl Comparison {
         before: Option<Value>,
         after: Option<Value>,
     ) {
-        if before == after {
+        if self.limited || before == after {
             return;
         }
+        let mut budget = ByteBudget::new(MAX_REPORT_BYTES.saturating_sub(self.used_bytes));
+        // Reserve field names, punctuation and the fixed uncertainty messages as well as values.
+        if self.changes.len() >= MAX_FINDINGS
+            || budget.write_all(&[0; 256]).is_err()
+            || serde_json::to_writer(
+                &mut budget,
+                &(area, service, container, target, &before, &after),
+            )
+            .is_err()
+        {
+            self.limited = true;
+            self.uncertain(
+                "Comparison resource limit reached; remaining changes were not assessed.",
+            );
+            return;
+        }
+        self.used_bytes = MAX_REPORT_BYTES - budget.remaining();
         self.changes.push(Change {
             kind: if before.is_none() {
                 "added"
@@ -135,6 +158,9 @@ fn compare_container(
     before: Option<&ContainerReport>,
     after: Option<&ContainerReport>,
 ) {
+    if comparison.limited {
+        return;
+    }
     let name = after.or(before).map(|container| container.name.as_str());
     let before_image = before
         .and_then(|container| container.image.as_deref())
@@ -166,6 +192,9 @@ fn compare_container(
         .map(|mount| (mount.target.as_str(), mount))
         .collect();
     for target in keys(&before, &after) {
+        if comparison.limited {
+            break;
+        }
         let left = before.get(target).copied();
         let right = after.get(target).copied();
         let mut left_value = left.map(|mount| observed(mount, comparison));
@@ -204,6 +233,9 @@ fn compare_containers(
     before: Option<&ServiceReport>,
     after: Option<&ServiceReport>,
 ) {
+    if comparison.limited {
+        return;
+    }
     let mut left = BTreeMap::new();
     let mut right = BTreeMap::new();
     for (report, map) in [(before, &mut left), (after, &mut right)] {
@@ -274,6 +306,8 @@ pub fn compare(before: &Report, after: &Report) -> Result<Comparison, String> {
         complete: true,
         changes: Vec::new(),
         uncertainties: BTreeSet::new(),
+        used_bytes: 1024,
+        limited: false,
     };
     if !before.complete || !after.complete {
         comparison.uncertain("One or both reports contain incomplete audit evidence.");
@@ -296,6 +330,9 @@ pub fn compare(before: &Report, after: &Report) -> Result<Comparison, String> {
         .map(|service| (service.service.as_str(), service))
         .collect();
     for service in keys(&left, &right) {
+        if comparison.limited {
+            break;
+        }
         let before = left.get(service).copied();
         let after = right.get(service).copied();
         let mut before_state = before.map(|service| service_state(service, &mut comparison));
@@ -323,6 +360,9 @@ pub fn compare(before: &Report, after: &Report) -> Result<Comparison, String> {
             .map(|mount| (mount.target.as_str(), mount))
             .collect();
         for target in keys(&before_mounts, &after_mounts) {
+            if comparison.limited {
+                break;
+            }
             let before_mount = before_mounts.get(target).copied();
             let after_mount = after_mounts.get(target).copied();
             let mut before = before_mounts
@@ -379,6 +419,9 @@ pub fn compare(before: &Report, after: &Report) -> Result<Comparison, String> {
                 .flat_map(|service| service.image_volumes.iter().flatten())
                 .collect();
             for target in before_volumes.symmetric_difference(&after_volumes) {
+                if comparison.limited {
+                    break;
+                }
                 comparison.change(
                     "image_volume",
                     service,

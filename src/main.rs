@@ -38,7 +38,7 @@ Diff exits 1 for changes. With --baseline, only new warnings cause exit 1; all f
 This does not establish application persistence, backup coverage or upgrade safety.
 Live collection defaults to a 30-second total deadline (1..3600 seconds).
 Each JSON file and Docker output is limited to 64 MiB. Inputs must be regular files.
-Reports are limited to 64 MiB and 100,000 findings; hitting a resource limit exits 2.
+Reports are limited to 64 MiB and 100,000 findings or comparison changes; hitting a resource limit exits 2.
 "
 );
 

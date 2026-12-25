@@ -101,8 +101,8 @@ retaining all findings. Incomplete evidence still exits 2. See the
 ## Deliberate limits
 
 - Reports have a 64 MiB output limit and an analysis budget of 100,000 findings
-  and 64 MiB of expanded evidence. Reaching an analysis budget retains the findings
-  collected so far, adds an unknown finding and exits 2. Remaining evidence is
+  or comparison changes and 64 MiB of expanded evidence. Reaching an analysis
+  budget retains collected results, adds an unknown finding or uncertainty, and exits 2. Remaining evidence is
   not assessed. Oversized rendered output is rejected before any report is written.
 - Linux container paths only. Path comparison uses components (`/data` is not
   `/database`); repeated separators and trailing slashes are normalized. `.` and

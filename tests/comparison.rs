@@ -352,3 +352,71 @@ fn large_inventory_compares_every_target() {
     assert_eq!(result.exit_code(), 1);
     assert_eq!(result.changes.len(), 20_000);
 }
+
+#[test]
+fn changed_mounts_cannot_expand_shared_service_or_container_names_without_bound() {
+    for deployed in [false, true] {
+        let mut before = snapshot();
+        before["services"][0]["service"] = json!("s".repeat(32_768));
+        let mounts = (0..10_000).map(|i| {
+            if deployed {
+                json!({"kind":"tmpfs","target":format!("/p{i}"),"classification":"tmpfs","read_only":false})
+            } else {
+                json!({"type":"tmpfs","target":format!("/p{i}"),"read_only":false})
+            }
+        }).collect::<Vec<_>>();
+        before["actual_mounts_requested"] = json!(deployed);
+        let pointer = if deployed {
+            before["services"][0]["containers"][0]["name"] = json!("c".repeat(32_768));
+            "/services/0/containers/0/mounts"
+        } else {
+            before["services"][0]["containers"] = json!([]);
+            "/services/0/configured_mounts"
+        };
+        *before.pointer_mut(pointer).unwrap() = json!(mounts);
+        let mut after = before.clone();
+        for mount in after.pointer_mut(pointer).unwrap().as_array_mut().unwrap() {
+            mount["read_only"] = json!(true);
+        }
+        let before = report(before);
+        let after = report(after);
+        assert_eq!(compare(&before, &before).unwrap().exit_code(), 0);
+        let result = compare(&before, &after).unwrap();
+        assert_eq!(result.exit_code(), 2);
+        assert!(!result.changes.is_empty());
+        assert!(result.changes.len() < 2_100);
+        assert!(
+            result
+                .uncertainties
+                .iter()
+                .any(|reason| reason.contains("resource limit"))
+        );
+        assert!(
+            serde_json::to_vec(&result).unwrap().len() < volhint::limits::MAX_REPORT_BYTES as usize
+        );
+    }
+}
+
+#[test]
+fn comparison_count_limit_preserves_changes_and_marks_the_result_incomplete() {
+    let mut before = snapshot();
+    before["actual_mounts_requested"] = json!(false);
+    before["services"][0]["containers"] = json!([]);
+    before["services"][0]["configured_mounts"] = json!(
+        (0..=volhint::limits::MAX_FINDINGS)
+            .map(|i| json!({"type":"tmpfs","target":format!("/p{i}"),"read_only":false}))
+            .collect::<Vec<_>>()
+    );
+    let mut after = before.clone();
+    for mount in after["services"][0]["configured_mounts"]
+        .as_array_mut()
+        .unwrap()
+    {
+        mount["read_only"] = json!(true);
+    }
+    let result = compare(&report(before), &report(after)).unwrap();
+    assert_eq!(result.exit_code(), 2);
+    assert_eq!(result.changes.len(), volhint::limits::MAX_FINDINGS);
+    assert!(result.changes.iter().all(|change| change.kind == "changed"));
+    assert_eq!(result.uncertainties.len(), 1);
+}
