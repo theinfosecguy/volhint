@@ -3699,6 +3699,10 @@ fn sarif_preserves_warning_context_and_omits_invented_source_locations() {
     let run = &log["runs"][0];
     assert_eq!(run["tool"]["driver"]["name"], "volhint");
     assert_eq!(run["tool"]["driver"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        run["tool"]["driver"]["informationUri"],
+        "https://github.com/theinfosecguy/volhint"
+    );
     assert_eq!(run["tool"]["driver"]["rules"].as_array().unwrap().len(), 8);
     assert_eq!(run["results"][0]["ruleId"], "VH002");
     assert_eq!(run["results"][0]["level"], "warning");
