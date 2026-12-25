@@ -197,9 +197,9 @@ retaining all findings. Incomplete evidence still exits 2. See the
   Cleanup cannot cover a process deliberately escaping that group, or SIGKILL
   sent to the inspector itself.
 - Each offline JSON input and each Docker command's stdout is limited to 64 MiB.
-  Offline inputs must be regular files. Docker receives closed stdin, and its
-  stderr is discarded without buffering. These bounds do not limit the Docker
-  daemon's own resource consumption.
+  Offline inputs may be regular files, stdin (`-`), or named pipes. Docker
+  receives closed stdin, and its stderr is discarded without buffering. These
+  bounds do not limit the Docker daemon's own resource consumption.
 - The report does not serialize environment variables or their values. Raw
   Docker stderr is omitted because interpolation errors may include expanded
   values. Reports still expose service names, image names, paths, and volume
