@@ -19,11 +19,13 @@ fn opt_in_distinguishes_emitted_incomplete_reports_without_changing_output() {
     let images = images.to_str().unwrap();
     let dir = std::env::temp_dir().join(format!("volhint-exit-policy-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
-    let missing = dir.join("missing-images.json");
-    fs::write(&missing, b"[]").unwrap();
+    let missing = dir.join("mixed-compose.json");
+    let mut mixed: Value = serde_json::from_slice(&fs::read(compose).unwrap()).unwrap();
+    mixed["services"]["unknown"] = json!({"image":"missing:1"});
+    fs::write(&missing, serde_json::to_vec(&mixed).unwrap()).unwrap();
     let missing = missing.to_str().unwrap();
-    for (image_path, expected, distinct) in [(images, 1, 1), (missing, 2, 3)] {
-        let arguments = ["--compose", compose, "--images", image_path, "--json"];
+    for (compose_path, expected, distinct) in [(compose, 1, 1), (missing, 2, 3)] {
+        let arguments = ["--compose", compose_path, "--images", images, "--json"];
         let original = run(&arguments);
         let changed = run(&[&arguments[..], &["--distinct-exit-codes"]].concat());
         assert_eq!(original.status.code(), Some(expected));
