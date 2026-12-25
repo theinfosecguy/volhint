@@ -3,6 +3,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub mod limits;
+pub mod snapshot;
 
 #[derive(Deserialize)]
 pub struct Compose {
@@ -139,7 +140,7 @@ struct ActualMount {
     rw: Option<bool>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Report {
     schema_version: u8,
     pub complete: bool,
@@ -152,7 +153,7 @@ pub struct Report {
     limited: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct ServiceReport {
     pub service: String,
     pub image: Option<String>,
@@ -161,25 +162,29 @@ pub struct ServiceReport {
     pub containers: Vec<ContainerReport>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct ContainerReport {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     pub mounts: Vec<ObservedMount>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct ObservedMount {
     pub kind: String,
     pub source: Option<String>,
     pub target: String,
-    pub classification: &'static str,
+    pub classification: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Finding {
-    pub code: &'static str,
-    pub level: &'static str,
+    pub code: String,
+    pub level: String,
     pub service: Option<String>,
     pub target: Option<String>,
     pub message: String,
@@ -191,8 +196,8 @@ impl Report {
             self.limited = true;
             self.complete = false;
             self.findings.push(Finding {
-                code: "CSA006",
-                level: "unknown",
+                code: "CSA006".into(),
+                level: "unknown".into(),
                 service: None,
                 target: None,
                 message: "The audit reached its report resource limit; remaining evidence was not assessed.".into(),
@@ -230,8 +235,8 @@ impl Report {
             return;
         }
         let finding = Finding {
-            code,
-            level,
+            code: code.to_owned(),
+            level: level.to_owned(),
             service: service.map(str::to_owned),
             target: target.map(str::to_owned),
             message: message.into(),
@@ -854,7 +859,8 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                         actual.source.clone()
                     },
                     target,
-                    classification,
+                    classification: classification.to_owned(),
+                    read_only: actual.rw.map(|rw| !rw),
                 });
             }
             for configured in &mounts {
@@ -898,6 +904,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
             let container_report = ContainerReport {
                 id: container.id.clone(),
                 name: container.name.clone(),
+                image: container.image.clone(),
                 mounts: observed,
             };
             if !report.reserve(&container_report) {
