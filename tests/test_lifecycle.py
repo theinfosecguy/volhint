@@ -189,7 +189,7 @@ class WorkflowOracleUnitTests(unittest.TestCase):
                 after = json.loads(json.dumps(left))
                 after['services'][0]['containers'][0]['mounts'][0]['source'] = source + '-changed'
                 self.assertEqual(runner.expected_baseline_summary(left, after)['new_warnings'], 1)
-        before['findings'][0].update(code='CSA005', target=None)
+        before['findings'][0].update(code='VH005', target=None)
         after = json.loads(json.dumps(before))
         after['services'][0]['containers'][0]['image'] = 'sha256:new-drift'
         self.assertEqual(runner.expected_baseline_summary(before, after)['new_warnings'], 1)

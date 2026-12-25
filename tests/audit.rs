@@ -1237,7 +1237,7 @@ fn foreign_or_unlabelled_container_is_not_misassociated() {
     let finding = report
         .findings
         .iter()
-        .find(|finding| finding.code == "CSA006")
+        .find(|finding| finding.code == "VH006")
         .unwrap();
     assert!(finding.message.contains("/fixture-db-1"));
     assert!(finding.message.contains("aaaaaaaaaaaa"));
@@ -1257,7 +1257,7 @@ fn unassociated_container_diagnostics_escape_and_bound_identities() {
     let message = &report
         .findings
         .iter()
-        .find(|finding| finding.code == "CSA006")
+        .find(|finding| finding.code == "VH006")
         .unwrap()
         .message;
     assert!(message.contains(r"/foreign\n"));

@@ -232,8 +232,8 @@ still exit 2 without a report. The 64 MiB/100,000 finding limits are unchanged. 
 are checked against the output byte limit before any bytes are emitted.
 
 The schema describes current audit output, including nullable metadata and an
-optional finding `container`. The saved-report reader additionally accepts schema
-1, old observed mount `kind` fields and earlier `CSA` codes; these are legacy input
+optional finding `container`. The saved-report reader additionally accepts schemas
+1 and 2, old observed mount `kind` fields and earlier `CSA` codes; these are legacy input
 formats rather than current output. Neither SARIF nor audit JSON contains raw
 inspect environment values or command lines; names and storage paths remain
 potentially sensitive.

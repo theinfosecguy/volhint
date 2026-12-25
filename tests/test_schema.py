@@ -22,7 +22,7 @@ class ReportSchemaTests(unittest.TestCase):
         Draft202012Validator.check_schema(schema)
         self.validator = Draft202012Validator(schema)
         self.report = {
-            'schema_version': 2, 'tool_version': '0.2.0', 'project_name': None,
+            'schema_version': 3, 'tool_version': '0.2.0', 'project_name': None,
             'daemon_id': None, 'complete': True, 'actual_mounts_requested': False,
             'services': [{'service': 'db', 'image': 'fixture:1', 'image_volumes': ['/data'],
                           'configured_mounts': [{'type': 'volume', 'source': 'db',
