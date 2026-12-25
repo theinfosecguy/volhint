@@ -30,7 +30,7 @@ Read-only checks of image-declared volumes, resolved Compose mounts and optional
 Offline:
   volhint --compose resolved.json --images images.json [--containers containers.json] [--json]
 Live (local images only, never pulls or starts containers):
-  volhint --live [-f compose.yaml] [-f override.yaml] [COMPOSE OPTIONS] [--timeout SECONDS] [--json]
+  volhint --live [-f compose.yaml] [-f override.yaml] [COMPOSE OPTIONS] [--docker PATH] [--timeout SECONDS] [--json]
   Compose options: -p/--project-name NAME, --profile NAME, --env-file FILE, --project-directory DIR
 Compare saved reports:
   volhint diff before.json after.json [--json]
@@ -56,6 +56,7 @@ struct Args {
     images: Option<PathBuf>,
     containers: Option<PathBuf>,
     baseline: Option<PathBuf>,
+    docker: Option<PathBuf>,
     files: Vec<PathBuf>,
     compose_options: Vec<OsString>,
     live: bool,
@@ -66,18 +67,19 @@ struct Args {
 
 fn option_parts(value: &OsStr) -> (&OsStr, Option<&OsStr>) {
     let bytes = value.as_encoded_bytes();
-    if bytes.starts_with(b"--") {
-        if let Some(index) = bytes.iter().position(|byte| *byte == b'=') {
-            // ASCII '=' is a valid boundary in the platform's encoded OS string.
-            unsafe {
-                return (
-                    OsStr::from_encoded_bytes_unchecked(&bytes[..index]),
-                    Some(OsStr::from_encoded_bytes_unchecked(&bytes[index + 1..])),
-                );
-            }
-        }
+    if !bytes.starts_with(b"--") {
+        return (value, None);
     }
-    (value, None)
+    let Some(index) = bytes.iter().position(|byte| *byte == b'=') else {
+        return (value, None);
+    };
+    // ASCII '=' is a valid boundary in the platform's encoded OS string.
+    unsafe {
+        (
+            OsStr::from_encoded_bytes_unchecked(&bytes[..index]),
+            Some(OsStr::from_encoded_bytes_unchecked(&bytes[index + 1..])),
+        )
+    }
 }
 
 fn is_option(value: &OsStr) -> bool {
@@ -94,6 +96,7 @@ fn is_option(value: &OsStr) -> bool {
                 | "--images"
                 | "--containers"
                 | "--baseline"
+                | "--docker"
                 | "-f"
                 | "-p"
                 | "--project-name"
@@ -133,7 +136,10 @@ fn arguments() -> Result<Option<Args>, String> {
                     return Err("--timeout can only be supplied once.".into());
                 }
             }
-            Some(option @ ("--compose" | "--images" | "--containers" | "--baseline" | "-f")) => {
+            Some(
+                option @ ("--compose" | "--images" | "--containers" | "--baseline" | "--docker"
+                | "-f"),
+            ) => {
                 let path = attached
                     .map(OsStr::to_os_string)
                     .or_else(|| input.next())
@@ -158,6 +164,11 @@ fn arguments() -> Result<Option<Args>, String> {
                     "--baseline" => {
                         if args.baseline.replace(path.into()).is_some() {
                             return Err("--baseline can only be supplied once.".into());
+                        }
+                    }
+                    "--docker" => {
+                        if args.docker.replace(path.into()).is_some() {
+                            return Err("--docker can only be supplied once.".into());
                         }
                     }
                     _ => {
@@ -201,9 +212,13 @@ fn arguments() -> Result<Option<Args>, String> {
         if args.compose.is_some() || args.images.is_some() || args.containers.is_some() {
             return Err("Live mode does not accept offline JSON inputs.".into());
         }
-    } else if args.compose.is_none() || args.images.is_none() || !args.compose_options.is_empty() {
+    } else if args.compose.is_none()
+        || args.images.is_none()
+        || !args.compose_options.is_empty()
+        || args.docker.is_some()
+    {
         return Err(
-            "Offline mode requires --compose and --images; Compose options require --live.".into(),
+            "Offline mode requires --compose and --images; Compose options and --docker require --live.".into(),
         );
     }
     Ok(Some(args))
@@ -294,7 +309,12 @@ fn live(args: &Args) -> Result<Report, String> {
             ));
         }
     }
-    let docker = docker::Docker::new(args.timeout.unwrap_or(Duration::from_secs(30)))?;
+    let docker = docker::Docker::new(
+        args.docker
+            .as_deref()
+            .unwrap_or(std::path::Path::new("docker")),
+        args.timeout.unwrap_or(Duration::from_secs(30)),
+    )?;
     let mut compose_args = vec![OsString::from("compose")];
     compose_args.extend(args.compose_options.iter().cloned());
     let mut config_args = compose_args.clone();

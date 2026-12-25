@@ -248,7 +248,7 @@ fn malformed_inputs_and_arguments_exit_two_without_echoing_values() {
 
 #[test]
 fn file_options_require_a_path_before_the_next_option() {
-    for option in ["--compose", "--images", "--containers", "-f"] {
+    for option in ["--compose", "--images", "--containers", "--docker", "-f"] {
         for next in [
             Some("--json"),
             Some("--help"),
@@ -260,6 +260,8 @@ fn file_options_require_a_path_before_the_next_option() {
             Some("--profile"),
             Some("--env-file"),
             Some("--project-directory"),
+            Some("--docker"),
+            Some("--docker=selected"),
             Some("--profile=jobs"),
             Some("--version"),
             Some("--compose"),
@@ -269,7 +271,7 @@ fn file_options_require_a_path_before_the_next_option() {
             None,
         ] {
             let mut cmd = command();
-            if option == "-f" {
+            if matches!(option, "-f" | "--docker") {
                 cmd.arg("--live");
             } else {
                 if option != "--compose" {
@@ -399,6 +401,7 @@ fn equals_options_preserve_validation_and_baseline_behavior() {
         "--profile",
         "--env-file",
         "--project-directory",
+        "--docker",
     ] {
         let output = command().arg(format!("{option}=")).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{option}");
@@ -417,6 +420,7 @@ fn equals_options_preserve_validation_and_baseline_behavior() {
         vec!["--timeout=1", "--timeout", "2"],
         vec!["--project-name=one", "-p", "two"],
         vec!["--project-directory=one", "--project-directory", "two"],
+        vec!["--docker=one", "--docker", "two"],
     ] {
         let output = command().arg("--live").args(repeated).output().unwrap();
         assert_eq!(output.status.code(), Some(2));
@@ -626,6 +630,11 @@ else:
                     "Config":{"Labels":{"com.docker.compose.project": if case == "foreign-project" { "other" } else { "custom-project" }, "com.docker.compose.service":"app"},"Volumes":{}},
                     "HostConfig":{"Mounts":[]}, "Mounts":[]
                 }])).unwrap()).unwrap();
+                if project_option == "--project-name" {
+                    let executable = cwd.join("selected docker");
+                    fs::rename(cwd.join("docker"), &executable).unwrap();
+                    command.arg("--docker").arg(executable);
+                }
                 expected = [
                     "compose",
                     "--env-file",
@@ -863,6 +872,98 @@ fn discovery_failures_suggest_compose_selection_without_echoing_stderr() {
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.contains("file discovery, COMPOSE_FILE and project options"));
     assert!(!error.contains("expanded-secret-value"));
+}
+
+#[cfg(unix)]
+#[test]
+fn docker_override_is_one_executable_for_all_read_only_commands() {
+    let script = r#"#!/bin/sh
+if read -r value; then exit 98; fi
+printf '%s\n' "$*" >> "$AUDIT_TEST_LOG"
+case "$1 $2" in
+  'compose -f')
+    case "$4" in
+      config) cat "$AUDIT_TEST_COMPOSE" ;;
+      ps) printf 'aaaaaaaaaaaa\n' ;;
+      *) exit 99 ;;
+    esac ;;
+  'version --format') printf '28.0.0\n' ;;
+  'image inspect') cat "$AUDIT_TEST_IMAGES" ;;
+  'container inspect') cat "$AUDIT_TEST_CONTAINERS" ;;
+  *) exit 99 ;;
+esac
+"#;
+    let names = [
+        std::ffi::OsString::from("docker tools;literal"),
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(b"docker-\xff".to_vec())
+        },
+    ];
+    for name in names {
+        let (output, log) = fake_docker(script, |command, compose| {
+            let dir = compose.parent().unwrap();
+            let selected = dir.join(&name);
+            fs::rename(dir.join("docker"), &selected).unwrap();
+            let stdin = dir.join("stdin");
+            fs::write(&stdin, "parent-input-must-not-reach-docker\n").unwrap();
+            command
+                .stdin(fs::File::open(stdin).unwrap())
+                .args(["--live", "-f"])
+                .arg(compose)
+                .arg("--docker")
+                .arg(selected)
+                .arg("--json")
+                .output()
+                .unwrap()
+        });
+        assert_eq!(output.status.code(), Some(1), "{name:?}");
+        assert!(output.stderr.is_empty());
+        let calls: Vec<_> = log.lines().collect();
+        assert_eq!(calls.len(), 5);
+        assert!(calls[0].ends_with("config --format json"));
+        assert_eq!(calls[1], "version --format {{.Server.Version}}");
+        assert_eq!(calls[2], "image inspect -- audit-fixture:1");
+        assert!(calls[3].ends_with("ps --all --quiet"));
+        assert_eq!(calls[4], "container inspect -- aaaaaaaaaaaa");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_docker_override_is_redacted_and_never_interpreted_as_shell_text() {
+    let (output, log) = fake_docker(
+        "#!/bin/sh\nprintf 'unexpected default' >> \"$AUDIT_TEST_LOG\"\nexit 99\n",
+        |command, compose| {
+            let selected = compose
+                .parent()
+                .unwrap()
+                .join("missing executable; touch unexpected-marker");
+            let mut argument = std::ffi::OsString::from("--docker=");
+            argument.push(selected);
+            let output = command
+                .current_dir(compose.parent().unwrap())
+                .arg("--live")
+                .arg(argument)
+                .output()
+                .unwrap();
+            assert!(!compose.parent().unwrap().join("unexpected-marker").exists());
+            output
+        },
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(log.is_empty());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("check --docker or PATH"));
+    assert!(!error.contains("missing executable"));
+    let offline = offline()
+        .args(["--docker", "private-executable"])
+        .output()
+        .unwrap();
+    assert_eq!(offline.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&offline.stderr).contains("private-executable"));
 }
 
 #[cfg(unix)]
@@ -1652,7 +1753,11 @@ fn live_timeout_covers_stalled_processes_and_inherited_output_pipes() {
     ] {
         let start = std::time::Instant::now();
         let (output, _) = fake_docker(script, |command, compose| {
+            let executable = compose.with_file_name("docker with spaces");
+            fs::rename(compose.with_file_name("docker"), &executable).unwrap();
             command
+                .arg("--docker")
+                .arg(executable)
                 .args(["--live", "-f"])
                 .arg(compose)
                 .args(["--timeout", "1"])

@@ -1,6 +1,7 @@
 use crate::input::read_limited;
 use process_wrap::std::{CommandWrap, KillOnDrop};
 use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -15,14 +16,16 @@ pub fn interrupted() -> bool {
 }
 
 pub struct Docker {
+    executable: PathBuf,
     deadline: Instant,
 }
 
 impl Docker {
-    pub fn new(timeout: Duration) -> Result<Self, String> {
+    pub fn new(executable: &Path, timeout: Duration) -> Result<Self, String> {
         ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::Relaxed))
             .map_err(|_| "Could not install the interrupt handler.")?;
         Ok(Self {
+            executable: executable.to_owned(),
             deadline: Instant::now() + timeout,
         })
     }
@@ -43,7 +46,7 @@ impl Docker {
         args: &[impl AsRef<OsStr>],
         stage: &str,
     ) -> Result<(ExitStatus, Vec<u8>), String> {
-        let mut command = Command::new("docker");
+        let mut command = Command::new(&self.executable);
         command
             .args(args)
             .stdin(Stdio::null())
@@ -58,7 +61,7 @@ impl Docker {
         command.wrap(KillOnDrop);
         self.check(stage)?;
         let mut child = command.spawn().map_err(|_| {
-            format!("Could not run docker for {stage}; check PATH and daemon access.")
+            format!("Could not run Docker executable for {stage}; check --docker or PATH and daemon access.")
         })?;
         let stdout = child
             .stdout()

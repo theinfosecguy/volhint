@@ -6,6 +6,7 @@
 
 ```sh
 volhint --live --json
+volhint --live --docker "/opt/docker tools/docker" --json
 volhint --live -f compose.yaml --json
 volhint --live -f compose.yaml -f override.yaml --timeout 60 --json
 volhint --live -p production --profile database --env-file .env.prod --project-directory ./app -f compose.yaml
@@ -30,7 +31,13 @@ An empty value is rejected. `-f` and `-p` use separate values; use `./--json` fo
 separate filename that is also an option name, or `--compose=--json` for an
 explicit long-option value.
 Live inspection requires local images, Docker daemon access, and the Compose
-plugin. Volhint uses Docker's normal connection environment and invokes only
+plugin. `--docker PATH` selects one executable for every Docker command; it also
+accepts `--docker=PATH`. The value is passed directly to the process API, so spaces
+remain part of the path and shell expressions or extra arguments are never
+interpreted. The default executable is `docker` on `PATH`. The override requires
+`--live` and does not establish Podman, nerdctl, or other engine compatibility;
+those engines' Compose and inspect behavior have not been verified.
+Volhint uses Docker's normal connection environment and invokes only
 these read operations:
 
 ```text
@@ -189,8 +196,8 @@ retaining all findings. Incomplete evidence still exits 2. See the
   working directory and environment. A project with no deployed containers is
   preflight evidence only; it does not establish that the intended deployment
   was selected.
-- **Docker could not run:** check that `docker` is on `PATH` and that your Docker
-  connection has daemon access. Use the same environment as a working direct
+- **Docker could not run:** check the `--docker` executable or that `docker` is
+  on `PATH`, and that your Docker connection has daemon access. Use the same environment as a working direct
   Docker command.
 - **Docker daemon access failed:** the read-only server-version check could not
   reach the daemon. Check the Docker context, connection environment, and socket
