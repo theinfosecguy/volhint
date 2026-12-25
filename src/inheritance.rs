@@ -68,7 +68,6 @@ type Links = Vec<(usize, bool)>;
 
 #[derive(Default)]
 pub(super) struct Desired {
-    pub references: Vec<String>,
     pub links: Links,
     pub mounts: Mounts,
 }
@@ -165,17 +164,17 @@ impl<'a> Inheritance<'a> {
         }
     }
 
-    pub fn desired(
+    pub fn references<'b>(
         &mut self,
-        value: Option<&serde_json::Value>,
+        value: Option<&'b serde_json::Value>,
         report: &mut Report,
-    ) -> Result<Desired, &'static str> {
-        let mut desired = Desired::default();
+    ) -> Result<Vec<Reference<'b>>, &'static str> {
         let values = match value {
-            None | Some(serde_json::Value::Null) => return Ok(desired),
+            None | Some(serde_json::Value::Null) => return Ok(Vec::new()),
             Some(serde_json::Value::Array(values)) => values,
             _ => return Err("volumes_from must be a list of source references."),
         };
+        let mut references = Vec::new();
         for value in values {
             self.step(report)?;
             let reference = Reference::parse(
@@ -184,14 +183,28 @@ impl<'a> Inheritance<'a> {
                     .ok_or("volumes_from contains a non-string reference.")?,
                 true,
             )?;
+            if !report.reserve(&reference.canonical()) {
+                return Err("Inheritance evidence resource limit reached.");
+            }
+            references.push(reference);
+        }
+        Ok(references)
+    }
+
+    pub fn desired(
+        &mut self,
+        references: &[Reference<'_>],
+        report: &mut Report,
+    ) -> Result<Desired, &'static str> {
+        let mut desired = Desired::default();
+        for reference in references {
             let resolved = if self.configured_only && !reference.external {
                 self.resolve_configured(reference.source, report)?
             } else {
-                let source = self.source(&reference)?;
+                let source = self.source(reference)?;
                 desired.links.push((key(source), reference.read_only));
                 self.resolve(source, report)?
             };
-            desired.references.push(reference.canonical());
             self.extend(&mut desired.mounts, &resolved, reference.read_only, report)?;
         }
         Ok(desired)
@@ -226,7 +239,8 @@ impl<'a> Inheritance<'a> {
         service: &crate::Service,
         report: &mut Report,
     ) -> Result<Mounts, &'static str> {
-        let mut mounts = self.desired(service.volumes_from.as_ref(), report)?.mounts;
+        let references = self.references(service.volumes_from.as_ref(), report)?;
+        let mut mounts = self.desired(&references, report)?.mounts;
         let mut proof = crate::new_report(None, false);
         let (direct, _, direct_targets, _) =
             crate::configured_mounts(self.compose, name, service, &mut proof);

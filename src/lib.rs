@@ -1108,14 +1108,22 @@ pub fn audit_with_daemon_info(
             .iter()
             .map(|entry| entry.target.as_str())
             .collect();
-        let (volumes_from, expected_links, inherited, inheritance_unknown) =
-            match inheritance.desired(service.volumes_from.as_ref(), &mut report) {
-                Ok(desired) => (desired.references, desired.links, desired.mounts, false),
-                Err(reason) => {
-                    report.finding("CSA007", "unknown", Some(name), None, None, reason);
-                    (Vec::new(), Vec::new(), BTreeMap::new(), true)
-                }
-            };
+        let mut volumes_from = Vec::new();
+        let (expected_links, inherited, inheritance_unknown) = match inheritance
+            .references(service.volumes_from.as_ref(), &mut report)
+            .and_then(|references| {
+                volumes_from = references
+                    .iter()
+                    .map(inheritance::Reference::canonical)
+                    .collect();
+                inheritance.desired(&references, &mut report)
+            }) {
+            Ok(desired) => (desired.links, desired.mounts, false),
+            Err(reason) => {
+                report.finding("CSA007", "unknown", Some(name), None, None, reason);
+                (Vec::new(), BTreeMap::new(), true)
+            }
+        };
         for (target, inherited) in &inherited {
             if !direct_targets.contains(target) {
                 if !report.reserve(&inherited.mount) {

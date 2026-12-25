@@ -918,3 +918,72 @@ fn preflight_tmpfs_source_override_does_not_inherit_hidden_storage() {
             .any(|finding| finding.code == "CSA003" && finding.service.as_deref() == Some("app"))
     );
 }
+
+#[test]
+fn unresolved_sources_do_not_hide_known_inherited_reference_changes() {
+    for (first, second, canonical_first, canonical_second) in [
+        ("source", "other", "source:rw", "other:rw"),
+        (
+            "container:/external:ro",
+            "container:other:ro",
+            "container:external:ro",
+            "container:other:ro",
+        ),
+    ] {
+        let mut configured = desired();
+        configured["services"]["source"]["image"] = json!("missing:1");
+        configured["services"]["other"] = configured["services"]["source"].clone();
+        configured["services"]["app"]["volumes_from"] = json!([first]);
+        let original = inspect(configured.clone(), None);
+        configured["services"]["app"]["volumes_from"] = json!([second]);
+        let changed = inspect(configured, None);
+        for (report, reference) in [(&original, canonical_first), (&changed, canonical_second)] {
+            assert_eq!(report.exit_code(), 2);
+            assert_eq!(app(report).volumes_from, [reference]);
+            assert!(app(report).configured_mounts.is_empty());
+            assert!(report.findings.iter().any(
+                |finding| finding.code == "CSA007" && finding.service.as_deref() == Some("app")
+            ));
+            assert!(Baseline::from_report(report).is_err());
+            report.validate_snapshot().unwrap();
+        }
+        let original: Report =
+            serde_json::from_value(serde_json::to_value(original).unwrap()).unwrap();
+        let changed: Report =
+            serde_json::from_value(serde_json::to_value(changed).unwrap()).unwrap();
+        for (before, after, first, second) in [
+            (&original, &changed, canonical_first, canonical_second),
+            (&changed, &original, canonical_second, canonical_first),
+        ] {
+            let comparison = compare(before, after).unwrap();
+            assert_eq!(comparison.exit_code(), 2);
+            assert_eq!(comparison.changes.len(), 1);
+            let change = &comparison.changes[0];
+            assert_eq!(change.area, "service");
+            assert_eq!(change.service, "app");
+            assert_eq!(
+                change.before.as_ref().unwrap()["volumes_from"],
+                json!([first])
+            );
+            assert_eq!(
+                change.after.as_ref().unwrap()["volumes_from"],
+                json!([second])
+            );
+        }
+        assert!(compare(&original, &original).unwrap().changes.is_empty());
+    }
+}
+
+#[test]
+fn malformed_inherited_references_never_enter_saved_evidence() {
+    for reference in [json!("source:bad"), json!("container:"), json!(17)] {
+        let mut configured = desired();
+        configured["services"]["app"]["volumes_from"] = json!([reference]);
+        let report = inspect(configured, None);
+        assert_eq!(report.exit_code(), 2);
+        assert!(app(&report).volumes_from.is_empty());
+        assert!(app(&report).configured_mounts.is_empty());
+        report.validate_snapshot().unwrap();
+        assert!(Baseline::from_report(&report).is_err());
+    }
+}
