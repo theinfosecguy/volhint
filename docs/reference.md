@@ -267,5 +267,7 @@ Clean reports exit 0 and warnings or comparison changes exit 1. Reviewed
 baselines still affect only complete reports; warnings remain visible when
 evidence is incomplete. Existing scripts keep the default 0/1/2 contract unless
 they select this flag. The flag does not apply to creating a baseline, which
-requires a complete input report. Applying a baseline also requires complete
-evidence; a refused baseline is a validation error (2) with no emitted report.
+requires a complete input report. Applying an existing baseline to incomplete
+evidence retains the report and exits 2, or 3 with this flag; warnings remain
+unreviewed. Malformed baseline files still cause a validation error (2) without
+a report.
