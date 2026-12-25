@@ -245,3 +245,14 @@ The second form uses Bash process substitution on Unix. Each stream retains the
 Use `-` for only one input per invocation. A producer that stays open after
 writing JSON must close its output before the deadline. Docker JSON and reports
 can contain local names and paths; pipe only trusted producers.
+
+### Distinguishing incomplete reports
+
+Audit and `diff` accept `--distinct-exit-codes`. With this opt-in flag, a valid
+emitted report with `complete: false` exits **3**. Invalid input, collection,
+validation and output failures still exit **2**; interruption still exits **130**.
+Clean reports exit 0 and warnings or comparison changes exit 1. Reviewed
+baselines still affect only complete reports; warnings remain visible when
+evidence is incomplete. Existing scripts keep the default 0/1/2 contract unless
+they select this flag. The flag does not apply to creating a baseline, which
+requires a complete input report.

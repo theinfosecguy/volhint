@@ -86,6 +86,9 @@ the clean control; explicit tmpfs is reported as intentionally transient.
 | `0` | No warning found within the supported checks. |
 | `1` | At least one warning. |
 | `2` | Invalid input, command failure, or incomplete evidence. |
+
+Use `--distinct-exit-codes` with audit or `diff` to give emitted incomplete reports
+exit **3**, keeping errors at **2**. Findings remain visible.
 | `130` | Live inspection interrupted. |
 
 Checks cover Linux bind, volume, and tmpfs mounts. They cannot prove where an

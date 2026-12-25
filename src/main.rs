@@ -40,6 +40,7 @@ Review existing warnings for CI:
 
 Inputs are standard Docker JSON: compose config --format json, image inspect, container inspect.
 Exit 0: no warning observed in supported checks; 1: warning(s); 2: incomplete evidence or an error.
+Add --distinct-exit-codes to audit or diff: emitted incomplete reports exit 3; errors stay 2.
 Diff exits 1 for changes. With --baseline, only new warnings cause exit 1; all findings remain visible.
 This does not establish application persistence, backup coverage or upgrade safety.
 Live collection defaults to a 30-second total deadline (1..3600 seconds).
@@ -63,6 +64,7 @@ struct Args {
     json: bool,
     timeout: Option<Duration>,
     version: bool,
+    distinct_exit_codes: bool,
 }
 
 fn option_parts(value: &OsStr) -> (&OsStr, Option<&OsStr>) {
@@ -91,6 +93,7 @@ fn is_option(value: &OsStr) -> bool {
                 | "--version"
                 | "--live"
                 | "--json"
+                | "--distinct-exit-codes"
                 | "--timeout"
                 | "--compose"
                 | "--images"
@@ -125,6 +128,11 @@ fn arguments() -> Result<Option<Args>, String> {
             }
             Some("--live") if attached.is_none() => args.live = true,
             Some("--json") if attached.is_none() => args.json = true,
+            Some("--distinct-exit-codes") if attached.is_none() => {
+                if std::mem::replace(&mut args.distinct_exit_codes, true) {
+                    return Err("--distinct-exit-codes can only be supplied once.".into());
+                }
+            }
             Some("--timeout") => {
                 let seconds = attached
                     .map(OsStr::to_os_string)
@@ -613,6 +621,7 @@ fn version() -> Result<i32, String> {
 fn saved_command(command: &str) -> Result<i32, String> {
     let mut paths = Vec::new();
     let mut json = false;
+    let mut distinct_exit_codes = false;
     for arg in env::args_os().skip(2) {
         match arg.to_str() {
             Some("--help" | "-h") => {
@@ -623,6 +632,9 @@ fn saved_command(command: &str) -> Result<i32, String> {
             }
             Some("--version") => return version(),
             Some("--json") if command == "diff" && !json => json = true,
+            Some("--distinct-exit-codes") if command == "diff" && !distinct_exit_codes => {
+                distinct_exit_codes = true;
+            }
             _ if arg != "-" && arg.as_encoded_bytes().starts_with(b"-") => {
                 return Err(format!(
                     "Unknown option {:?} for saved reports. Use --help for usage.",
@@ -655,7 +667,11 @@ fn saved_command(command: &str) -> Result<i32, String> {
     } else {
         write_text(&display_comparison(&comparison), &mut stdout)?;
     }
-    Ok(comparison.exit_code())
+    Ok(if distinct_exit_codes && !comparison.complete {
+        3
+    } else {
+        comparison.exit_code()
+    })
 }
 
 #[derive(Serialize)]
@@ -743,9 +759,13 @@ fn run() -> Result<i32, String> {
         }
         write_text(&text, &mut stdout)?;
     }
-    Ok(assessment
-        .as_ref()
-        .map_or_else(|| report.exit_code(), |summary| summary.exit_code(&report)))
+    Ok(if args.distinct_exit_codes && !report.complete {
+        3
+    } else {
+        assessment
+            .as_ref()
+            .map_or_else(|| report.exit_code(), |summary| summary.exit_code(&report))
+    })
 }
 
 fn main() -> ExitCode {
