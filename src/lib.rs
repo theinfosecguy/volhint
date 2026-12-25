@@ -1,3 +1,5 @@
+pub mod baseline;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,6 +36,8 @@ pub struct Mount {
     target: String,
     #[serde(default)]
     read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolved_source: Option<String>,
     #[serde(skip_serializing)]
     volume: Option<ComposeVolumeOptions>,
 }
@@ -158,6 +162,8 @@ pub struct Report {
 pub struct ServiceReport {
     pub service: String,
     pub image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_id: Option<String>,
     pub image_volumes: Option<Vec<String>>,
     pub configured_mounts: Vec<Mount>,
     pub containers: Vec<ContainerReport>,
@@ -452,6 +458,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                     .split_once(':')
                     .is_some_and(|(_, options)| tmpfs_read_only(options)),
                 volume: None,
+                resolved_source: None,
             }
         }));
         let mut seen = BTreeSet::new();
@@ -916,6 +923,9 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
         report.services.push(ServiceReport {
             service: name.clone(),
             image: service.image.clone(),
+            image_id: image
+                .and_then(|image| image.id.clone())
+                .filter(|id| !id.is_empty()),
             image_volumes,
             configured_mounts: mounts,
             containers: container_reports,

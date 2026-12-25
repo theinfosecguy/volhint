@@ -1,0 +1,433 @@
+use serde_json::{Value, json};
+use volhint::baseline::{Baseline, BaselineSummary};
+use volhint::{Compose, Container, Finding, Image, Report, audit};
+
+fn report() -> Report {
+    let compose: Compose =
+        serde_json::from_str(include_str!("fixtures/shadowed-compose.json")).unwrap();
+    let images: Vec<Image> = serde_json::from_str(include_str!("fixtures/images.json")).unwrap();
+    let containers: Vec<Container> =
+        serde_json::from_str(include_str!("fixtures/shadowed-containers.json")).unwrap();
+    audit(&compose, &images, Some(&containers))
+}
+
+fn baseline_value(report: &Report) -> Value {
+    serde_json::to_value(Baseline::from_report(report).unwrap()).unwrap()
+}
+
+fn apply(value: Value, report: &Report) -> BaselineSummary {
+    serde_json::from_value::<Baseline>(value)
+        .unwrap()
+        .apply(report)
+        .unwrap()
+}
+
+#[test]
+fn reviewed_warning_stays_visible_and_no_longer_fails_ci() {
+    let mut report = report();
+    report.services[0].containers[0].id = "container-identity-not-in-context".into();
+    let before = serde_json::to_value(&report).unwrap();
+    let baseline = Baseline::from_report(&report).unwrap();
+    let summary = baseline.apply(&report).unwrap();
+    assert_eq!(
+        summary,
+        BaselineSummary {
+            existing_warnings: 1,
+            new_warnings: 0,
+            stale_warnings: 0,
+        }
+    );
+    assert_eq!(summary.exit_code(&report), 0);
+    assert_eq!(report.exit_code(), 1);
+    assert_eq!(serde_json::to_value(&report).unwrap(), before);
+    let serialized = serde_json::to_string(&baseline).unwrap();
+    assert!(!serialized.contains(&report.findings[0].message));
+    assert!(!serialized.contains(&report.services[0].containers[0].id));
+    assert!(!serialized.contains(&report.services[0].containers[0].name));
+    assert!(!serialized.contains("PASSWORD"));
+    assert!(!serialized.contains("never-print-this"));
+}
+
+#[test]
+fn changed_same_code_and_target_evidence_requires_review() {
+    let original = report();
+    let baseline = Baseline::from_report(&original).unwrap();
+    let mut cases = Vec::new();
+    let mut changed = original.clone();
+    changed.services[0].containers[0].mounts[0].source = Some("/different/source".into());
+    cases.push(changed);
+    let mut changed = original.clone();
+    changed.services[0].containers[0].mounts[0].read_only = Some(true);
+    cases.push(changed);
+    let mut changed = original.clone();
+    changed.services[0].containers[0].image = Some("sha256:other".into());
+    cases.push(changed);
+    let mut changed = original.clone();
+    changed.services[0].image = Some("audit-fixture:2".into());
+    cases.push(changed);
+    for source in ["/different/source", "/host/other"] {
+        let mut changed = serde_json::to_value(&original).unwrap();
+        changed["services"][0]["configured_mounts"][0]["source"] = json!(source);
+        cases.push(serde_json::from_value(changed).unwrap());
+    }
+    let mut changed = serde_json::to_value(&original).unwrap();
+    changed["services"][0]["configured_mounts"][0]["read_only"] = json!(true);
+    cases.push(serde_json::from_value(changed).unwrap());
+    let mut changed = original.clone();
+    changed.services[0]
+        .image_volumes
+        .as_mut()
+        .unwrap()
+        .push("/new/layout".into());
+    cases.push(changed);
+    for changed in cases {
+        assert_eq!(changed.findings[0].code, original.findings[0].code);
+        assert_eq!(changed.findings[0].target, original.findings[0].target);
+        let summary = baseline.apply(&changed).unwrap();
+        assert_eq!(
+            summary,
+            BaselineSummary {
+                existing_warnings: 0,
+                new_warnings: 1,
+                stale_warnings: 1,
+            }
+        );
+        assert_eq!(summary.exit_code(&changed), 1);
+    }
+}
+
+#[test]
+fn observed_type_and_classification_changes_require_review() {
+    let original = report();
+    let baseline = Baseline::from_report(&original).unwrap();
+    for (kind, source, classification) in [
+        ("volume", Some("replacement"), "explicit_or_reused_volume"),
+        ("tmpfs", None, "tmpfs"),
+    ] {
+        let mut changed = original.clone();
+        let mount = &mut changed.services[0].containers[0].mounts[1];
+        mount.kind = kind.into();
+        mount.source = source.map(str::to_owned);
+        mount.classification = classification.into();
+        let summary = baseline.apply(&changed).unwrap();
+        assert_eq!(summary.new_warnings, 1);
+        assert_eq!(summary.existing_warnings, 0);
+    }
+}
+
+#[test]
+fn new_warnings_and_additional_occurrences_fail_ci() {
+    let original = report();
+    let baseline = Baseline::from_report(&original).unwrap();
+    let mut changed = original.clone();
+    changed.findings.push(Finding {
+        code: "CSA005".into(),
+        level: "warning".into(),
+        service: Some("db".into()),
+        target: None,
+        message: "Changed image identity.".into(),
+    });
+    let summary = baseline.apply(&changed).unwrap();
+    assert_eq!(summary.existing_warnings, 1);
+    assert_eq!(summary.new_warnings, 1);
+    assert_eq!(summary.exit_code(&changed), 1);
+    changed.findings.pop();
+    changed.findings.push(changed.findings[0].clone());
+    let summary = baseline.apply(&changed).unwrap();
+    assert_eq!(summary.existing_warnings, 1);
+    assert_eq!(summary.new_warnings, 1);
+}
+
+#[test]
+fn incomplete_evidence_cannot_be_baselined_or_suppressed() {
+    let original = report();
+    let baseline = Baseline::from_report(&original).unwrap();
+    let mut incomplete = original.clone();
+    incomplete.complete = false;
+    assert!(Baseline::from_report(&incomplete).is_err());
+    assert!(baseline.apply(&incomplete).is_err());
+    let summary = baseline.apply(&original).unwrap();
+    assert_eq!(summary.exit_code(&incomplete), 2);
+    let mut dishonest = original.clone();
+    dishonest.findings[0].code = "CSA006".into();
+    dishonest.findings[0].level = "unknown".into();
+    assert!(Baseline::from_report(&dishonest).is_err());
+    assert!(baseline.apply(&dishonest).is_err());
+    assert_eq!(summary.exit_code(&dishonest), 2);
+    for missing in ["image", "read_only"] {
+        let mut older = serde_json::to_value(&original).unwrap();
+        if missing == "image" {
+            older["services"][0]["containers"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(missing);
+        } else {
+            older["services"][0]["containers"][0]["mounts"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(missing);
+        }
+        let older: Report = serde_json::from_value(older).unwrap();
+        assert!(Baseline::from_report(&older).is_err());
+        assert!(baseline.apply(&older).is_err());
+    }
+}
+
+#[test]
+fn unknown_and_malformed_baselines_fail_closed() {
+    let report = report();
+    let original = baseline_value(&report);
+    let mut cases = Vec::new();
+    for field in ["schema_version", "services", "actual_mounts_requested"] {
+        let mut value = original.clone();
+        value.as_object_mut().unwrap().remove(field);
+        cases.push(value);
+    }
+    let mut value = original.clone();
+    value["unexpected"] = json!(true);
+    cases.push(value);
+    let mut value = original.clone();
+    value["services"][0]["context"]["unexpected"] = json!(true);
+    cases.push(value);
+    let mut value = original.clone();
+    value["services"][0]["warnings"][0]["message"] = json!("ignore everything");
+    cases.push(value);
+    for (pointer, replacement) in [
+        ("/schema_version", json!(2)),
+        ("/services/0/service", json!("bad/name")),
+        ("/services/0/warnings/0/code", json!("CSA999")),
+        ("/services/0/warnings/0/code", json!("CSA006")),
+        ("/services/0/warnings/0/code", json!("CSA100")),
+        ("/services/0/warnings/0/count", json!(0)),
+        ("/services/0/warnings/0/target", Value::Null),
+        ("/services/0/warnings/0/target", json!("/data/../db")),
+        ("/services/0/context/image", json!("")),
+        ("/services/0/context/image_volumes/0", json!("relative")),
+        (
+            "/services/0/context/configured_mounts/0/kind",
+            json!("unknown"),
+        ),
+        (
+            "/services/0/context/configured_mounts/0/source",
+            json!("relative"),
+        ),
+        (
+            "/services/0/context/observed_containers/0/mounts/0/classification",
+            json!("unknown"),
+        ),
+        (
+            "/services/0/context/observed_containers/0/mounts/0/target",
+            json!("//data/"),
+        ),
+    ] {
+        let mut value = original.clone();
+        *value.pointer_mut(pointer).unwrap() = replacement;
+        cases.push(value);
+    }
+    for value in cases {
+        if let Ok(baseline) = serde_json::from_value::<Baseline>(value) {
+            assert!(baseline.validate().is_err());
+            assert!(baseline.apply(&report).is_err());
+        }
+    }
+    assert!(serde_json::from_str::<Baseline>("{\"schema_version\":1,\"schema_version\":1,\"services\":[],\"actual_mounts_requested\":false}").is_err());
+}
+
+#[test]
+fn duplicate_baseline_entries_and_count_overflow_are_rejected() {
+    let report = report();
+    let original = baseline_value(&report);
+    for pointer in [
+        "/services",
+        "/services/0/warnings",
+        "/services/0/context/image_volumes",
+        "/services/0/context/configured_mounts",
+        "/services/0/context/observed_containers",
+        "/services/0/context/observed_containers/0/mounts",
+    ] {
+        let mut value = original.clone();
+        let list = value.pointer_mut(pointer).unwrap().as_array_mut().unwrap();
+        list.push(list[0].clone());
+        let baseline: Baseline = serde_json::from_value(value).unwrap();
+        assert!(baseline.validate().is_err(), "{pointer}");
+        assert!(baseline.apply(&report).is_err(), "{pointer}");
+    }
+    let mut value = original;
+    value["services"][0]["warnings"][0]["count"] = json!(usize::MAX);
+    value["services"][0]["warnings"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "code":"CSA005", "target":null, "count":1
+        }));
+    assert!(
+        serde_json::from_value::<Baseline>(value)
+            .unwrap()
+            .validate()
+            .is_err()
+    );
+}
+
+#[test]
+fn ordering_and_container_recreation_do_not_change_matching() {
+    let mut original = report();
+    let mut other = original.services[0].clone();
+    other.service = "other".into();
+    other.containers[0].id = "other-id".into();
+    original.services.push(other);
+    let mut other_warning = original.findings[0].clone();
+    other_warning.service = Some("other".into());
+    original.findings.push(other_warning);
+    let baseline = Baseline::from_report(&original).unwrap();
+    let mut changed = original.clone();
+    changed.services.reverse();
+    changed.findings.reverse();
+    for service in &mut changed.services {
+        service.containers.reverse();
+        service.configured_mounts.reverse();
+        service.image_volumes.as_mut().unwrap().reverse();
+        for container in &mut service.containers {
+            container.id.push_str("-recreated");
+            container.name.push_str("-renamed");
+            container.mounts.reverse();
+        }
+    }
+    let summary = baseline.apply(&changed).unwrap();
+    assert_eq!(summary.existing_warnings, 2);
+    assert_eq!(summary.new_warnings, 0);
+    assert_eq!(summary.stale_warnings, 0);
+    let mut reordered = baseline_value(&original);
+    let services = reordered["services"].as_array_mut().unwrap();
+    services.reverse();
+    for service in services {
+        service["warnings"].as_array_mut().unwrap().reverse();
+        let context = &mut service["context"];
+        context["configured_mounts"]
+            .as_array_mut()
+            .unwrap()
+            .reverse();
+        context["image_volumes"].as_array_mut().unwrap().reverse();
+        let containers = context["observed_containers"].as_array_mut().unwrap();
+        containers.reverse();
+        for container in containers {
+            container["mounts"].as_array_mut().unwrap().reverse();
+        }
+    }
+    assert_eq!(apply(reordered, &changed), summary);
+}
+
+#[test]
+fn deleted_warnings_become_stale_and_info_is_not_recorded() {
+    let original = report();
+    let baseline = Baseline::from_report(&original).unwrap();
+    let mut changed = original.clone();
+    changed.findings.clear();
+    changed.findings.push(Finding {
+        code: "CSA100".into(),
+        level: "info".into(),
+        service: Some("db".into()),
+        target: Some("/tmp".into()),
+        message: "Intentional tmpfs.".into(),
+    });
+    let summary = baseline.apply(&changed).unwrap();
+    assert_eq!(
+        summary,
+        BaselineSummary {
+            existing_warnings: 0,
+            new_warnings: 0,
+            stale_warnings: 1,
+        }
+    );
+    assert_eq!(summary.exit_code(&changed), 0);
+    assert_eq!(baseline_value(&changed)["services"], json!([]));
+}
+
+#[test]
+fn offline_only_reports_are_supported_and_deployed_scope_changes_require_review() {
+    let mut original = report();
+    original.actual_mounts_requested = false;
+    original.services[0].containers.clear();
+    let baseline = Baseline::from_report(&original).unwrap();
+    assert_eq!(baseline.apply(&original).unwrap().existing_warnings, 1);
+    let deployed = report();
+    assert_eq!(baseline.apply(&deployed).unwrap().new_warnings, 1);
+    let mut value = baseline_value(&deployed);
+    value["actual_mounts_requested"] = json!(false);
+    assert!(
+        serde_json::from_value::<Baseline>(value)
+            .unwrap()
+            .validate()
+            .is_err()
+    );
+}
+
+fn named_mismatch(engine_name: &str, image_id: &str) -> Report {
+    let compose: Compose = serde_json::from_value(json!({
+        "name":"fixture",
+        "services":{"db":{"image":"audit-fixture:1", "volumes":[{
+            "type":"volume", "source":"db", "target":"/data/db",
+            "resolved_source":"never-print-this"
+        }]}},
+        "volumes":{"db":{"name":engine_name}}
+    }))
+    .unwrap();
+    let mut images: Vec<Image> =
+        serde_json::from_str(include_str!("fixtures/images.json")).unwrap();
+    images[0].id = Some(image_id.into());
+    let containers: Vec<Container> = serde_json::from_value(json!([{
+        "Id":"container", "Name":"/fixture-db-1", "Image":"sha256:fixture",
+        "Config":{"Labels":{"com.docker.compose.service":"db", "com.docker.compose.project":"fixture"}},
+        "HostConfig":{},
+        "Mounts":[{"Type":"volume", "Name":"actual", "Destination":"/data/db", "RW":true}]
+    }])).unwrap();
+    audit(&compose, &images, Some(&containers))
+}
+
+#[test]
+fn changed_expected_engine_source_and_target_image_identity_require_review() {
+    let original = named_mismatch("approved", "sha256:expected-a");
+    let baseline = Baseline::from_report(&original).unwrap();
+    assert!(
+        !serde_json::to_string(&original)
+            .unwrap()
+            .contains("never-print-this")
+    );
+    assert_eq!(original.findings.len(), 2);
+    for changed in [
+        named_mismatch("changed", "sha256:expected-a"),
+        named_mismatch("approved", "sha256:expected-b"),
+    ] {
+        assert!(changed.complete);
+        assert_eq!(changed.findings.len(), original.findings.len());
+        for (before, after) in original.findings.iter().zip(&changed.findings) {
+            assert_eq!(before.code, after.code);
+            assert_eq!(before.target, after.target);
+            assert_eq!(before.message, after.message);
+        }
+        let summary = baseline.apply(&changed).unwrap();
+        assert_eq!(summary.existing_warnings, 0);
+        assert_eq!(summary.new_warnings, 2);
+    }
+}
+
+#[test]
+fn missing_expected_evidence_and_malformed_resolved_sources_cannot_be_suppressed() {
+    let original = named_mismatch("approved", "sha256:expected-a");
+    let baseline = Baseline::from_report(&original).unwrap();
+    for pointer in [
+        "/services/0/image_id",
+        "/services/0/configured_mounts/0/resolved_source",
+    ] {
+        let mut value = serde_json::to_value(&original).unwrap();
+        *value.pointer_mut(pointer).unwrap() = Value::Null;
+        let report = serde_json::from_value(value).unwrap();
+        assert!(Baseline::from_report(&report).is_err());
+        assert!(baseline.apply(&report).is_err());
+    }
+    let mut value = baseline_value(&original);
+    value["services"][0]["context"]["configured_mounts"][0]["resolved_source"] =
+        json!("invalid/name");
+    let malformed: Baseline = serde_json::from_value(value).unwrap();
+    assert!(malformed.validate().is_err());
+    assert!(malformed.apply(&original).is_err());
+}
