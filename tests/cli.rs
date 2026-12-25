@@ -235,7 +235,7 @@ fn fake_docker(script: &str, test: impl FnOnce(&mut Command, &Path) -> Output) -
 fn live_file_option_accepts_unusual_filenames() {
     for name in ["file with spaces.yaml", "-input.yaml", "./--json"] {
         let (output, log) = fake_docker(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$AUDIT_TEST_LOG\"\nexit 3\n",
+            "#!/bin/sh\nprintf '[%s]\\n' \"$@\" >> \"$AUDIT_TEST_LOG\"\nexit 3\n",
             |command, compose| {
                 let dir = compose.parent().unwrap();
                 fs::copy(compose, dir.join(name)).unwrap();
@@ -248,10 +248,10 @@ fn live_file_option_accepts_unusual_filenames() {
         );
         assert_eq!(output.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&output.stderr).contains("Docker failed"));
-        assert!(log.ends_with(&format!(
-            "{} config --format json\n",
-            name.trim_start_matches("./")
-        )));
+        assert_eq!(
+            log,
+            format!("[compose]\n[-f]\n[{name}]\n[config]\n[--format]\n[json]\n")
+        );
     }
 }
 
@@ -438,19 +438,69 @@ fn live_failure_does_not_echo_docker_stderr() {
 
 #[cfg(unix)]
 #[test]
-fn live_file_path_preserves_symlinks_and_compose_project_resolution() {
+fn live_file_paths_preserve_compose_resolution_from_symlinked_working_directories() {
     use std::os::unix::fs::symlink;
-    let (output, log) = fake_docker(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$AUDIT_TEST_LOG\"\nexit 3\n",
-        |command, compose| {
-            let alias = compose.parent().unwrap().join("alias.yaml");
-            symlink(compose, &alias).unwrap();
-            command.arg("--live").arg("-f").arg(alias).output().unwrap()
-        },
-    );
-    assert_eq!(output.status.code(), Some(2));
-    assert!(log.contains("alias.yaml config --format json"));
-    assert!(!log.contains("compose.yaml config --format json"));
+    let script = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$AUDIT_TEST_LOG"
+case "$1 $2" in
+  'compose -f')
+    case "$4" in
+      config) cat "$AUDIT_TEST_COMPOSE" ;;
+      ps) printf 'aaaaaaaaaaaa\n' ;;
+      *) exit 99 ;;
+    esac ;;
+  'image inspect') cat "$AUDIT_TEST_IMAGES" ;;
+  'container inspect') cat "$AUDIT_TEST_CONTAINERS" ;;
+  *) exit 99 ;;
+esac
+"#;
+    for logical_cwd in [true, false] {
+        for case in [
+            "relative",
+            "dot-relative",
+            "symlink",
+            "absolute",
+            "physical",
+        ] {
+            let mut expected = PathBuf::new();
+            let (output, log) = fake_docker(script, |command, compose| {
+                let physical = compose.parent().unwrap().join("physical");
+                fs::create_dir(&physical).unwrap();
+                fs::copy(compose, physical.join("compose.yaml")).unwrap();
+                symlink("compose.yaml", physical.join("alias.yaml")).unwrap();
+                let logical = compose.parent().unwrap().join("logical");
+                symlink(&physical, &logical).unwrap();
+                let cwd = if logical_cwd { &logical } else { &physical };
+                expected = match case {
+                    "relative" => "compose.yaml".into(),
+                    "dot-relative" => "./compose.yaml".into(),
+                    "symlink" => "alias.yaml".into(),
+                    "absolute" => logical.join("alias.yaml"),
+                    _ => physical.join("compose.yaml"),
+                };
+                command
+                    .current_dir(cwd)
+                    .env("PWD", cwd)
+                    .args(["--live", "-f"])
+                    .arg(&expected)
+                    .arg("--json")
+                    .output()
+                    .unwrap()
+            });
+            assert_eq!(output.status.code(), Some(1), "{logical_cwd} {case}");
+            assert!(output.stderr.is_empty());
+            let calls: Vec<_> = log.lines().collect();
+            assert_eq!(calls.len(), 4);
+            assert_eq!(
+                calls[0],
+                format!("compose -f {} config --format json", expected.display())
+            );
+            assert_eq!(
+                calls[2],
+                format!("compose -f {} ps --all --quiet", expected.display())
+            );
+        }
+    }
 }
 
 #[cfg(unix)]

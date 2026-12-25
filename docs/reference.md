@@ -9,8 +9,9 @@ volhint --live -f compose.yaml --json
 volhint --live -f compose.yaml -f override.yaml --timeout 60 --json
 ```
 
-`-f` can be repeated in the same order as `docker compose`. Omit `--json` for a
-readable inventory. `--help` or `-h` prints usage and the installed version.
+`-f` paths are passed unchanged to `docker compose` and can be repeated in the
+same order. Omit `--json` for a readable inventory. `--help` or `-h` prints usage
+and the installed version.
 Live inspection requires local images, Docker daemon access, and the Compose
 plugin. Volhint uses Docker's normal connection environment and invokes only
 these read operations:

@@ -170,10 +170,8 @@ fn live(args: &Args) -> Result<Report, String> {
     let docker = docker::Docker::new(args.timeout.unwrap_or(Duration::from_secs(30)))?;
     let mut compose_args = vec!["compose".to_owned()];
     for file in &args.files {
-        let absolute = std::path::absolute(file)
-            .map_err(|_| "Could not make a Compose file path absolute.")?;
-        let absolute = absolute.to_str().ok_or("Compose file path is not UTF-8.")?;
-        compose_args.extend(["-f".to_owned(), absolute.to_owned()]);
+        let file = file.to_str().ok_or("Compose file path is not UTF-8.")?;
+        compose_args.extend(["-f".to_owned(), file.to_owned()]);
     }
     let mut config_args = compose_args.clone();
     config_args.extend([
