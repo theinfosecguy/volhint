@@ -442,6 +442,7 @@ fn invalid_saved_declaration_identity_or_kind_is_rejected() {
         ("declaration", json!({"kind":"secret","source":"../entry"})),
         ("type", json!("tmpfs")),
         ("read_only", json!(false)),
+        ("read_only", Value::Null),
     ] {
         let mut value = serde_json::to_value(&report).unwrap();
         value["services"][0]["configured_mounts"][0][field] = replacement;

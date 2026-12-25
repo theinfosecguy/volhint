@@ -689,9 +689,11 @@ fn configured_mounts(
             kind: "tmpfs".to_owned(),
             source: None,
             target: target.split(':').next().unwrap_or(target).to_owned(),
-            read_only: target
-                .split_once(':')
-                .is_some_and(|(_, options)| tmpfs_read_only(options)),
+            read_only: Some(
+                target
+                    .split_once(':')
+                    .is_some_and(|(_, options)| tmpfs_read_only(options)),
+            ),
             volume: None,
             resolved_source: None,
             declaration: None,
@@ -741,7 +743,7 @@ fn configured_mounts(
                 } else {
                     format!("{base}{target}")
                 },
-                read_only: true,
+                read_only: Some(true),
                 resolved_source: None,
                 declaration: Some(FileDeclaration {
                     kind: kind.to_owned(),

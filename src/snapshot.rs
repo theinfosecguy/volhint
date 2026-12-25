@@ -96,7 +96,7 @@ impl Report {
                     return Err("Complete snapshot contains unsupported mount evidence.".to_owned());
                 }
                 if mount.declaration.as_ref().is_some_and(|declaration| {
-                    !declaration.valid() || mount.kind != "bind" || !mount.read_only
+                    !declaration.valid() || mount.kind != "bind" || mount.read_only != Some(true)
                 }) {
                     return Err("Snapshot contains invalid secret or config evidence.".to_owned());
                 }

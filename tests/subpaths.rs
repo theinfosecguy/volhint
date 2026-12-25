@@ -216,6 +216,14 @@ fn observed_subpath_is_part_of_warning_baseline_context() {
         .push(json!({"Type":"volume","Name":"anonymous","Destination":"/warning","RW":true}));
     let original = inspect(desired.clone(), Some(actual.clone()));
     let baseline = Baseline::from_report(&original).unwrap();
+    let mut renewed = serde_json::to_value(&original).unwrap();
+    renewed["services"][0]["image_id"] = json!("sha256:rebuilt");
+    renewed["services"][0]["containers"][0]["image"] = json!("sha256:rebuilt");
+    renewed["services"][0]["containers"][0]["mounts"][2]["source"] = json!("renewed-anonymous");
+    let renewed: Report = serde_json::from_value(renewed).unwrap();
+    let summary = baseline.apply(&renewed).unwrap();
+    assert_eq!(summary.existing_warnings, 1);
+    assert_eq!(summary.new_warnings, 0);
     let value = serde_json::to_value(&baseline).unwrap();
     assert_eq!(
         value["services"][0]["context"]["observed_containers"][0]["mounts"]

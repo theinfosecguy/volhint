@@ -42,11 +42,12 @@ def canonical_report(report):
 def service_storage(service):
     configured = tuple(sorted(
         (m['target'], m['type'], m.get('source') or None, m.get('resolved_source'), m['read_only'],
-         tuple(sorted(m.get('declaration', {}).items())))
+         tuple(sorted(m.get('declaration', {}).items())), (m.get('volume') or {}).get('subpath'))
         for m in service['configured_mounts']))
     observed = tuple(sorted({
         (c['image'], tuple(sorted(
-            (m['target'], observed_type(m), m.get('source') or None, m['classification'], m['read_only'])
+            (m['target'], observed_type(m), m.get('source') or None, m['classification'], m['read_only'],
+             m.get('subpath') or None)
             for m in c['mounts']))) for c in service['containers']}))
     return (service['image'], service['image_id'], tuple(sorted(service['image_volumes'])),
             configured, observed)
@@ -67,6 +68,7 @@ def review_context(service, code, target):
                 'anonymous_volume', 'explicit_or_reused_volume')
             if desired:
                 same = desired['type'] == observed_type(mount) and desired['read_only'] == mount['read_only']
+                same &= (desired.get('volume') or {}).get('subpath') == (mount.get('subpath') or None)
                 if observed_type(mount) == 'bind':
                     same &= desired.get('source') == mount.get('source')
                 elif observed_type(mount) == 'volume' and desired.get('source'):
@@ -74,12 +76,13 @@ def review_context(service, code, target):
                 elif observed_type(mount) == 'volume':
                     same &= anonymous
             else:
-                same = anonymous and mount['target'] in service['image_volumes'] and not mount['read_only']
+                same = (anonymous and mount['target'] in service['image_volumes']
+                        and not mount['read_only'] and not mount.get('subpath'))
             if not same:
                 source = None if observed_type(mount) == 'volume' and mount['classification'] == 'anonymous_volume' else mount.get('source') or None
-                drift.add((mount['target'], observed_type(mount), source, mount['classification'], mount['read_only']))
+                drift.add((mount['target'], observed_type(mount), source, mount['classification'], mount['read_only'], mount.get('subpath') or None))
     return (service['image'], target in service['image_volumes'],
-            tuple(m for m in service_storage(service)[3] if m[0] == parent), tuple(sorted(drift)))
+            tuple(m for m in service_storage(service)[3] if m[0] == parent), tuple(sorted(drift)), tuple(service.get('volumes_from', [])))
 
 
 def expected_baseline_summary(before, after):
@@ -122,12 +125,14 @@ def expected_comparison(before, after):
     for name in sorted(left):
         previous, current = left[name], right[name]
         assert service_storage(previous)[:4] == service_storage(current)[:4], name
+        assert previous.get('volumes_from', []) == current.get('volumes_from', []), name
         assert len(previous['containers']) == len(current['containers']) == 1, name
         old, new = previous['containers'][0], current['containers'][0]
         assert old['image'] == new['image'], name
         mounts = lambda container: {m['target']: {
             'type': observed_type(m), 'source': m.get('source') or None,
-            'classification': m['classification'], 'read_only': m['read_only']}
+            'classification': m['classification'], 'read_only': m['read_only'],
+            **({'subpath': m['subpath']} if m.get('subpath') else {})}
             for m in container['mounts']}
         old_mounts, new_mounts = mounts(old), mounts(new)
         for target in sorted(old_mounts.keys() | new_mounts.keys()):

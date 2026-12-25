@@ -214,7 +214,7 @@ impl<'a> Inheritance<'a> {
             }
             let mut inherited = inherited.clone();
             // Engine inheritance can restrict a source mount, but cannot make it writable.
-            inherited.mount.read_only |= read_only;
+            inherited.mount.read_only = inherited.mount.read_only.map(|source| source || read_only);
             mounts.insert(target.clone(), inherited);
         }
         Ok(())
@@ -323,7 +323,7 @@ impl<'a> Inheritance<'a> {
             if let Some(parent) = parent
                 && (parent.mount.kind != actual.kind
                     || parent.mount.source != source
-                    || parent.mount.read_only != read_only
+                    || parent.mount.read_only != Some(read_only)
                     || parent.mount.subpath() != subpath.as_deref())
             {
                 return Err(
@@ -356,7 +356,7 @@ impl<'a> Inheritance<'a> {
                 },
                 source,
                 target: target.clone(),
-                read_only,
+                read_only: Some(read_only),
                 volume: subpath.map(|subpath| crate::ComposeVolumeOptions {
                     subpath: Some(subpath),
                 }),

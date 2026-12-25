@@ -604,7 +604,28 @@ fn display_change_value(area: &str, value: &serde_json::Value) -> String {
             .to_string()
     };
     match area {
-        "service" => format!("image {} (inspected {})", text("image"), text("image_id")),
+        "service" => {
+            let mut description =
+                format!("image {} (inspected {})", text("image"), text("image_id"));
+            if let Some(references) = value["volumes_from"]
+                .as_array()
+                .filter(|values| !values.is_empty())
+            {
+                description.push_str(&format!(
+                    "; volumes from {}",
+                    references
+                        .iter()
+                        .map(|reference| reference
+                            .as_str()
+                            .unwrap_or("<unknown>")
+                            .escape_debug()
+                            .to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            description
+        }
         "configured_mount" | "observed_mount" => {
             let mode = match value["read_only"].as_bool() {
                 Some(true) => "read-only",
@@ -626,6 +647,19 @@ fn display_change_value(area: &str, value: &serde_json::Value) -> String {
             }
             if value["classification"].is_string() {
                 description.push_str(&format!("; origin {}", text("classification")));
+            }
+            if value["subpath"].is_string() {
+                description.push_str(&format!("; subpath {}", text("subpath")));
+            }
+            if let Some(kind) = value["declaration"]["kind"].as_str() {
+                description.push_str(&format!(
+                    "; {} {}",
+                    kind.escape_debug(),
+                    value["declaration"]["source"]
+                        .as_str()
+                        .unwrap_or("<unknown>")
+                        .escape_debug()
+                ));
             }
             description
         }

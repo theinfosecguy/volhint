@@ -111,6 +111,23 @@ class WorkflowOracleUnitTests(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     runner.expected_comparison(before, after)
 
+    def test_unit_subpaths_and_inheritance_remain_in_review_context(self):
+        before = workflow_report()
+        service = before['services'][0]
+        service['configured_mounts'][0].update(
+            source='data', resolved_source='engine-data', volume={'subpath': 'one'})
+        service['containers'][0]['mounts'][0].update(
+            source='engine-data', classification='named_volume', subpath='one')
+        after = json.loads(json.dumps(before))
+        after['services'][0]['containers'][0]['mounts'][0]['subpath'] = 'two'
+        self.assertEqual(runner.expected_baseline_summary(before, after)['new_warnings'], 1)
+        self.assertEqual(runner.expected_comparison(before, after)['changes'][0]['after']['subpath'], 'two')
+        after = json.loads(json.dumps(before))
+        after['services'][0]['volumes_from'] = ['source:ro']
+        self.assertEqual(runner.expected_baseline_summary(before, after)['new_warnings'], 1)
+        with self.assertRaises(AssertionError):
+            runner.expected_comparison(before, after)
+
 
     def test_unit_renewal_rebuild_and_preflight_preserve_logical_warnings(self):
         before = workflow_report()

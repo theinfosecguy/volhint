@@ -400,7 +400,10 @@ impl ServiceContext {
             return false;
         }
         if let Some(configured) = configured {
-            if configured.kind != mount.kind || configured.read_only != mount.read_only {
+            if configured.kind != mount.kind
+                || configured.read_only != mount.read_only
+                || configured.subpath != mount.subpath
+            {
                 return false;
             }
             return match configured.kind.as_str() {
@@ -420,6 +423,7 @@ impl ServiceContext {
         image_declared
             && mount.kind == "volume"
             && mount.read_only == Some(false)
+            && mount.subpath.is_none()
             && matches!(
                 mount.classification.as_str(),
                 "anonymous_volume" | "explicit_or_reused_volume"

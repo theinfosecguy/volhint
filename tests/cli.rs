@@ -393,6 +393,49 @@ fn comparison_text_describes_values_and_escapes_controls_without_changing_json_v
 }
 
 #[test]
+fn comparison_text_retains_file_subpath_and_inheritance_evidence() {
+    let dir = Temp::new();
+    let left = dir.0.join("before.json");
+    let right = dir.0.join("after.json");
+    let mut report = json!({
+        "schema_version":1,"complete":true,"actual_mounts_requested":false,"findings":[],
+        "services":[{"service":"app","image":"fixture:1","image_id":"sha256:fixture",
+            "image_volumes":[],"containers":[],"volumes_from":["source:rw"],
+            "configured_mounts":[
+                {"type":"bind","source":"/host/token","target":"/token","read_only":true,
+                    "declaration":{"kind":"secret","source":"token"}},
+                {"type":"volume","source":"data","resolved_source":"engine-data","target":"/data",
+                    "read_only":false,"volume":{"subpath":"one"}}
+            ]}]
+    });
+    fs::write(&left, serde_json::to_vec(&report).unwrap()).unwrap();
+    let service = &mut report["services"][0];
+    service["volumes_from"] = json!(["source:ro"]);
+    service["configured_mounts"][0]["declaration"]["source"] = json!("renamed");
+    service["configured_mounts"][1]["volume"]["subpath"] = json!("two");
+    fs::write(&right, serde_json::to_vec(&report).unwrap()).unwrap();
+    let output = command()
+        .arg("diff")
+        .arg(&left)
+        .arg(&right)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    let text = String::from_utf8(output.stdout).unwrap();
+    for evidence in [
+        "; secret token",
+        "; secret renamed",
+        "; subpath one",
+        "; subpath two",
+        "; volumes from source:rw",
+        "; volumes from source:ro",
+    ] {
+        assert!(text.contains(evidence), "{text}");
+    }
+}
+
+#[test]
 fn malformed_inputs_and_arguments_exit_two_without_echoing_values() {
     let dir = Temp::new();
     let invalid = dir.0.join("invalid.json");
