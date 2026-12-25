@@ -47,12 +47,17 @@ these read operations:
 
 ```text
 docker compose [COMPOSE OPTIONS] config --format json
+docker context inspect --format '{{.Name}}' -- CONTEXT
 docker info --format '{{.ID}}'
 docker compose [COMPOSE OPTIONS] config --images -- SERVICE
 docker image inspect -- IMAGE
 docker compose [COMPOSE OPTIONS] ps --all --quiet
 docker container inspect -- ID [...]
 ```
+
+Context metadata is checked only if Compose configuration fails with a nonempty
+`DOCKER_CONTEXT`. An invalid selected context receives context guidance before
+Compose file advice. This check does not establish daemon reachability.
 
 It never pulls, builds, creates, starts, stops, removes, or modifies containers
 or volumes. Compose normalization can read environment variables and files
@@ -224,6 +229,10 @@ retaining all findings. Incomplete evidence still exits 2. See the
 - **Docker could not run:** check the `--docker` executable or that `docker` is
   on `PATH`, and that your Docker connection has daemon access. Use the same environment as a working direct
   Docker command.
+- **Docker context validation failed:** check `DOCKER_CONTEXT` and local Docker
+  configuration. The selected context metadata could not be loaded. Its name and
+  Docker stderr are omitted; an invalid context takes precedence if Compose files
+  also failed to load.
 - **Docker daemon access failed:** the read-only daemon-identity check could not
   reach the daemon. Check the Docker context, connection environment, and socket
   permissions before checking whether images exist locally.

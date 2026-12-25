@@ -379,6 +379,19 @@ fn live(args: &Args) -> Result<Report, String> {
     config_args.extend(["config", "--format", "json"].map(OsString::from));
     let (status, bytes) = docker.output(&config_args, "Compose configuration")?;
     if !status.success() {
+        if let Some(context) = env::var_os("DOCKER_CONTEXT").filter(|context| !context.is_empty()) {
+            docker.checked(
+                &[
+                    OsStr::new("context"),
+                    OsStr::new("inspect"),
+                    OsStr::new("--format"),
+                    OsStr::new("{{.Name}}"),
+                    OsStr::new("--"),
+                    context.as_os_str(),
+                ],
+                "Docker context validation (check DOCKER_CONTEXT and Docker configuration)",
+            )?;
+        }
         let selection = if args.files.is_empty() {
             "Check file discovery, COMPOSE_FILE and project options.".to_owned()
         } else {

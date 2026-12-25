@@ -592,6 +592,7 @@ fn fake_docker(script: &str, test: impl FnOnce(&mut Command, &Path) -> Output) -
     command
         .env("PATH", format!("{}:/usr/bin:/bin", dir.0.display()))
         .env("AUDIT_TEST_LOG", &log)
+        .env_remove("DOCKER_CONTEXT")
         .env("AUDIT_TEST_COMPOSE", fixture("shadowed-compose.json"))
         .env("AUDIT_TEST_IMAGES", fixture("images.json"))
         .env("AUDIT_TEST_CONTAINERS", fixture("shadowed-containers.json"));
@@ -925,6 +926,72 @@ fn discovery_failures_suggest_compose_selection_without_echoing_stderr() {
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.contains("file discovery, COMPOSE_FILE and project options"));
     assert!(!error.contains("expanded-secret-value"));
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_compose_configuration_checks_a_selected_context_without_exposing_it() {
+    let script = r#"#!/usr/bin/python3
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ['AUDIT_TEST_LOG'], 'a') as log:
+    log.write(json.dumps(args) + '\n')
+print('private-output-canary')
+print('private-stderr-canary', file=sys.stderr)
+if args[0] == 'compose':
+    sys.exit(3)
+if args[:2] == ['context', 'inspect']:
+    sys.exit(0 if os.environ['AUDIT_TEST_VALID_CONTEXT'] == 'yes' else 1)
+sys.exit(99)
+"#;
+    for (context, valid) in [
+        ("", false),
+        ("--private-context\n\u{1b}[31m", false),
+        ("default", true),
+    ] {
+        let (output, log) = fake_docker(script, |command, compose| {
+            command
+                .env("DOCKER_CONTEXT", context)
+                .env("AUDIT_TEST_VALID_CONTEXT", if valid { "yes" } else { "no" })
+                .args(["--live", "-f"])
+                .arg(compose)
+                .arg("--json")
+                .output()
+                .unwrap()
+        });
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr).unwrap();
+        for private in [
+            "--private-context",
+            "private-output-canary",
+            "private-stderr-canary",
+        ] {
+            assert!(!error.contains(private));
+        }
+        assert!(!error.contains('\u{1b}'));
+        let calls: Vec<Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(calls.len(), if context.is_empty() { 1 } else { 2 });
+        assert_eq!(calls[0][0], "compose");
+        if !context.is_empty() {
+            assert_eq!(
+                calls[1],
+                json!(["context", "inspect", "--format", "{{.Name}}", "--", context])
+            );
+        }
+        if valid || context.is_empty() {
+            assert!(error.contains("Could not load Compose files"));
+            assert!(error.contains("check -f paths, syntax and project options"));
+        } else {
+            assert!(error.contains("Docker context validation"));
+            assert!(error.contains("check DOCKER_CONTEXT and Docker configuration"));
+            assert!(!error.contains("Could not load Compose files"));
+            assert!(!error.contains("syntax"));
+        }
+    }
 }
 
 #[cfg(unix)]
