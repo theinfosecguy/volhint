@@ -8,6 +8,7 @@
 - Record inline config and environment secret copy intent without retaining their values.
 - Preserve project/profile/file selection and accept bounded JSON streams.
 - Compare Windows host paths, named volume subpaths, and proved inherited storage.
+- Keep Compose bind sources that name Docker Desktop's `/host_mnt` path as written.
 - Check captured anonymous volumes for orphans using project and daemon provenance.
 - Add an opt-in exit code for emitted incomplete reports and an explicit Docker executable.
 - Use public VH finding codes while accepting earlier CSA report and baseline codes.

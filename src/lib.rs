@@ -616,6 +616,7 @@ fn actual_bind_sources(container: &Container) -> BTreeMap<String, Option<&str>> 
 fn normalize_actual_bind_source(
     path: &str,
     declared: Option<&str>,
+    configured: Option<&str>,
     desktop: bool,
 ) -> Result<String, &'static str> {
     let observed = normalize_bind_source(path)?;
@@ -623,6 +624,13 @@ fn normalize_actual_bind_source(
         return Ok(observed);
     };
     if desktop && declared == observed {
+        // Compose may name Docker Desktop's own path; then the engine rewrote nothing.
+        if configured
+            .and_then(|source| normalize_bind_source(source).ok())
+            .is_some_and(|configured| configured == observed)
+        {
+            return Ok(observed);
+        }
         if let Some(host) = declared.strip_prefix("/host_mnt/") {
             declared = format!("/{host}");
         } else if declared == "/host_mnt" {
@@ -1534,7 +1542,10 @@ pub fn audit_with_daemon_info(
                     source: if actual.kind == "volume" {
                         actual.name.clone()
                     } else if actual.kind == "bind" {
-                        match actual.source.as_deref().map(|source| normalize_actual_bind_source(source, bind_source(&target), desktop)) {
+                        let configured_source = configured
+                            .filter(|mount| mount.kind == "bind")
+                            .and_then(|mount| mount.source.as_deref());
+                        match actual.source.as_deref().map(|source| normalize_actual_bind_source(source, bind_source(&target), configured_source, desktop)) {
                             Some(Ok(source)) => Some(source),
                             _ => {
                                 report.finding("VH007", Some(name), Some(container_name), Some(&actual.destination),
@@ -1578,8 +1589,13 @@ pub fn audit_with_daemon_info(
                 let mut mismatch = actual.kind != configured.kind;
                 if configured.kind == "bind" {
                     mismatch |= actual.source.as_deref().and_then(|p| {
-                        normalize_actual_bind_source(p, bind_source(&configured.target), desktop)
-                            .ok()
+                        normalize_actual_bind_source(
+                            p,
+                            bind_source(&configured.target),
+                            configured.source.as_deref(),
+                            desktop,
+                        )
+                        .ok()
                     }) != configured.source;
                 } else if configured.kind == "volume"
                     && actual.kind == "volume"

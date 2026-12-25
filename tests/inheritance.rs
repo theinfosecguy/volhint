@@ -894,6 +894,55 @@ fn desktop_metadata_normalizes_prefixed_inherited_source_declarations() {
 }
 
 #[test]
+fn desktop_metadata_keeps_inherited_sources_that_name_the_desktop_path() {
+    let literal = "/host_mnt/Users/fixture/child";
+    let mut configured = desired();
+    configured["services"]["source"]["volumes"][1]["source"] = json!(literal);
+    let mut actual = containers();
+    actual[0]["HostConfig"]["Binds"] = json!([format!("{literal}:/bind:rw")]);
+    for container in actual.as_array_mut().unwrap() {
+        container["Mounts"][1]["Source"] = json!(literal);
+    }
+    let compose: Compose = serde_json::from_value(configured).unwrap();
+    let images: Vec<Image> = serde_json::from_value(
+        json!([{"Id":"sha256:fixture","RepoTags":["fixture:1"],"Config":{"Volumes":{"/data":{}}}}]),
+    )
+    .unwrap();
+    let metadata: volhint::DaemonInfo =
+        serde_json::from_value(json!({"OperatingSystem":"Docker Desktop"})).unwrap();
+    let inspect = |actual: &Value| {
+        let actual: Vec<Container> = serde_json::from_value(actual.clone()).unwrap();
+        volhint::audit_with_daemon_info(&compose, &images, Some(&actual), Some(&metadata))
+    };
+    let report = inspect(&actual);
+    assert_eq!(
+        report.exit_code(),
+        0,
+        "{}",
+        serde_json::to_string(&report).unwrap()
+    );
+    for service in &report.services {
+        assert_eq!(
+            service.containers[0].mounts[1].source.as_deref(),
+            Some(literal),
+            "{}",
+            service.service
+        );
+    }
+    report.validate_snapshot().unwrap();
+    assert_eq!(compare(&report, &report).unwrap().exit_code(), 0);
+    for container in actual.as_array_mut().unwrap() {
+        container["Mounts"][1]["Source"] = json!("/host_mnt/Users/fixture/other");
+    }
+    assert!(
+        inspect(&actual)
+            .findings
+            .iter()
+            .any(|finding| finding.code == "VH005")
+    );
+}
+
+#[test]
 fn preflight_tmpfs_source_override_does_not_inherit_hidden_storage() {
     let mut configured = desired();
     configured["services"]["middle"] = json!({"image":"fixture:1",

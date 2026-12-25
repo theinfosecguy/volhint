@@ -391,9 +391,16 @@ impl<'a> Inheritance<'a> {
         let subpaths = actual_subpaths(container);
         let bind_sources = actual_bind_sources(container);
         let mut named_sources = BTreeMap::new();
+        let mut configured_binds = BTreeMap::new();
         if let Some(service) = self.service_by_container.get(&key(container)).copied() {
             for mount in &service.volumes {
                 self.step(report)?;
+                if mount.kind == "bind"
+                    && let Some(source) = mount.source.as_deref()
+                    && let Ok(target) = normalize_path(&mount.target)
+                {
+                    configured_binds.insert(target, source);
+                }
                 if mount.kind == "volume"
                     && let Some(source) = mount
                         .source
@@ -432,6 +439,10 @@ impl<'a> Inheritance<'a> {
                     bind_sources.get(&target).copied().unwrap_or_else(|| {
                         parent.and_then(|parent| parent.mount.source.as_deref())
                     }),
+                    configured_binds
+                        .get(&target)
+                        .copied()
+                        .or_else(|| parent.and_then(|parent| parent.mount.source.as_deref())),
                     self.desktop,
                 )?),
                 "volume" => Some(
