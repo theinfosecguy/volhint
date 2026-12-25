@@ -8,11 +8,11 @@ use volhint::limits::{ByteBudget, MAX_FINDINGS, MAX_REPORT_BYTES};
 pub struct OrphanReport {
     schema_version: u8,
     pub complete: bool,
-    project_name: String,
-    daemon_id: String,
-    candidate_count: usize,
-    orphans: Vec<String>,
-    uncertainties: BTreeSet<&'static str>,
+    pub(crate) project_name: String,
+    pub(crate) daemon_id: String,
+    pub(crate) candidate_count: usize,
+    pub(crate) orphans: Vec<String>,
+    pub(crate) uncertainties: BTreeSet<&'static str>,
 }
 
 impl OrphanReport {

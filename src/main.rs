@@ -35,9 +35,9 @@ Live (local images only, never pulls or starts containers):
   volhint --live [-f compose.yaml] [-f override.yaml] [COMPOSE OPTIONS] [--docker PATH] [--timeout SECONDS] [--json | --sarif]
   Compose options: -p/--project-name NAME, --profile NAME, --env-file FILE, --project-directory DIR
 Compare saved reports:
-  volhint diff before.json after.json [--json]
+  volhint diff before.json after.json [--json | --sarif]
 Check captured anonymous volumes after replacement:
-  volhint orphans before.json [--docker PATH] [--timeout SECONDS] [--json]
+  volhint orphans before.json [--docker PATH] [--timeout SECONDS] [--json | --sarif]
 Review existing warnings for CI:
   volhint baseline report.json > reviewed.json
   volhint --live -f compose.yaml --baseline reviewed.json [--json | --sarif]
@@ -265,6 +265,9 @@ fn arguments() -> Result<Option<Args>, String> {
             return Err("--explain cannot be combined with audit options.".into());
         }
         return Ok(Some(args));
+    }
+    if args.sarif && args.live && args.files.is_empty() {
+        return Err("Live SARIF output requires explicit -f FILE inputs; discovered Compose sources cannot be associated safely.".into());
     }
     if args.live {
         if args.compose.is_some()
@@ -799,6 +802,7 @@ fn version() -> Result<i32, String> {
 fn saved_command(command: &str) -> Result<i32, String> {
     let mut paths = Vec::new();
     let mut json = false;
+    let mut sarif = false;
     let mut distinct_exit_codes = false;
     for arg in env::args_os().skip(2) {
         match arg.to_str() {
@@ -810,6 +814,7 @@ fn saved_command(command: &str) -> Result<i32, String> {
             }
             Some("--version") => return version(),
             Some("--json") if command == "diff" && !json => json = true,
+            Some("--sarif") if command == "diff" && !sarif => sarif = true,
             Some("--distinct-exit-codes") if command == "diff" && !distinct_exit_codes => {
                 distinct_exit_codes = true;
             }
@@ -821,6 +826,9 @@ fn saved_command(command: &str) -> Result<i32, String> {
             }
             _ => paths.push(PathBuf::from(arg)),
         }
+    }
+    if json && sarif {
+        return Err("--json and --sarif cannot be combined.".into());
     }
     let expected = if command == "diff" { 2 } else { 1 };
     if paths.len() != expected {
@@ -840,16 +848,22 @@ fn saved_command(command: &str) -> Result<i32, String> {
     }
     let after: Report = read(&paths[1], "saved audit report", Duration::from_secs(30))?;
     let comparison = compare(&report, &after)?;
-    if json {
+    let exit_code = if distinct_exit_codes && !comparison.complete {
+        3
+    } else {
+        comparison.exit_code()
+    };
+    if sarif {
+        write_json(
+            &sarif::Sarif::comparison(&comparison, exit_code, &paths)?,
+            &mut stdout,
+        )?;
+    } else if json {
         write_json(&comparison, &mut stdout)?;
     } else {
         write_text(&display_comparison(&comparison), &mut stdout)?;
     }
-    Ok(if distinct_exit_codes && !comparison.complete {
-        3
-    } else {
-        comparison.exit_code()
-    })
+    Ok(exit_code)
 }
 
 fn orphans_command() -> Result<i32, String> {
@@ -857,6 +871,7 @@ fn orphans_command() -> Result<i32, String> {
     let mut docker_path = None;
     let mut timeout = None;
     let mut json = false;
+    let mut sarif = false;
     let mut arguments = env::args_os().skip(2);
     while let Some(arg) = arguments.next() {
         let (option, attached) = option_parts(&arg);
@@ -869,6 +884,7 @@ fn orphans_command() -> Result<i32, String> {
             }
             Some("--version") if attached.is_none() => return version(),
             Some("--json") if attached.is_none() && !json => json = true,
+            Some("--sarif") if attached.is_none() && !sarif => sarif = true,
             Some("--timeout") => {
                 let seconds = attached
                     .map(OsStr::to_os_string)
@@ -903,12 +919,12 @@ fn orphans_command() -> Result<i32, String> {
             }
         }
     }
+    if json && sarif {
+        return Err("--json and --sarif cannot be combined.".into());
+    }
     let timeout = timeout.unwrap_or(Duration::from_secs(30));
-    let before: Report = read(
-        &report_path.ok_or("orphans requires one saved live audit report.")?,
-        "saved audit report",
-        timeout,
-    )?;
+    let report_path = report_path.ok_or("orphans requires one saved live audit report.")?;
+    let before: Report = read(&report_path, "saved audit report", timeout)?;
     let docker = docker::Docker::new(
         docker_path
             .as_deref()
@@ -917,7 +933,12 @@ fn orphans_command() -> Result<i32, String> {
     )?;
     let report = orphans::collect(&before, &docker)?;
     let mut stdout = io::stdout().lock();
-    if json {
+    if sarif {
+        write_json(
+            &sarif::Sarif::orphans(&report, report.exit_code(), &report_path)?,
+            &mut stdout,
+        )?;
+    } else if json {
         write_json(&report, &mut stdout)?;
     } else {
         write_text(&report.display(), &mut stdout)?;
@@ -950,7 +971,7 @@ fn run() -> Result<i32, String> {
         return version();
     }
     if let Some(code) = &args.explain {
-        let metadata = volhint::findings::lookup(code)
+        let metadata = volhint::findings::lookup(&code.to_ascii_uppercase())
             .ok_or("Unknown finding code. Use a supported VH finding code from the reference.")?;
         write_text(
             &format!(
@@ -1020,8 +1041,13 @@ fn run() -> Result<i32, String> {
     };
     let mut stdout = io::stdout().lock();
     if args.sarif {
+        let sources = if args.live {
+            args.files.clone()
+        } else {
+            vec![args.compose.as_ref().expect("validated arguments").clone()]
+        };
         write_json(
-            &sarif::Sarif::new(&report, assessment.as_ref(), exit_code),
+            &sarif::Sarif::new(&report, assessment.as_ref(), exit_code, &sources)?,
             &mut stdout,
         )?;
     } else if args.json {
@@ -1075,7 +1101,16 @@ mod tests {
         let mut output = Vec::new();
         assert!(
             write_json(
-                &sarif::Sarif::new(&report, None, report.exit_code()),
+                &sarif::Sarif::new(
+                    &report,
+                    None,
+                    report.exit_code(),
+                    &[PathBuf::from(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/tests/fixtures/shadowed-compose.json"
+                    ))]
+                )
+                .unwrap(),
                 &mut output
             )
             .is_err()

@@ -1,6 +1,11 @@
+use crate::orphans::OrphanReport;
 use serde::ser::SerializeSeq;
 use serde::{Serialize, Serializer};
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use volhint::baseline::BaselineSummary;
+use volhint::compare::{Change, Comparison};
 use volhint::findings::{FINDING_CODES, FindingMetadata};
 use volhint::{Finding, Report};
 
@@ -13,11 +18,20 @@ pub(crate) struct Sarif<'a> {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Run<'a> {
     tool: Tool,
     results: Results<'a>,
     invocations: [Invocation; 1],
+    artifacts: Vec<Artifact>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    automation_details: Option<AutomationDetails>,
     properties: RunProperties<'a>,
+}
+
+#[derive(Serialize)]
+struct AutomationDetails {
+    id: &'static str,
 }
 
 #[derive(Serialize)]
@@ -50,7 +64,31 @@ struct Configuration {
 
 #[derive(Serialize)]
 struct Message<'a> {
-    text: &'a str,
+    text: Cow<'a, str>,
+}
+
+#[derive(Clone, Serialize)]
+struct ArtifactLocation {
+    uri: String,
+}
+
+#[derive(Serialize)]
+struct Artifact {
+    location: ArtifactLocation,
+    roles: [&'static str; 1],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Location {
+    physical_location: PhysicalLocation,
+    message: Message<'static>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PhysicalLocation {
+    artifact_location: ArtifactLocation,
 }
 
 #[derive(Serialize)]
@@ -58,6 +96,7 @@ struct Message<'a> {
 struct Invocation {
     execution_successful: bool,
     exit_code: i32,
+    working_directory: ArtifactLocation,
     tool_execution_notifications: Vec<Notification>,
 }
 
@@ -68,16 +107,40 @@ struct Notification {
 }
 
 #[derive(Serialize)]
-struct RunProperties<'a> {
-    complete: bool,
-    actual_mounts_requested: bool,
-    project_name: &'a Option<String>,
-    daemon_id: &'a Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    baseline_summary: Option<&'a BaselineSummary>,
+#[serde(untagged)]
+enum RunProperties<'a> {
+    Audit {
+        complete: bool,
+        actual_mounts_requested: bool,
+        project_name: &'a Option<String>,
+        daemon_id: &'a Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        baseline_summary: Option<&'a BaselineSummary>,
+    },
+    Comparison {
+        complete: bool,
+        uncertainties: &'a BTreeSet<String>,
+    },
+    Orphans {
+        complete: bool,
+        project_name: &'a str,
+        daemon_id: &'a str,
+        candidate_count: usize,
+        uncertainties: &'a BTreeSet<&'static str>,
+    },
 }
 
-struct Results<'a>(&'a [Finding]);
+#[derive(Clone, Copy)]
+enum Evidence<'a> {
+    Audit(&'a [Finding]),
+    Comparison(&'a [Change]),
+    Orphans(&'a [String]),
+}
+
+struct Results<'a> {
+    evidence: Evidence<'a>,
+    locations: Vec<Location>,
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -85,16 +148,28 @@ struct SarifResult<'a> {
     rule_id: &'a str,
     level: &'static str,
     message: Message<'a>,
+    locations: &'a [Location],
+    #[serde(skip_serializing_if = "<[Location]>::is_empty")]
+    related_locations: &'a [Location],
     properties: ResultProperties<'a>,
 }
 
 #[derive(Serialize)]
-struct ResultProperties<'a> {
-    evidence_level: &'a str,
-    service: &'a Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    container: &'a Option<String>,
-    target: &'a Option<String>,
+#[serde(untagged)]
+enum ResultProperties<'a> {
+    Audit {
+        evidence_level: &'a str,
+        service: &'a Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        container: &'a Option<String>,
+        target: &'a Option<String>,
+    },
+    Comparison {
+        change: &'a Change,
+    },
+    Orphan {
+        volume: &'a str,
+    },
 }
 
 fn level(evidence_level: &str) -> &'static str {
@@ -105,34 +180,149 @@ fn level(evidence_level: &str) -> &'static str {
 }
 
 impl Serialize for Results<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        let mut results = serializer.serialize_seq(Some(self.0.len()))?;
-        for finding in self.0 {
-            results.serialize_element(&SarifResult {
-                rule_id: &finding.code,
-                level: level(&finding.level),
-                message: Message {
-                    text: &finding.message,
-                },
-                properties: ResultProperties {
-                    evidence_level: &finding.level,
-                    service: &finding.service,
-                    container: &finding.container,
-                    target: &finding.target,
-                },
-            })?;
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let count = match self.evidence {
+            Evidence::Audit(findings) => findings.len(),
+            Evidence::Comparison(changes) => changes.len(),
+            Evidence::Orphans(orphans) => orphans.len(),
+        };
+        let mut results = serializer.serialize_seq(Some(count))?;
+        match self.evidence {
+            Evidence::Audit(findings) => {
+                for finding in findings {
+                    results.serialize_element(&SarifResult {
+                        rule_id: &finding.code,
+                        level: level(&finding.level),
+                        message: Message {
+                            text: Cow::Borrowed(&finding.message),
+                        },
+                        locations: &self.locations[..1],
+                        related_locations: &self.locations[1..],
+                        properties: ResultProperties::Audit {
+                            evidence_level: &finding.level,
+                            service: &finding.service,
+                            container: &finding.container,
+                            target: &finding.target,
+                        },
+                    })?;
+                }
+            }
+            Evidence::Comparison(changes) => {
+                for change in changes {
+                    let index = usize::from(change.kind != "removed");
+                    results.serialize_element(&SarifResult {
+                        rule_id: "volhint/diff",
+                        level: "warning",
+                        message: Message {
+                            text: Cow::Owned(format!(
+                                "Storage inventory changed: {} {}.",
+                                change.area, change.kind
+                            )),
+                        },
+                        locations: &self.locations[index..index + 1],
+                        related_locations: &[],
+                        properties: ResultProperties::Comparison { change },
+                    })?;
+                }
+            }
+            Evidence::Orphans(orphans) => {
+                for volume in orphans {
+                    results.serialize_element(&SarifResult {
+                        rule_id: "volhint/orphan",
+                        level: "warning",
+                        message: Message { text: Cow::Owned(format!("Captured anonymous volume is currently unattached: {volume}. Review its data before making changes.")) },
+                        locations: &self.locations[..1],
+                        related_locations: &[],
+                        properties: ResultProperties::Orphan { volume },
+                    })?;
+                }
+            }
         }
         results.end()
     }
 }
 
+fn absolute_uri(path: &str, windows: bool) -> String {
+    let path = if windows {
+        let path = path
+            .strip_prefix(r"\\?\")
+            .unwrap_or(path)
+            .replace('\\', "/");
+        path.strip_prefix("UNC/")
+            .map_or_else(|| path.clone(), |rest| format!("//{rest}"))
+    } else {
+        path.to_owned()
+    };
+    let mut uri = if path.starts_with("//") {
+        "file:".to_owned()
+    } else if path.starts_with('/') {
+        "file://".to_owned()
+    } else {
+        "file:///".to_owned()
+    };
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b':' | b'-' | b'.' | b'_' | b'~') {
+            uri.push(char::from(byte));
+        } else {
+            use std::fmt::Write;
+            write!(uri, "%{byte:02X}").unwrap();
+        }
+    }
+    uri
+}
+
+fn artifact_location(path: &Path) -> Result<ArtifactLocation, String> {
+    if path.as_os_str() == "-" {
+        return Err("SARIF source association requires file inputs instead of stdin; use --compose FILE, explicit live -f FILE inputs, or saved report files.".to_owned());
+    }
+    let path = path
+        .canonicalize()
+        .map_err(|_| "Could not resolve a SARIF input file location.")?;
+    let path = path
+        .to_str()
+        .ok_or("SARIF input file paths must be valid Unicode.")?;
+    Ok(ArtifactLocation {
+        uri: absolute_uri(path, cfg!(windows)),
+    })
+}
+
 impl Sarif<'_> {
-    pub(crate) fn new<'a>(
-        report: &'a Report,
-        summary: Option<&'a BaselineSummary>,
+    fn log<'a>(
+        evidence: Evidence<'a>,
+        properties: RunProperties<'a>,
+        rules: Vec<Rule>,
+        paths: &[PathBuf],
+        complete: bool,
         exit_code: i32,
-    ) -> Sarif<'a> {
-        Sarif {
+        category: Option<&'static str>,
+    ) -> Result<Sarif<'a>, String> {
+        if paths.is_empty() {
+            return Err("Live SARIF output requires explicit -f FILE inputs; discovered Compose sources cannot be associated safely.".to_owned());
+        }
+        let sources: Vec<_> = paths
+            .iter()
+            .map(|path| artifact_location(path))
+            .collect::<Result<_, _>>()?;
+        let artifacts = sources
+            .iter()
+            .cloned()
+            .map(|location| Artifact {
+                location,
+                roles: ["analysisTarget"],
+            })
+            .collect();
+        let locations = sources.into_iter().map(|artifact_location| Location {
+            physical_location: PhysicalLocation { artifact_location },
+            message: Message { text: Cow::Borrowed("Whole analysis input artifact; the precise declaration source and line are not known.") },
+        }).collect();
+        let mut working_directory = artifact_location(
+            &std::env::current_dir()
+                .map_err(|_| "Could not resolve the SARIF working directory.")?,
+        )?;
+        if !working_directory.uri.ends_with('/') {
+            working_directory.uri.push('/');
+        }
+        Ok(Sarif {
             schema: "https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/schemas/sarif-schema-2.1.0.json",
             version: "2.1.0",
             runs: [Run {
@@ -141,46 +331,163 @@ impl Sarif<'_> {
                         name: env!("CARGO_PKG_NAME"),
                         version: env!("CARGO_PKG_VERSION"),
                         information_uri: env!("CARGO_PKG_REPOSITORY"),
-                        rules: FINDING_CODES
-                            .iter()
-                            .map(|metadata: &FindingMetadata| Rule {
-                                id: metadata.code,
-                                short_description: Message {
-                                    text: metadata.title,
-                                },
-                                full_description: Message {
-                                    text: metadata.explanation,
-                                },
-                                default_configuration: Configuration {
-                                    level: level(metadata.level),
-                                },
-                            })
-                            .collect(),
+                        rules,
                     },
                 },
-                results: Results(&report.findings),
+                results: Results {
+                    evidence,
+                    locations,
+                },
                 invocations: [Invocation {
-                    execution_successful: report.complete,
+                    execution_successful: complete,
                     exit_code,
-                    tool_execution_notifications: if report.complete {
+                    working_directory,
+                    tool_execution_notifications: if complete {
                         Vec::new()
                     } else {
                         vec![Notification {
                             level: "warning",
                             message: Message {
-                                text: "Analysis is incomplete; some requested evidence could not be assessed. See findings for details.",
+                                text: Cow::Borrowed(
+                                    "Analysis is incomplete; some requested evidence could not be assessed. See result properties for details.",
+                                ),
                             },
                         }]
                     },
                 }],
-                properties: RunProperties {
-                    complete: report.complete,
-                    actual_mounts_requested: report.actual_mounts_requested,
-                    project_name: &report.project_name,
-                    daemon_id: &report.daemon_id,
-                    baseline_summary: summary,
-                },
+                artifacts,
+                automation_details: category.map(|id| AutomationDetails { id }),
+                properties,
             }],
-        }
+        })
+    }
+
+    pub(crate) fn new<'a>(
+        report: &'a Report,
+        summary: Option<&'a BaselineSummary>,
+        exit_code: i32,
+        paths: &[PathBuf],
+    ) -> Result<Sarif<'a>, String> {
+        Self::log(
+            Evidence::Audit(&report.findings),
+            RunProperties::Audit {
+                complete: report.complete,
+                actual_mounts_requested: report.actual_mounts_requested,
+                project_name: &report.project_name,
+                daemon_id: &report.daemon_id,
+                baseline_summary: summary,
+            },
+            FINDING_CODES
+                .iter()
+                .map(|metadata: &FindingMetadata| Rule {
+                    id: metadata.code,
+                    short_description: Message {
+                        text: Cow::Borrowed(metadata.title),
+                    },
+                    full_description: Message {
+                        text: Cow::Borrowed(metadata.explanation),
+                    },
+                    default_configuration: Configuration {
+                        level: level(metadata.level),
+                    },
+                })
+                .collect(),
+            paths,
+            report.complete,
+            exit_code,
+            None,
+        )
+    }
+
+    pub(crate) fn comparison<'a>(
+        comparison: &'a Comparison,
+        exit_code: i32,
+        paths: &[PathBuf],
+    ) -> Result<Sarif<'a>, String> {
+        Self::log(
+            Evidence::Comparison(&comparison.changes),
+            RunProperties::Comparison {
+                complete: comparison.complete,
+                uncertainties: &comparison.uncertainties,
+            },
+            vec![Rule {
+                id: "volhint/diff",
+                short_description: Message {
+                    text: Cow::Borrowed("Storage inventory changed"),
+                },
+                full_description: Message {
+                    text: Cow::Borrowed(
+                        "Saved audit reports contain a storage inventory change. Review the before and after evidence; a change alone does not establish data loss or unsafe storage.",
+                    ),
+                },
+                default_configuration: Configuration { level: "warning" },
+            }],
+            paths,
+            comparison.complete,
+            exit_code,
+            Some("volhint/diff/"),
+        )
+    }
+
+    pub(crate) fn orphans<'a>(
+        report: &'a OrphanReport,
+        exit_code: i32,
+        path: &Path,
+    ) -> Result<Sarif<'a>, String> {
+        Self::log(
+            Evidence::Orphans(&report.orphans),
+            RunProperties::Orphans {
+                complete: report.complete,
+                project_name: &report.project_name,
+                daemon_id: &report.daemon_id,
+                candidate_count: report.candidate_count,
+                uncertainties: &report.uncertainties,
+            },
+            vec![Rule {
+                id: "volhint/orphan",
+                short_description: Message {
+                    text: Cow::Borrowed("Captured anonymous volume is unattached"),
+                },
+                full_description: Message {
+                    text: Cow::Borrowed(
+                        "A proven anonymous volume from the saved report exists without a current container attachment. This is a review signal, not permission to remove data.",
+                    ),
+                },
+                default_configuration: Configuration { level: "warning" },
+            }],
+            &[path.to_owned()],
+            report.complete,
+            exit_code,
+            Some("volhint/orphans/"),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_uris_encode_reserved_unicode_and_windows_paths() {
+        assert_eq!(
+            absolute_uri("/workspace/a b#c%é.json", false),
+            "file:///workspace/a%20b%23c%25%C3%A9.json"
+        );
+        assert_eq!(
+            absolute_uri(r"C:\work space\a#b.json", true),
+            "file:///C:/work%20space/a%23b.json"
+        );
+        assert_eq!(
+            absolute_uri(r"\\?\C:\work space\a#b.json", true),
+            "file:///C:/work%20space/a%23b.json"
+        );
+        assert_eq!(
+            absolute_uri(r"\\?\UNC\server\share\a#b.json", true),
+            "file://server/share/a%23b.json"
+        );
+        assert_eq!(
+            absolute_uri(r"/workspace/a\b.json", false),
+            "file:///workspace/a%5Cb.json"
+        );
     }
 }
