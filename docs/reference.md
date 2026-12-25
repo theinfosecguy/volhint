@@ -219,7 +219,7 @@ and 2 means unknown or failed evidence. See the [lineage workflow](workflows.md#
   UNC paths. Drive letters and separators are normalized; UNC names retain their case.
   Drive-relative paths, device namespaces, dot navigation and trailing dot/space
   components are unsupported. Forward-slash-led paths retain Linux semantics.
-  Docker Desktop's `/private` to `/host_mnt/private` and Windows drive to
+  Docker Desktop's `/host_mnt` prefix for absolute macOS sources and Windows drive to
   `/run/desktop/mnt/host/<drive>` rewrites are recognized only when the inspected
   bind declaration or proved inheritance establishes the matching host source.
   Reports retain that canonical host path. Other rewrites, missing declaration

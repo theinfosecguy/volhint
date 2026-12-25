@@ -167,6 +167,11 @@ fn inherited_anonymous_review_requires_matching_sources_modes_subpaths_and_refer
 fn desktop_bind_aliases_follow_proved_inheritance_links() {
     for (source, observed) in [
         ("/private/project/child", "/host_mnt/private/project/child"),
+        (
+            "/Users/example/project/child",
+            "/host_mnt/Users/example/project/child",
+        ),
+        ("/Volumes/storage/child", "/host_mnt/Volumes/storage/child"),
         (r"C:\work\child", "/run/desktop/mnt/host/c/work/child"),
     ] {
         let mut configured = desired();
