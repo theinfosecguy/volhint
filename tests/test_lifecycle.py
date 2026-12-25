@@ -245,6 +245,18 @@ class WorkflowOracleUnitTests(unittest.TestCase):
         after['services'][0]['containers'][0]['image'] = 'sha256:new-drift'
         self.assertEqual(runner.expected_baseline_summary(before, after)['new_warnings'], 1)
 
+    def test_unit_resolved_drift_keeps_other_reviews_but_not_the_drift_warning(self):
+        clean = workflow_report()
+        drifted = json.loads(json.dumps(clean))
+        drifted['services'][0]['containers'][0]['mounts'][0]['read_only'] = True
+        reviewed = {'existing_warnings': 2, 'new_warnings': 0, 'stale_warnings': 0}
+        reopened = {'existing_warnings': 1, 'new_warnings': 1, 'stale_warnings': 1}
+        self.assertEqual(runner.expected_baseline_summary(drifted, clean), reviewed)
+        self.assertEqual(runner.expected_baseline_summary(clean, drifted), reopened)
+        for report in (clean, drifted):
+            report['findings'][0]['code'] = 'VH005'
+        self.assertEqual(runner.expected_baseline_summary(drifted, clean), reopened)
+
     def test_unit_targetless_warnings_reopen_when_inheritance_changes(self):
         before = workflow_report()
         before['findings'][0].update(code='VH005', target=None)

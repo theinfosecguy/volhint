@@ -698,6 +698,16 @@ impl<'a> ContextIndex<'a> {
     }
 
     fn matches(&self, other: &Self, code: &str, target: &str) -> bool {
+        // Drift that has returned to the declared mount adds no evidence to the other
+        // warnings there. VH005 reports the drift itself, where a missing mount also
+        // leaves no observed entry, so it stays exact.
+        let observed = |path: &str| {
+            let (before, after) = (self.observed.get(path), other.observed.get(path));
+            before == after
+                || code != "VH005"
+                    && after
+                        .is_none_or(|after| before.is_some_and(|before| after.is_subset(before)))
+        };
         // shortcut: inherited references stay service-scoped until reports track declaration ownership.
         self.context.volumes_from == other.context.volumes_from
             && self.context.image == other.context.image
@@ -713,12 +723,10 @@ impl<'a> ContextIndex<'a> {
                     .binary_search_by(|path| path.as_str().cmp(target))
                     .is_ok()
             && covering(&self.configured, target) == covering(&other.configured, target)
-            && self.observed.get(target) == other.observed.get(target)
+            && observed(target)
             && (!matches!(code, "VH001" | "VH002")
-                || covering(&self.configured, target).is_none_or(|parent| {
-                    self.observed.get(parent.target.as_str())
-                        == other.observed.get(parent.target.as_str())
-                }))
+                || covering(&self.configured, target)
+                    .is_none_or(|parent| observed(parent.target.as_str())))
     }
 }
 

@@ -3,6 +3,7 @@
 ## 0.2.0 — Unreleased
 
 - Add saved report validation, storage comparisons, and reviewed warning baselines.
+- Keep other reviewed warnings at a mount when its reviewed drift is resolved.
 - Explain findings with hints at the affected mount.
 - Recognize file-backed Compose secrets/configs, local build-only images, and one-off tasks.
 - Record inline config and environment secret copy intent without retaining their values.

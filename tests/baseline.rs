@@ -1086,3 +1086,173 @@ fn legacy_warning_codes_match_current_reports_and_normalize_on_output() {
             .is_err()
     );
 }
+
+#[test]
+fn resolved_drift_keeps_other_reviews_at_the_target_and_beneath_its_parent() {
+    let compose: Compose = serde_json::from_value(json!({"name":"fixture", "services":{"db":{
+        "image":"audit-fixture:1", "volumes":[
+            {"type":"bind", "source":"/host/data", "target":"/data"},
+            {"type":"volume", "target":"/cache"}
+        ]
+    }}}))
+    .unwrap();
+    let images: Vec<Image> = serde_json::from_str(include_str!("fixtures/images.json")).unwrap();
+    // Each replica is (parent source, parent RW, cache RW, cache present).
+    let run = |replicas: &[(&str, bool, bool, bool)]| {
+        let containers: Vec<Value> = replicas
+            .iter()
+            .enumerate()
+            .map(|(index, (parent, parent_rw, cache_rw, cache))| {
+                let mut mounts = json!([
+                    {"Type":"bind", "Source":parent, "Destination":"/data", "RW":parent_rw},
+                    {"Type":"volume", "Name":format!("child-{index}"), "Destination":"/data/db", "RW":true}
+                ]);
+                let mut declared = json!([{"Type":"bind", "Source":parent, "Target":"/data"}]);
+                if *cache {
+                    mounts.as_array_mut().unwrap().push(json!({"Type":"volume",
+                        "Name":format!("cache-{index}"), "Destination":"/cache", "RW":cache_rw}));
+                    declared
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"Type":"volume", "Target":"/cache"}));
+                }
+                json!({"Id":format!("container-{index}"), "Name":format!("/fixture-db-{}", index + 1),
+                    "Image":"sha256:fixture",
+                    "Config":{"Volumes":{"/data/db":{}}, "Labels":{
+                        "com.docker.compose.service":"db", "com.docker.compose.project":"fixture"}},
+                    "HostConfig":{"Mounts":declared}, "Mounts":mounts})
+            })
+            .collect();
+        let containers: Vec<Container> = serde_json::from_value(json!(containers)).unwrap();
+        audit(&compose, &images, Some(&containers))
+    };
+    let clean = ("/host/data", true, true, true);
+    let statuses = |before: &[(&str, bool, bool, bool)], after: &[(&str, bool, bool, bool)]| {
+        let before = run(before);
+        assert!(before.complete);
+        let after = run(after);
+        let summary = Baseline::from_report(&before)
+            .unwrap()
+            .apply(&after)
+            .unwrap();
+        let mut statuses: Vec<_> = after
+            .findings
+            .iter()
+            .enumerate()
+            .filter(|(_, finding)| finding.level == "warning")
+            .map(|(index, finding)| {
+                (
+                    finding.code.clone(),
+                    finding.target.clone().unwrap(),
+                    summary.is_reviewed(index),
+                )
+            })
+            .collect();
+        statuses.sort();
+        (statuses, summary.exit_code(&after))
+    };
+    let reviewed = |code: &str, target: &str| (code.to_owned(), target.to_owned(), true);
+    let new = |code: &str, target: &str| (code.to_owned(), target.to_owned(), false);
+    let settled = (
+        vec![reviewed("VH002", "/data/db"), reviewed("VH003", "/cache")],
+        0,
+    );
+
+    // A reviewed drift that returns to the declared mount leaves the other reviews in place.
+    assert_eq!(
+        statuses(&[("/host/data", true, false, true)], &[clean]),
+        settled
+    );
+    assert_eq!(
+        statuses(&[("/wrong/a", true, true, true)], &[clean]),
+        settled
+    );
+    assert_eq!(
+        statuses(&[("/host/data", false, true, true)], &[clean]),
+        settled
+    );
+    assert_eq!(
+        statuses(
+            &[
+                ("/wrong/a", true, false, true),
+                ("/wrong/b", false, true, true)
+            ],
+            &[clean, clean]
+        ),
+        settled
+    );
+
+    // Drift that appears or changes still reopens the warnings it affects.
+    assert_eq!(
+        statuses(&[clean], &[("/wrong/a", true, true, true)]),
+        (
+            vec![
+                new("VH002", "/data/db"),
+                reviewed("VH003", "/cache"),
+                new("VH005", "/data")
+            ],
+            1
+        )
+    );
+    assert_eq!(
+        statuses(
+            &[("/wrong/a", true, true, true)],
+            &[("/wrong/b", true, true, true)]
+        ),
+        (
+            vec![
+                new("VH002", "/data/db"),
+                reviewed("VH003", "/cache"),
+                new("VH005", "/data")
+            ],
+            1
+        )
+    );
+    assert_eq!(
+        statuses(
+            &[("/host/data", true, false, true)],
+            &[("/host/data", false, true, true)]
+        ),
+        (
+            vec![
+                new("VH002", "/data/db"),
+                reviewed("VH003", "/cache"),
+                new("VH005", "/data")
+            ],
+            1
+        )
+    );
+
+    // The drift warning itself stays exact: a mount that disappears is not a resolved drift.
+    assert_eq!(
+        statuses(
+            &[("/host/data", true, false, true)],
+            &[("/host/data", true, true, false)]
+        ),
+        (
+            vec![
+                reviewed("VH002", "/data/db"),
+                reviewed("VH003", "/cache"),
+                new("VH005", "/cache")
+            ],
+            1
+        )
+    );
+    assert_eq!(
+        statuses(
+            &[
+                ("/wrong/a", true, true, true),
+                ("/wrong/b", true, true, true)
+            ],
+            &[("/wrong/a", true, true, true), clean]
+        ),
+        (
+            vec![
+                reviewed("VH002", "/data/db"),
+                reviewed("VH003", "/cache"),
+                new("VH005", "/data")
+            ],
+            1
+        )
+    );
+}
