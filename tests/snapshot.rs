@@ -261,7 +261,10 @@ fn schema_three_metadata_and_observed_alias_are_validated() {
     value["daemon_id"] = json!("fixture-daemon");
     let report: Report = serde_json::from_value(value.clone()).unwrap();
     report.validate_snapshot().unwrap();
-    assert_eq!(serde_json::to_value(report).unwrap(), canonical(value.clone()));
+    assert_eq!(
+        serde_json::to_value(report).unwrap(),
+        canonical(value.clone())
+    );
     for (field, replacement) in [
         ("tool_version", Value::Null),
         ("tool_version", json!("")),

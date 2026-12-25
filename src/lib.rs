@@ -605,29 +605,13 @@ fn diagnostic_identity(value: &str) -> String {
     )
 }
 
-pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container]>) -> Report {
-    let mut report = Report {
-        schema_version: 3,
-        tool_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-        project_name: compose.name.clone().filter(|name| !name.is_empty()),
-        daemon_id: None,
-        complete: true,
-        actual_mounts_requested: containers.is_some(),
-        services: Vec::new(),
-        findings: Vec::new(),
-        used_bytes: 0,
-        limited: false,
-    };
-    if compose.services.is_empty() {
-        report.finding(
-            "CSA006",
-            "unknown",
-            None,
-            None,
-            None,
-            "No services to inspect.",
-        );
-    }
+type ImageIndexes<'a> = (
+    BTreeMap<&'a str, usize>,
+    BTreeMap<&'a str, usize>,
+    BTreeMap<String, usize>,
+);
+
+fn image_indexes(images: &[Image]) -> ImageIndexes<'_> {
     let mut image_ids = BTreeMap::new();
     let mut image_hex_ids = BTreeMap::new();
     let mut image_names = BTreeMap::new();
@@ -648,6 +632,14 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
             image_names.entry(image_key(tag)).or_insert(index);
         }
     }
+    (image_ids, image_hex_ids, image_names)
+}
+
+fn associate_containers<'a>(
+    compose: &Compose,
+    containers: Option<&'a [Container]>,
+    report: &Report,
+) -> (BTreeMap<&'a str, Vec<&'a Container>>, Vec<&'a Container>) {
     let mut by_service: BTreeMap<&str, Vec<&Container>> = BTreeMap::new();
     let mut unassociated = Vec::new();
     for container in containers.unwrap_or_default() {
@@ -674,150 +666,187 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
             by_service.entry(service).or_default().push(container);
         }
     }
+    (by_service, unassociated)
+}
+
+fn configured_mounts(
+    compose: &Compose,
+    name: &str,
+    service: &Service,
+    report: &mut Report,
+) -> (Vec<Mount>, BTreeSet<String>, BTreeSet<String>) {
+    let mut mounts: Vec<_> = service
+        .volumes
+        .iter()
+        .cloned()
+        .map(|mut mount| {
+            mount.declaration = None;
+            mount
+        })
+        .collect();
+    mounts.extend(service.tmpfs.iter().map(|target| {
+        Mount {
+            kind: "tmpfs".to_owned(),
+            source: None,
+            target: target.split(':').next().unwrap_or(target).to_owned(),
+            read_only: target
+                .split_once(':')
+                .is_some_and(|(_, options)| tmpfs_read_only(options)),
+            volume: None,
+            resolved_source: None,
+            declaration: None,
+        }
+    }));
+    for (kind, references, definitions, base) in [
+        (
+            "secret",
+            &service.secrets,
+            &compose.secrets,
+            "/run/secrets/",
+        ),
+        ("config", &service.configs, &compose.configs, "/"),
+    ] {
+        for reference in references {
+            let (source, target) = match reference {
+                FileReference::Short(source) => (source, None),
+                FileReference::Long { source, target } => (source, target.as_deref()),
+            };
+            let file = definitions
+                .get(source)
+                .filter(|definition| {
+                    !definition.external
+                        && definition.environment.is_none()
+                        && definition.content.is_none()
+                        && definition.driver.is_none()
+                        && definition.template_driver.is_none()
+                })
+                .and_then(|definition| definition.file.as_deref())
+                .filter(|file| !file.is_empty());
+            let Some(file) = file else {
+                report.finding("CSA006", "unknown", Some(name), None, None,
+                    "A declared secret or config has no supported file source; its deployed mount could not be established.");
+                continue;
+            };
+            // Charge shared file paths before copying them into every service's evidence.
+            if !report.reserve(&(kind, source, target, file)) {
+                break;
+            }
+            let target = target.filter(|target| !target.is_empty()).unwrap_or(source);
+            mounts.push(Mount {
+                kind: "bind".to_owned(),
+                source: Some(file.to_owned()),
+                target: if target.starts_with('/') {
+                    target.to_owned()
+                } else {
+                    format!("{base}{target}")
+                },
+                read_only: true,
+                resolved_source: None,
+                declaration: Some(FileDeclaration {
+                    kind: kind.to_owned(),
+                    source: source.clone(),
+                }),
+                volume: None,
+            });
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut anonymous_warning_targets = BTreeSet::new();
+    mounts.retain_mut(|mount| {
+        if report.limited {
+            return false;
+        }
+        // Compose defaults omitted modes; saved reports retain missing evidence.
+        mount.read_only = Some(mount.read_only.unwrap_or(false));
+        mount.resolved_source = if mount.kind == "volume" {
+            mount.source.as_deref().filter(|source| !source.is_empty())
+                .and_then(|source| volume_name(compose, source))
+        } else {
+            None
+        };
+        if !report.reserve(&mount.resolved_source) {
+            return false;
+        }
+        match normalize_path(&mount.target) {
+            Ok(target) => mount.target = target,
+            Err(reason) => {
+                report.finding("CSA007", "unknown", Some(name), None, Some(&mount.target), reason);
+                return false;
+            }
+        }
+        if !seen.insert(mount.target.clone()) {
+            report.finding("CSA007", "unknown", Some(name), None, Some(&mount.target), "Duplicate mount target.");
+            return false;
+        }
+        if !matches!(mount.kind.as_str(), "bind" | "volume" | "tmpfs") {
+            report.finding("CSA007", "unknown", Some(name), None, Some(&mount.target), "Unsupported mount type; persistence was not assessed.");
+        }
+        if let Some(path) = mount.subpath() {
+            match normalize_subpath(path) {
+                Ok(path) if path.is_empty() => mount.volume = None,
+                Ok(path) if mount.kind == "volume" && mount.source.as_ref().is_some_and(|source| !source.is_empty()) => {
+                    mount.volume = Some(ComposeVolumeOptions { subpath: Some(path) });
+                }
+                Ok(_) => report.finding("CSA007", "unknown", Some(name), None, Some(&mount.target), "Volume subpaths require a named volume source."),
+                Err(reason) => report.finding("CSA007", "unknown", Some(name), None, Some(&mount.target), reason),
+            }
+        } else {
+            mount.volume = None;
+        }
+        if mount.kind == "bind" {
+            match mount.source.as_deref().map(normalize_bind_source) {
+                Some(Ok(source)) => mount.source = Some(source),
+                _ => report.finding("CSA007", "unknown", Some(name), None, Some(&mount.target), "Bind mount source is missing or is not a supported absolute host path."),
+            }
+        } else if mount.kind == "volume" && mount.source.as_ref().is_none_or(|s| s.is_empty()) {
+            report.finding("CSA003", "warning", Some(name), None, Some(&mount.target), "Compose explicitly requests an anonymous volume. A later down/up will not automatically reattach it.");
+            anonymous_warning_targets.insert(mount.target.clone());
+        } else if mount.kind == "tmpfs" {
+            report.finding("CSA100", "info", Some(name), None, Some(&mount.target), "Explicit tmpfs: this storage is intentionally transient.");
+        }
+        if mount.declaration.as_ref().is_some_and(|declaration| !declaration.valid()) {
+            report.finding("CSA007", "unknown", Some(name), None, Some(&mount.target), "Invalid secret or config declaration identity.");
+            mount.declaration = None;
+        }
+        true
+    });
+    let direct_targets = seen;
+    (mounts, direct_targets, anonymous_warning_targets)
+}
+
+pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container]>) -> Report {
+    let mut report = Report {
+        schema_version: 3,
+        tool_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        project_name: compose.name.clone().filter(|name| !name.is_empty()),
+        daemon_id: None,
+        complete: true,
+        actual_mounts_requested: containers.is_some(),
+        services: Vec::new(),
+        findings: Vec::new(),
+        used_bytes: 0,
+        limited: false,
+    };
+    if compose.services.is_empty() {
+        report.finding(
+            "CSA006",
+            "unknown",
+            None,
+            None,
+            None,
+            "No services to inspect.",
+        );
+    }
+    let (image_ids, image_hex_ids, image_names) = image_indexes(images);
+    let (by_service, unassociated) = associate_containers(compose, containers, &report);
     let mut inheritance =
         inheritance::Inheritance::new(compose, containers.unwrap_or_default(), &by_service);
     for (name, service) in &compose.services {
-        if report.limited {
+        if !report.reserve(&(name, &service.image)) {
             break;
         }
-        let mut mounts: Vec<_> = service
-            .volumes
-            .iter()
-            .cloned()
-            .map(|mut mount| {
-                mount.declaration = None;
-                mount
-            })
-            .collect();
-        mounts.extend(service.tmpfs.iter().map(|target| {
-            Mount {
-                kind: "tmpfs".to_owned(),
-                source: None,
-                resolved_source: None,
-                target: target.split(':').next().unwrap_or(target).to_owned(),
-                read_only: Some(
-                    target
-                        .split_once(':')
-                        .is_some_and(|(_, options)| tmpfs_read_only(options)),
-                ),
-                volume: None,
-                declaration: None,
-            }
-        }));
-        for (kind, references, definitions, base) in [
-            (
-                "secret",
-                &service.secrets,
-                &compose.secrets,
-                "/run/secrets/",
-            ),
-            ("config", &service.configs, &compose.configs, "/"),
-        ] {
-            for reference in references {
-                let (source, target) = match reference {
-                    FileReference::Short(source) => (source, None),
-                    FileReference::Long { source, target } => (source, target.as_deref()),
-                };
-                let file = definitions
-                    .get(source)
-                    .filter(|definition| {
-                        !definition.external
-                            && definition.environment.is_none()
-                            && definition.content.is_none()
-                            && definition.driver.is_none()
-                            && definition.template_driver.is_none()
-                    })
-                    .and_then(|definition| definition.file.as_deref())
-                    .filter(|file| !file.is_empty());
-                let Some(file) = file else {
-                    report.finding("CSA006", "unknown", Some(name), None, None,
-                        "A declared secret or config has no supported file source; its deployed mount could not be established.");
-                    continue;
-                };
-                // Charge shared file paths before copying them into every service's evidence.
-                if !report.reserve(&(kind, source, target, file)) {
-                    break;
-                }
-                let target = target.filter(|target| !target.is_empty()).unwrap_or(source);
-                mounts.push(Mount {
-                    kind: "bind".to_owned(),
-                    source: Some(file.to_owned()),
-                    target: if target.starts_with('/') {
-                        target.to_owned()
-                    } else {
-                        format!("{base}{target}")
-                    },
-                    read_only: true,
-                    resolved_source: None,
-                    declaration: Some(FileDeclaration {
-                        kind: kind.to_owned(),
-                        source: source.clone(),
-                    }),
-                    volume: None,
-                });
-            }
-        }
-        let mut seen = BTreeSet::new();
-        let mut anonymous_warning_targets = BTreeSet::new();
-        mounts.retain_mut(|mount| {
-            if report.limited {
-                return false;
-            }
-            // Compose defaults omitted modes; saved reports retain missing evidence.
-            mount.read_only = Some(mount.read_only.unwrap_or(false));
-            mount.resolved_source = if mount.kind == "volume" {
-                mount.source.as_deref().filter(|source| !source.is_empty())
-                    .and_then(|source| volume_name(compose, source))
-            } else {
-                None
-            };
-            if !report.reserve(&mount.resolved_source) {
-                return false;
-            }
-            match normalize_path(&mount.target) {
-                Ok(target) => mount.target = target,
-                Err(reason) => {
-                    report.finding("CSA007", "unknown", Some(name), None, Some(&mount.target), reason);
-                    return false;
-                }
-            }
-            if !seen.insert(mount.target.clone()) {
-                report.finding("CSA007", "unknown", Some(name), None, Some(&mount.target), "Duplicate mount target.");
-                return false;
-            }
-            if !matches!(mount.kind.as_str(), "bind" | "volume" | "tmpfs") {
-                report.finding("CSA007", "unknown", Some(name), None, Some(&mount.target), "Unsupported mount type; persistence was not assessed.");
-            }
-            if let Some(path) = mount.subpath() {
-                match normalize_subpath(path) {
-                    Ok(path) if path.is_empty() => mount.volume = None,
-                    Ok(path) if mount.kind == "volume" && mount.source.as_ref().is_some_and(|source| !source.is_empty()) => {
-                        mount.volume = Some(ComposeVolumeOptions { subpath: Some(path) });
-                    }
-                    Ok(_) => report.finding("CSA007", "unknown", Some(name), None, Some(&mount.target), "Volume subpaths require a named volume source."),
-                    Err(reason) => report.finding("CSA007", "unknown", Some(name), None, Some(&mount.target), reason),
-                }
-            } else {
-                mount.volume = None;
-            }
-            if mount.kind == "bind" {
-                match mount.source.as_deref().map(normalize_bind_source) {
-                    Some(Ok(source)) => mount.source = Some(source),
-                    _ => report.finding("CSA007", "unknown", Some(name), None, Some(&mount.target), "Bind mount source is missing or is not a supported absolute host path."),
-                }
-            } else if mount.kind == "volume" && mount.source.as_ref().is_none_or(|s| s.is_empty()) {
-                report.finding("CSA003", "warning", Some(name), None, Some(&mount.target), "Compose explicitly requests an anonymous volume. A later down/up will not automatically reattach it.");
-                anonymous_warning_targets.insert(mount.target.clone());
-            } else if mount.kind == "tmpfs" {
-                report.finding("CSA100", "info", Some(name), None, Some(&mount.target), "Explicit tmpfs: this storage is intentionally transient.");
-            }
-            if mount.declaration.as_ref().is_some_and(|declaration| !declaration.valid()) {
-                report.finding("CSA007", "unknown", Some(name), None, Some(&mount.target), "Invalid secret or config declaration identity.");
-                mount.declaration = None;
-            }
-            true
-        });
-        let direct_targets = seen;
+        let (mut mounts, direct_targets, mut anonymous_warning_targets) =
+            configured_mounts(compose, name, service, &mut report);
         let (volumes_from, expected_links, inherited, inheritance_unknown) =
             match inheritance.desired(service.volumes_from.as_ref(), &mut report) {
                 Ok(desired) => (desired.references, desired.links, desired.mounts, false),
@@ -913,8 +942,6 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
         };
         // Charge shared image declarations before expanding them for every service.
         if !report.reserve(&(
-            name,
-            &service.image,
             image.and_then(|image| image.id.as_deref()),
             &image_volumes,
             &mounts,
@@ -995,7 +1022,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
             } else {
                 container.name.as_str()
             };
-            if report.limited {
+            if !report.reserve(&(&container.id, &container.name, &container.image)) {
                 break;
             }
             let mut subpaths = actual_subpaths(container);
@@ -1245,7 +1272,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                         "named_volume"
                     }
                     "volume" => origins
-                        .get(&actual.destination)
+                        .get(&target)
                         .copied()
                         .unwrap_or("volume_origin_unknown"),
                     _ => "unsupported",
@@ -1351,15 +1378,15 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                     report.finding("CSA005", "warning", Some(name), Some(container_name), Some(&configured.target), "Observed mount type, source, subpath, or read-only mode differs from Compose. Equivalent symlink or daemon paths require manual verification.");
                 }
             }
+            if !report.reserve(&observed) {
+                break;
+            }
             let container_report = ContainerReport {
                 id: container.id.clone(),
                 name: container.name.clone(),
                 image: container.image.clone(),
                 mounts: observed,
             };
-            if !report.reserve(&container_report) {
-                break;
-            }
             container_reports.push(container_report);
         }
         report.services.push(ServiceReport {
