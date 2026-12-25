@@ -1,5 +1,5 @@
-use compose_storage_audit::{Compose, Container, Image, Report, audit};
 use serde_json::{Value, json};
+use volhint::{Compose, Container, Image, Report, audit};
 
 fn inspect(compose: Value, containers: Option<Value>) -> Report {
     let compose: Compose = serde_json::from_value(compose).unwrap();

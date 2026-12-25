@@ -321,7 +321,7 @@ class Experiment:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--audit', type=Path,
-                        default=ROOT / 'target/release/compose-storage-audit')
+                        default=ROOT / 'target/release/volhint')
     parser.add_argument('--artifacts', type=Path, default=ROOT / 'artifacts/integration')
     parser.add_argument('--base-image', default='python:3.12-slim',
                         help='Already-local Python image; the test never pulls it.')

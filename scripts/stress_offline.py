@@ -176,7 +176,7 @@ def run_case(binary, name, service_count, mounts_per_service):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    executable = "compose-storage-audit.exe" if os.name == "nt" else "compose-storage-audit"
+    executable = "volhint.exe" if os.name == "nt" else "volhint"
     parser.add_argument("--audit", type=Path, default=ROOT / "target/release" / executable)
     parser.add_argument("--services", type=positive_count, default=10_000)
     parser.add_argument("--mounts", type=positive_count, default=10_000)

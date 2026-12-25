@@ -31,7 +31,7 @@ impl Drop for Temp {
 }
 
 fn command() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_compose-storage-audit"))
+    Command::new(env!("CARGO_BIN_EXE_volhint"))
 }
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

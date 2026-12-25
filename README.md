@@ -1,4 +1,4 @@
-# compose-storage-audit
+# Volhint
 
 A read-only Rust utility for a specific Docker mistake: an image's
 `VOLUME` declaration creates storage that the Compose file did not explicitly
@@ -14,7 +14,7 @@ Requires Rust 1.88 or newer. From the project directory:
 
 ```sh
 cargo install --path . --locked
-compose-storage-audit --help
+volhint --help
 ```
 
 Cargo installs the binary in its configured bin directory, usually
@@ -25,7 +25,7 @@ requires Docker with the Compose plugin.
 
 ```sh
 cargo build --release --locked
-./target/release/compose-storage-audit --live -f compose.yaml --json
+./target/release/volhint --live -f compose.yaml --json
 ```
 
 Live mode accepts repeated `-f` files and respects Docker's normal connection
@@ -50,7 +50,7 @@ docker compose -f compose.yaml config --format json > resolved.json
 docker image inspect my-image:tag > images.json
 docker container inspect my-container > containers.json
 
-./target/release/compose-storage-audit \
+./target/release/volhint \
   --compose resolved.json --images images.json --containers containers.json --json
 ```
 

@@ -1,7 +1,6 @@
 mod docker;
 mod input;
 
-use compose_storage_audit::{Compose, Container, Image, Report, audit};
 use serde::de::DeserializeOwned;
 use std::env;
 use std::fs::File;
@@ -9,22 +8,28 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
+use volhint::{Compose, Container, Image, Report, audit};
 
-const HELP: &str = "compose-storage-audit 0.1.0
+const HELP: &str = concat!(
+    env!("CARGO_PKG_NAME"),
+    " ",
+    env!("CARGO_PKG_VERSION"),
+    "
 
 Read-only checks of image-declared volumes, resolved Compose mounts and optional deployed mounts.
 
 Offline:
-  compose-storage-audit --compose resolved.json --images images.json [--containers containers.json] [--json]
+  volhint --compose resolved.json --images images.json [--containers containers.json] [--json]
 Live (local images only, never pulls or starts containers):
-  compose-storage-audit --live -f compose.yaml [-f override.yaml] [--timeout SECONDS] [--json]
+  volhint --live -f compose.yaml [-f override.yaml] [--timeout SECONDS] [--json]
 
 Inputs are standard Docker JSON: compose config --format json, image inspect, container inspect.
 Exit 0: no warning observed in supported checks; 1: warning(s); 2: incomplete evidence or an error.
 This does not establish application persistence, backup coverage or upgrade safety.
 Live collection defaults to a 30-second total deadline (1..3600 seconds).
 Each JSON file and Docker output is limited to 64 MiB. Inputs must be regular files.
-";
+"
+);
 
 #[derive(Default)]
 struct Args {
@@ -227,7 +232,7 @@ fn live(args: &Args) -> Result<Report, String> {
 }
 
 fn display(report: &Report) -> String {
-    let mut out = String::from("Compose storage audit\n");
+    let mut out = String::from("Volhint storage audit\n");
     for service in &report.services {
         out.push_str(&format!("\n{}\n", service.service.escape_debug()));
         for mount in &service.configured_mounts {
@@ -331,7 +336,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(code as u8),
         Err(error) => {
-            let _ = writeln!(io::stderr().lock(), "compose-storage-audit: {error}");
+            let _ = writeln!(io::stderr().lock(), "{}: {error}", env!("CARGO_PKG_NAME"));
             ExitCode::from(if docker::interrupted() { 130 } else { 2 })
         }
     }
