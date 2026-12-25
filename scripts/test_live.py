@@ -110,7 +110,8 @@ def expected_baseline_summary(before, after):
                    for f in uncertain):
                 continue
             if target is None:
-                identities = lambda s: (s['image'], s['image_id'], frozenset(c['image'] for c in s['containers']))
+                identities = lambda s: (s['image'], s['image_id'], frozenset(c['image'] for c in s['containers']),
+                                        tuple(s.get('volumes_from', [])))
                 if identities(left[name]) != identities(right[name]):
                     continue
             elif review_context(left[name], code, target) != review_context(right[name], code, target):

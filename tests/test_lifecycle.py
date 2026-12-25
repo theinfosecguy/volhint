@@ -245,6 +245,32 @@ class WorkflowOracleUnitTests(unittest.TestCase):
         after['services'][0]['containers'][0]['image'] = 'sha256:new-drift'
         self.assertEqual(runner.expected_baseline_summary(before, after)['new_warnings'], 1)
 
+    def test_unit_targetless_warnings_reopen_when_inheritance_changes(self):
+        before = workflow_report()
+        before['findings'][0].update(code='VH005', target=None)
+        before['services'][0]['volumes_from'] = ['source:rw']
+        for references, new in [(['source:rw'], 0), (['other:rw'], 1), (['source:ro'], 1)]:
+            with self.subTest(references=references):
+                after = json.loads(json.dumps(before))
+                after['services'][0]['volumes_from'] = references
+                self.assertEqual(runner.expected_baseline_summary(before, after), {
+                    'existing_warnings': 2 - new, 'new_warnings': new, 'stale_warnings': new})
+        after = json.loads(json.dumps(before))
+        after['services'][0]['configured_mounts'].append({
+            'type': 'bind', 'source': '/host/logs', 'target': '/logs', 'read_only': False})
+        self.assertEqual(runner.expected_baseline_summary(before, after), {
+            'existing_warnings': 2, 'new_warnings': 0, 'stale_warnings': 0})
+
+    def test_unit_comparison_rejects_inheritance_changes_without_image_ids(self):
+        before = workflow_report()
+        before['services'][0]['image_id'] = None
+        before['services'][0]['volumes_from'] = ['source:rw']
+        after = json.loads(json.dumps(before))
+        self.assertEqual(runner.expected_comparison(before, after)['changes'], [])
+        after['services'][0]['volumes_from'] = ['other:rw']
+        with self.assertRaises(AssertionError):
+            runner.expected_comparison(before, after)
+
 
 def fake_docker(mode, args):
     if args[:2] == ['volume', 'rm']:
