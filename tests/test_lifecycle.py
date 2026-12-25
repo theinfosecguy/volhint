@@ -105,6 +105,57 @@ class WorkflowOracleUnitTests(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 runner.expected_comparison(before, after)
 
+    def test_unit_configured_subpath_and_inheritance_changes_require_review(self):
+        before = workflow_report()
+        before['services'][0]['configured_mounts'][0].update(
+            source='data', resolved_source='fixture_data', volume={'subpath': 'one'})
+        before['services'][0]['containers'][0]['mounts'][0]['subpath'] = 'one'
+        before['services'][0]['volumes_from'] = ['source:ro', 'other:rw']
+        for field in ['configured_subpath', 'volumes_from', 'inheritance_order']:
+            with self.subTest(field=field):
+                after = json.loads(json.dumps(before))
+                service = after['services'][0]
+                if field == 'configured_subpath':
+                    service['configured_mounts'][0]['volume']['subpath'] = 'two'
+                elif field == 'volumes_from':
+                    service['volumes_from'] = ['source:rw', 'other:rw']
+                else:
+                    service['volumes_from'].reverse()
+                self.assertEqual(runner.expected_baseline_summary(before, after), {
+                    'existing_warnings': 1, 'new_warnings': 1, 'stale_warnings': 1})
+                with self.assertRaises(AssertionError):
+                    runner.expected_comparison(before, after)
+
+    def test_unit_known_observed_subpath_changes_create_diff_and_new_warning(self):
+        for previous in ['', 'one']:
+            with self.subTest(previous=previous):
+                before = workflow_report()
+                before['services'][0]['containers'][0]['mounts'][0]['subpath'] = previous
+                after = json.loads(json.dumps(before))
+                after['services'][0]['containers'][0]['mounts'][0]['subpath'] = 'two'
+                self.assertEqual(runner.expected_baseline_summary(before, after), {
+                    'existing_warnings': 1, 'new_warnings': 1, 'stale_warnings': 1})
+                old = {'type': 'volume', 'source': 'anonymous-volume',
+                       'classification': 'anonymous_volume', 'read_only': False}
+                if previous:
+                    old['subpath'] = previous
+                self.assertEqual(runner.expected_comparison(before, after), {
+                    'schema_version': 1, 'complete': True, 'uncertainties': [], 'changes': [{
+                        'kind': 'changed', 'area': 'observed_mount', 'service': 'anonymous',
+                        'container': '/fixture-anonymous-1', 'target': '/data/db',
+                        'before': old, 'after': dict(old, subpath='two'),
+                    }]})
+
+    def test_unit_missing_and_empty_subpaths_preserve_root_context(self):
+        before = workflow_report()
+        after = json.loads(json.dumps(before))
+        after['services'][0]['containers'][0]['mounts'][0]['subpath'] = ''
+        self.assertEqual(runner.expected_baseline_summary(before, after)['existing_warnings'], 2)
+        self.assertEqual(runner.expected_comparison(before, after)['changes'], [])
+        after['services'][0]['containers'][0]['mounts'][0]['subpath'] = 'one'
+        with self.assertRaisesRegex(AssertionError, 'subpath evidence is missing'):
+            runner.expected_comparison(before, after)
+
     def test_unit_changed_source_or_expected_metadata_requires_review(self):
         before = workflow_report()
         for field, value in [('read_only', True),

@@ -42,15 +42,15 @@ def canonical_report(report):
 def service_storage(service):
     configured = tuple(sorted(
         (m['target'], m['type'], m.get('source') or None, m.get('resolved_source'), m['read_only'],
-         tuple(sorted(m.get('declaration', {}).items())), (m.get('volume') or {}).get('subpath'))
+         tuple(sorted(m.get('declaration', {}).items())), (m.get('volume') or {}).get('subpath') or '')
         for m in service['configured_mounts']))
     observed = tuple(sorted({
         (c['image'], tuple(sorted(
             (m['target'], observed_type(m), m.get('source') or None, m['classification'], m['read_only'],
-             m.get('subpath') or None)
+             m.get('subpath') or '')
             for m in c['mounts']))) for c in service['containers']}))
     return (service['image'], service['image_id'], tuple(sorted(service['image_volumes'])),
-            configured, observed)
+            configured, tuple(service.get('volumes_from', [])), observed)
 
 
 def review_context(service, code, target):
@@ -139,6 +139,12 @@ def expected_comparison(before, after):
             **({'subpath': m['subpath']} if m.get('subpath') else {})}
             for m in container['mounts']}
         old_mounts, new_mounts = mounts(old), mounts(new)
+        old_subpaths = {m['target']: m.get('subpath') for m in old['mounts']}
+        new_subpaths = {m['target']: m.get('subpath') for m in new['mounts']}
+        for target in old_mounts.keys() & new_mounts.keys():
+            if old_mounts[target]['type'] == new_mounts[target]['type'] == 'volume':
+                assert not ((old_subpaths[target] is None or new_subpaths[target] is None)
+                            and (old_subpaths[target] or new_subpaths[target])), 'Observed subpath evidence is missing'
         for target in sorted(old_mounts.keys() | new_mounts.keys()):
             old_mount, new_mount = old_mounts.get(target), new_mounts.get(target)
             if old_mount != new_mount:
@@ -238,6 +244,8 @@ class Experiment:
             raise RuntimeError('Refusing to reuse existing fixture resources')
         (self.work / 'parent').mkdir()
         (self.work / 'exact').mkdir()
+        for filename in ['secret.txt', 'settings.txt']:
+            (self.work / filename).write_text(f'file-sentinel-{self.run_id}')
         (self.work / 'Dockerfile').write_text(
             f'FROM {self.base_image}\nLABEL {LABEL}="{self.run_id}"\nVOLUME ["/data/db"]\n')
         self.image_allowed = True
@@ -268,8 +276,12 @@ class Experiment:
             'volumes': mounts[name], 'labels': {LABEL: self.run_id},
             'environment': {'FAKE_TEST_SECRET': f'stress-sentinel-{self.run_id}'},
         } for name in SERVICES}
+        services['named']['secrets'] = ['token', {'source': 'token', 'target': '/custom/token'}]
+        services['named']['configs'] = ['settings', {'source': 'settings', 'target': '/custom/settings'}]
         write_json(self.work / 'compose.json', {
             'name': self.project, 'services': services,
+            'secrets': {'token': {'file': './secret.txt'}},
+            'configs': {'settings': {'file': './settings.txt'}},
             'volumes': {'stable': {'labels': {LABEL: self.run_id}}},
         })
         self.audit_env = dict(os.environ)
@@ -315,6 +327,7 @@ class Experiment:
             output.write_text(result.stdout)
             (directory / f'{mode}.stderr').write_text(result.stderr)
             assert f'stress-sentinel-{self.run_id}' not in result.stdout + result.stderr
+            assert f'file-sentinel-{self.run_id}' not in result.stdout + result.stderr
             assert result.returncode == expected_statuses[mode], f'{directory.name} {mode}: {result.returncode}'
             value = json.loads(result.stdout)
             if mode == 'audit-baseline':
@@ -354,6 +367,7 @@ class Experiment:
             (directory / f'audit-{mode}.json').write_text(result.stdout)
             (directory / f'audit-{mode}.stderr').write_text(result.stderr)
             assert f'stress-sentinel-{self.run_id}' not in result.stdout + result.stderr
+            assert f'file-sentinel-{self.run_id}' not in result.stdout + result.stderr
             assert result.returncode == 1, f'{stage} {mode}: expected warning status, got {result.returncode}'
             report = json.loads(result.stdout)
             assert report['schema_version'] == 5 and type(report['schema_version']) is int
@@ -368,6 +382,16 @@ class Experiment:
                 ('shadow', 'VH002', 'warning'), ('anonymous', 'VH003', 'warning'),
                 ('tmpfs', 'VH100', 'info'),
             }, f'{stage} {mode}: unexpected/missing finding'
+            named = next(service for service in report['services'] if service['service'] == 'named')
+            declarations = {mount['target']: mount for mount in named['configured_mounts']
+                            if mount.get('declaration')}
+            assert set(declarations) == {'/run/secrets/token', '/custom/token',
+                                         '/settings', '/custom/settings'}
+            observed = {mount['target']: mount for mount in named['containers'][0]['mounts']}
+            assert all(mount['type'] == 'bind' and mount['read_only'] is True
+                       and observed[target]['source'] == mount['source']
+                       and observed[target]['read_only'] is True
+                       for target, mount in declarations.items())
             audits[mode] = report
         offline_evidence = dict(audits['offline'], daemon_id=audits['live']['daemon_id'])
         assert canonical_report(offline_evidence) == canonical_report(audits['live']), f'{stage}: live/offline disagreement beyond mount order'
