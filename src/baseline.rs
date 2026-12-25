@@ -319,6 +319,7 @@ impl Baseline {
                     Some(target) => before.matches(&after, &allowance.code, target),
                     None => {
                         previous.context.image == current.image
+                            && previous.context.volumes_from == current.volumes_from
                             && previous.context.same_image_identities(&current)
                     }
                 };

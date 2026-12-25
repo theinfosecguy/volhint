@@ -688,6 +688,51 @@ fn declaration_changes_are_visible_to_diff_and_warning_baselines() {
 }
 
 #[test]
+fn targetless_drift_reviews_follow_inherited_reference_intent() {
+    let mut configured = desired();
+    let mut actual = containers();
+    for name in ["other", "third"] {
+        configured["services"][name] = configured["services"]["source"].clone();
+        let mut source = actual[0].clone();
+        source["Id"] = json!(format!("{name}-id"));
+        source["Name"] = json!(format!("/fixture-{name}-1"));
+        source["Config"]["Labels"]["com.docker.compose.service"] = json!(name);
+        actual.as_array_mut().unwrap().push(source);
+    }
+    actual[1]["HostConfig"]["VolumesFrom"] = json!(["other-id:rw"]);
+    let original = inspect(configured.clone(), Some(actual.clone()));
+    assert_eq!(original.exit_code(), 1);
+    assert_eq!(original.findings.len(), 1);
+    assert_eq!(original.findings[0].code, "CSA005");
+    assert!(original.findings[0].target.is_none());
+    let baseline = Baseline::from_report(&original).unwrap();
+    assert_eq!(baseline.apply(&original).unwrap().existing_warnings, 1);
+
+    for reference in ["third", "source:ro"] {
+        let mut changed = configured.clone();
+        changed["services"]["app"]["volumes_from"] = json!([reference]);
+        let report = inspect(changed, Some(actual.clone()));
+        let summary = baseline.apply(&report).unwrap();
+        assert_eq!(summary.existing_warnings, 0, "{reference}");
+        assert!(summary.new_warnings > 0, "{reference}");
+        assert_eq!(summary.stale_warnings, 1, "{reference}");
+    }
+
+    configured["services"]["app"]["volumes"] =
+        json!([{"type":"bind","source":"/unrelated","target":"/unrelated"}]);
+    actual[1]["HostConfig"]["Binds"] = json!(["/unrelated:/unrelated:rw"]);
+    actual[1]["Mounts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"Type":"bind","Source":"/unrelated","Destination":"/unrelated","RW":true}));
+    let unrelated = inspect(configured, Some(actual));
+    let summary = baseline.apply(&unrelated).unwrap();
+    assert_eq!(summary.existing_warnings, 1);
+    assert_eq!(summary.new_warnings, 0);
+    assert_eq!(summary.stale_warnings, 0);
+}
+
+#[test]
 fn preflight_derives_recursive_configured_intent_without_deployed_containers() {
     for actual in [None, Some(json!([]))] {
         let report = inspect(desired(), actual);
