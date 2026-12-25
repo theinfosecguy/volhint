@@ -36,15 +36,16 @@ def workflow_report():
 
 
 class WorkflowOracleUnitTests(unittest.TestCase):
-    def test_unit_copied_file_intent_requires_review(self):
-        before = workflow_report()
-        before['services'][0]['copied_files'] = [{
-            'declaration': {'kind': 'config', 'source': 'entry'}, 'target': '/entry'}]
-        after = json.loads(json.dumps(before))
-        after['services'][0]['copied_files'][0]['declaration']['source'] = 'renamed'
-        self.assertEqual(runner.expected_baseline_summary(before, after)['new_warnings'], 1)
-        with self.assertRaises(AssertionError):
-            runner.expected_comparison(before, after)
+    def test_unit_copied_file_intent_only_reopens_related_warning(self):
+        for target, new in [('/entry', 0), ('/data/db', 1)]:
+            before = workflow_report()
+            before['services'][0]['copied_files'] = [{
+                'declaration': {'kind': 'config', 'source': 'entry'}, 'target': target}]
+            after = json.loads(json.dumps(before))
+            after['services'][0]['copied_files'][0]['declaration']['source'] = 'renamed'
+            self.assertEqual(runner.expected_baseline_summary(before, after)['new_warnings'], new)
+            with self.assertRaises(AssertionError):
+                runner.expected_comparison(before, after)
 
     def test_unit_container_identity_changes_do_not_change_storage(self):
         before = workflow_report()
@@ -87,17 +88,22 @@ class WorkflowOracleUnitTests(unittest.TestCase):
         self.assertEqual(runner.expected_comparison(before, after), {
             'schema_version': 1, 'complete': True, 'changes': expected, 'uncertainties': []})
 
-    def test_unit_declared_file_identity_requires_review(self):
-        before = workflow_report()
-        before['services'][0]['configured_mounts'].append({
-            'type': 'bind', 'source': '/host/token', 'target': '/run/secrets/token',
-            'read_only': True, 'declaration': {'kind': 'secret', 'source': 'token'}})
-        after = json.loads(json.dumps(before))
-        after['services'][0]['configured_mounts'][1]['declaration']['source'] = 'renamed'
-        self.assertEqual(runner.expected_baseline_summary(before, after), {
-            'existing_warnings': 1, 'new_warnings': 1, 'stale_warnings': 1})
-        with self.assertRaises(AssertionError):
-            runner.expected_comparison(before, after)
+    def test_unit_declared_file_identity_only_reopens_related_warning(self):
+        for target, new in [('/run/secrets/token', 0), ('/data', 1)]:
+            before = workflow_report()
+            service = before['services'][0]
+            if target == '/data':
+                service['configured_mounts'] = []
+                before['findings'][0]['code'] = 'CSA002'
+            service['configured_mounts'].append({
+                'type': 'bind', 'source': '/host/token', 'target': target,
+                'read_only': True, 'declaration': {'kind': 'secret', 'source': 'token'}})
+            after = json.loads(json.dumps(before))
+            after['services'][0]['configured_mounts'][-1]['declaration']['source'] = 'renamed'
+            self.assertEqual(runner.expected_baseline_summary(before, after), {
+                'existing_warnings': 2 - new, 'new_warnings': new, 'stale_warnings': new})
+            with self.assertRaises(AssertionError):
+                runner.expected_comparison(before, after)
 
     def test_unit_changed_source_or_expected_metadata_requires_review(self):
         before = workflow_report()

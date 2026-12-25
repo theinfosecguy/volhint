@@ -484,9 +484,17 @@ impl ServiceContext {
             .iter()
             .map(|mount| ConfiguredMount {
                 kind: mount.kind.clone(),
-                source: mount.source.clone().filter(|source| !source.is_empty()).map(|source| {
-                    if mount.kind == "bind" { normalize_bind_source(&source).unwrap_or(source) } else { source }
-                }),
+                source: mount
+                    .source
+                    .clone()
+                    .filter(|source| !source.is_empty())
+                    .map(|source| {
+                        if mount.kind == "bind" {
+                            normalize_bind_source(&source).unwrap_or(source)
+                        } else {
+                            source
+                        }
+                    }),
                 resolved_source: mount.resolved_source.clone(),
                 target: mount.target.clone(),
                 read_only: mount.read_only,
