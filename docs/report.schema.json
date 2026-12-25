@@ -337,6 +337,12 @@
         },
         "message": {
           "type": "string"
+        },
+        "baseline_status": {
+          "enum": [
+            "reviewed",
+            "new"
+          ]
         }
       },
       "required": [
@@ -402,6 +408,20 @@
             "properties": {
               "level": {
                 "const": "info"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "baseline_status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "level": {
+                "const": "warning"
               }
             }
           }

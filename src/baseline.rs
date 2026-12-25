@@ -714,7 +714,7 @@ impl<'a> ContextIndex<'a> {
                     .is_ok()
             && covering(&self.configured, target) == covering(&other.configured, target)
             && self.observed.get(target) == other.observed.get(target)
-            && (!matches!(code, "CSA001" | "CSA002")
+            && (!matches!(code, "VH001" | "VH002")
                 || covering(&self.configured, target).is_none_or(|parent| {
                     self.observed.get(parent.target.as_str())
                         == other.observed.get(parent.target.as_str())

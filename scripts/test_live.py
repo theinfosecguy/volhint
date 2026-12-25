@@ -57,7 +57,7 @@ def review_context(service, code, target):
     covers = lambda path: target == path or target.startswith(path.rstrip('/') + '/')
     configured = {m['target']: m for m in service['configured_mounts']}
     parent = max((path for path in configured if covers(path)), key=len, default=None)
-    relevant = {target, parent} if code in ('CSA001', 'CSA002') else {target}
+    relevant = {target, parent} if code in ('VH001', 'VH002') else {target}
     drift = set()
     for container in service['containers']:
         for mount in container['mounts']:

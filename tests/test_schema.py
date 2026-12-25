@@ -47,6 +47,16 @@ class ReportSchemaTests(unittest.TestCase):
         self.report['baseline_summary'] = {'existing_warnings': 1, 'new_warnings': 0, 'stale_warnings': 0}
         self.validator.validate(self.report)
 
+    def test_review_markers_are_optional_and_only_apply_to_warnings(self):
+        for status in ['reviewed', 'new']:
+            self.report['findings'][0]['baseline_status'] = status
+            self.validator.validate(self.report)
+        for status in [None, True, 1, 'ignored']:
+            self.report['findings'][0]['baseline_status'] = status
+            self.assertFalse(self.validator.is_valid(self.report))
+        self.report['findings'][0].update(code='VH006', level='unknown', baseline_status='reviewed')
+        self.assertFalse(self.validator.is_valid(self.report))
+
     def test_old_output_aliases_and_wrong_field_types_are_not_current_schema(self):
         mutations = [
             lambda r: r.update(schema_version=1),
@@ -307,6 +317,17 @@ class OtherOutputSchemaTests(unittest.TestCase):
             self.validators['baseline'].validate(baseline)
             self.assertEqual(baseline['services'][0]['context']['copied_files'],
                              before['services'][0]['copied_files'])
+            baseline_path = directory / 'reviewed.json'
+            baseline_path.write_text(json.dumps(baseline))
+            output = subprocess.run([os.environ['VOLHINT_BINARY'], '--compose', str(source), '--images',
+                                     str(ROOT / 'tests/fixtures/images.json'), '--containers',
+                                     str(ROOT / 'tests/fixtures/shadowed-containers.json'),
+                                     '--baseline', str(baseline_path), '--json'], capture_output=True, timeout=30)
+            self.assertEqual(output.returncode, 0, output.stderr)
+            reviewed = json.loads(output.stdout)
+            self.validators['report'].validate(reviewed)
+            self.assertTrue(all(finding.get('baseline_status') == 'reviewed'
+                                for finding in reviewed['findings'] if finding['level'] == 'warning'))
             after = copy.deepcopy(before)
             after['services'][0]['copied_files'][0]['declaration']['source'] = 'renamed'
             after_path.write_text(json.dumps(after))

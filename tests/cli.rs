@@ -2659,7 +2659,7 @@ fn baseline_json_preserves_reviewed_warnings_when_unrelated_evidence_changes() {
             &mut baseline_cli_audit(&directory, &changed, &images, None, Some(&baseline)),
             0,
         );
-        assert_eq!(baseline_warning_statuses(&report), [("CSA002", "reviewed")]);
+        assert_eq!(baseline_warning_statuses(&report), [("VH002", "reviewed")]);
         assert_eq!(
             report["baseline_summary"],
             json!({"existing_warnings":1,"new_warnings":0,"stale_warnings":0})
@@ -2675,7 +2675,7 @@ fn baseline_json_preserves_reviewed_warnings_when_unrelated_evidence_changes() {
             &mut baseline_cli_audit(&directory, &changed, &images, None, Some(&baseline)),
             1,
         );
-        assert_eq!(baseline_warning_statuses(&report), [("CSA002", "new")]);
+        assert_eq!(baseline_warning_statuses(&report), [("VH002", "new")]);
         assert_eq!(
             report["baseline_summary"],
             json!({"existing_warnings":0,"new_warnings":1,"stale_warnings":1})
@@ -2692,14 +2692,14 @@ fn baseline_json_preserves_reviewed_warnings_when_unrelated_evidence_changes() {
         report["baseline_summary"],
         json!({"existing_warnings":1,"new_warnings":1,"stale_warnings":0})
     );
-    assert!(baseline_warning_statuses(&report).contains(&("CSA002", "reviewed")));
-    assert!(baseline_warning_statuses(&report).contains(&("CSA001", "new")));
+    assert!(baseline_warning_statuses(&report).contains(&("VH002", "reviewed")));
+    assert!(baseline_warning_statuses(&report).contains(&("VH001", "new")));
     assert!(
         report["findings"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|finding| finding["code"] == "CSA004" && finding["service"] == "aux")
+            .any(|finding| finding["code"] == "VH004" && finding["service"] == "aux")
     );
 }
 
@@ -2755,16 +2755,16 @@ fn baseline_json_caps_identical_warning_occurrences_and_ignores_saved_statuses()
     assert_eq!(
         baseline_warning_statuses(&report),
         [
-            ("CSA003", "reviewed"),
-            ("CSA005", "reviewed"),
-            ("CSA005", "new")
+            ("VH003", "reviewed"),
+            ("VH005", "reviewed"),
+            ("VH005", "new")
         ]
     );
     let duplicate: Vec<_> = report["findings"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|finding| finding["code"] == "CSA005")
+        .filter(|finding| finding["code"] == "VH005")
         .collect();
     assert_eq!(duplicate.len(), 2);
     let mut reviewed = (*duplicate[0]).clone();
@@ -2807,7 +2807,7 @@ fn baseline_json_distinguishes_anonymous_renewal_from_source_and_mode_changes() 
     );
     assert_eq!(
         baseline_warning_statuses(&report),
-        [("CSA003", "reviewed"), ("CSA005", "reviewed")]
+        [("VH003", "reviewed"), ("VH005", "reviewed")]
     );
     assert_eq!(
         report["baseline_summary"],
@@ -2835,9 +2835,9 @@ fn baseline_json_distinguishes_anonymous_renewal_from_source_and_mode_changes() 
             1,
         );
         let expected = if change == "explicit-source" {
-            vec![("CSA005", "new")]
+            vec![("VH005", "new")]
         } else {
-            vec![("CSA003", "new"), ("CSA005", "new")]
+            vec![("VH003", "new"), ("VH005", "new")]
         };
         assert_eq!(baseline_warning_statuses(&report), expected, "{change}");
         assert_eq!(
@@ -2865,7 +2865,7 @@ fn baseline_json_distinguishes_anonymous_renewal_from_source_and_mode_changes() 
             .as_array()
             .unwrap()
             .iter()
-            .any(|finding| finding["code"] == "CSA006"
+            .any(|finding| finding["code"] == "VH006"
                 && finding["target"] == "/run/secrets/config"
                 && finding["level"] == "unknown")
     );
@@ -2888,13 +2888,13 @@ fn baseline_json_scopes_new_reviews_to_the_project_and_accepts_legacy_reviews() 
         &mut baseline_cli_audit(&directory, &compose, &images, None, Some(&baseline)),
         0,
     );
-    assert_eq!(baseline_warning_statuses(&same), [("CSA002", "reviewed")]);
+    assert_eq!(baseline_warning_statuses(&same), [("VH002", "reviewed")]);
     compose["name"] = json!("project-b");
     let changed = baseline_cli_result(
         &mut baseline_cli_audit(&directory, &compose, &images, None, Some(&baseline)),
         1,
     );
-    assert_eq!(baseline_warning_statuses(&changed), [("CSA002", "new")]);
+    assert_eq!(baseline_warning_statuses(&changed), [("VH002", "new")]);
     assert_eq!(
         changed["baseline_summary"],
         json!({"existing_warnings":0,"new_warnings":1,"stale_warnings":1})
@@ -2905,7 +2905,7 @@ fn baseline_json_scopes_new_reviews_to_the_project_and_accepts_legacy_reviews() 
         &mut baseline_cli_audit(&directory, &compose, &images, None, Some(&baseline)),
         0,
     );
-    assert_eq!(baseline_warning_statuses(&legacy), [("CSA002", "reviewed")]);
+    assert_eq!(baseline_warning_statuses(&legacy), [("VH002", "reviewed")]);
 }
 
 fn baseline_partial_mount_inputs() -> (Value, Value, Value) {
@@ -2961,7 +2961,7 @@ fn baseline_json_partial_mount_evidence_keeps_disjoint_reviews_and_incomplete_ex
             .as_array()
             .unwrap()
             .iter()
-            .find(|finding| finding["code"] == "CSA002")
+            .find(|finding| finding["code"] == "VH002")
             .unwrap();
         assert_eq!(warning["target"], "/data/db");
         assert_eq!(
@@ -3168,8 +3168,8 @@ fn baseline_incomplete_distinct_exit_keeps_per_warning_markers() {
         json!({"existing_warnings":1,"new_warnings":1,"stale_warnings":0})
     );
     let statuses = baseline_warning_statuses(&report);
-    assert!(statuses.contains(&("CSA002", "reviewed")));
-    assert!(statuses.contains(&("CSA001", "new")));
+    assert!(statuses.contains(&("VH002", "reviewed")));
+    assert!(statuses.contains(&("VH001", "new")));
 }
 
 #[test]
@@ -3203,7 +3203,7 @@ fn baseline_json_partial_mount_distinct_exit_keeps_scoped_markers() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|finding| finding["code"] == "CSA002")
+            .find(|finding| finding["code"] == "VH002")
             .unwrap();
         assert_eq!(
             warning["baseline_status"],
@@ -3851,6 +3851,10 @@ fn sarif_baselines_keep_reviewed_and_new_warnings_visible() {
         run["properties"]["baseline_summary"]["existing_warnings"],
         1
     );
+    assert_eq!(
+        run["results"][0]["properties"]["baseline_status"],
+        "reviewed"
+    );
     assert_eq!(run["results"][0]["level"], "warning");
     assert_eq!(run["invocations"][0]["exitCode"], 0);
     let mut compose: Value =
@@ -3875,6 +3879,21 @@ fn sarif_baselines_keep_reviewed_and_new_warnings_visible() {
         .unwrap();
     assert_eq!(changed.status.code(), Some(1));
     let log: Value = serde_json::from_slice(&changed.stdout).unwrap();
+    let results = log["runs"][0]["results"].as_array().unwrap();
+    assert!(
+        results
+            .iter()
+            .any(|result| result["properties"]["baseline_status"] == "reviewed")
+    );
+    assert!(
+        results
+            .iter()
+            .any(|result| result["properties"]["baseline_status"] == "new")
+    );
+    assert_eq!(
+        log["runs"][0]["properties"]["baseline_summary"]["existing_warnings"],
+        1
+    );
     assert!(
         log["runs"][0]["properties"]["baseline_summary"]["new_warnings"]
             .as_u64()

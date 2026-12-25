@@ -94,7 +94,7 @@ class WorkflowOracleUnitTests(unittest.TestCase):
             service = before['services'][0]
             if target == '/data':
                 service['configured_mounts'] = []
-                before['findings'][0]['code'] = 'CSA002'
+                before['findings'][0]['code'] = 'VH002'
             service['configured_mounts'].append({
                 'type': 'bind', 'source': '/host/token', 'target': target,
                 'read_only': True, 'declaration': {'kind': 'secret', 'source': 'token'}})
@@ -114,7 +114,7 @@ class WorkflowOracleUnitTests(unittest.TestCase):
                 after['services'][0]['containers'][0]['mounts'][0][field] = value
                 if field == 'target':
                     after['complete'] = False
-                    after['findings'].append({'service': 'anonymous', 'code': 'CSA006',
+                    after['findings'].append({'service': 'anonymous', 'code': 'VH006',
                         'level': 'unknown', 'target': '/data/db', 'message': 'Expected mount absent'})
                 self.assertEqual(runner.expected_baseline_summary(before, after), {
                     'existing_warnings': 1, 'new_warnings': 1, 'stale_warnings': 1})
@@ -167,7 +167,7 @@ class WorkflowOracleUnitTests(unittest.TestCase):
         after['services'][0]['configured_mounts'].append({
             'type': 'bind', 'source': '/host/logs', 'target': '/logs', 'read_only': False})
         after['complete'] = False
-        after['findings'].append({'service': 'aux', 'code': 'CSA004', 'level': 'unknown',
+        after['findings'].append({'service': 'aux', 'code': 'VH004', 'level': 'unknown',
                                   'target': None, 'message': 'Missing auxiliary image'})
         self.assertEqual(runner.expected_baseline_summary(before, after), {
             'existing_warnings': 2, 'new_warnings': 0, 'stale_warnings': 0})

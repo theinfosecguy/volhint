@@ -163,6 +163,8 @@ enum ResultProperties<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         container: &'a Option<String>,
         target: &'a Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        baseline_status: Option<&'a str>,
     },
     Comparison {
         change: &'a Change,
@@ -203,6 +205,7 @@ impl Serialize for Results<'_> {
                             service: &finding.service,
                             container: &finding.container,
                             target: &finding.target,
+                            baseline_status: finding.baseline_status,
                         },
                     })?;
                 }

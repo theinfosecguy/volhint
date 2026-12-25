@@ -633,7 +633,7 @@ fn partial_mount_metadata_reopens_only_related_reviews_and_cannot_be_saved() {
             "classification":"bind", "read_only":false
         }));
     let original: Report = serde_json::from_value(value.clone()).unwrap();
-    assert_eq!(original.findings[0].code, "CSA002");
+    assert_eq!(original.findings[0].code, "VH002");
     assert_eq!(original.findings[0].target.as_deref(), Some("/data/db"));
     let baseline = Baseline::from_report(&original).unwrap();
     let saved = baseline_value(&original);
@@ -727,7 +727,7 @@ fn unrelated_service_and_mount_changes_preserve_established_review() {
         .unwrap()
         .push("/new/layout".into());
     changed.findings.push(Finding {
-        code: "CSA001".into(),
+        code: "VH001".into(),
         level: "warning".into(),
         service: Some("db".into()),
         target: Some("/new/layout".into()),
@@ -767,7 +767,7 @@ fn reviewed_named_mismatch_ignores_only_proved_anonymous_engine_names() {
             .iter()
             .map(|f| f.code.as_str())
             .collect::<Vec<_>>(),
-        ["CSA003", "CSA005"]
+        ["VH003", "VH005"]
     );
     let baseline = Baseline::from_report(&original).unwrap();
     let mut renewed = containers.clone();
@@ -883,7 +883,7 @@ fn child_volume_review_checks_its_nearest_parent_and_child_separately() {
             changed
                 .findings
                 .iter()
-                .position(|f| f.code == "CSA002")
+                .position(|f| f.code == "VH002")
                 .unwrap()
         )
     );
@@ -934,7 +934,7 @@ fn unknown_target_evidence_blocks_only_affected_warning_reviews() {
         let mut changed = original.clone();
         changed.complete = false;
         changed.findings.push(Finding {
-            code: "CSA007".into(),
+            code: "VH007".into(),
             level: "unknown".into(),
             service: service.map(str::to_owned),
             target: target.map(str::to_owned),
@@ -965,7 +965,7 @@ fn unknown_target_evidence_blocks_only_affected_warning_reviews() {
             .unwrap(),
         );
         changed.findings.push(Finding {
-            code: "CSA006".into(),
+            code: "VH006".into(),
             level: "unknown".into(),
             service: Some("db".into()),
             target: Some(target.into()),
