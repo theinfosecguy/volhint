@@ -1042,7 +1042,7 @@ fn run() -> Result<i32, String> {
     let mut stdout = io::stdout().lock();
     if args.sarif {
         let sources = if args.live {
-            args.files.clone()
+            sarif::compose_sources(&args.files)?
         } else {
             vec![args.compose.as_ref().expect("validated arguments").clone()]
         };

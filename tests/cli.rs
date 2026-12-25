@@ -1691,32 +1691,64 @@ case "$1 $2" in
   *) exit 99 ;;
 esac
 "#;
-    let (output, log) = fake_docker(script, |command, compose| {
-        let dir = compose.parent().unwrap();
-        let physical = dir.join("physical/deep");
-        fs::create_dir_all(&physical).unwrap();
-        let logical_parent = dir.join("logical");
-        fs::create_dir(&logical_parent).unwrap();
-        fs::copy(compose, logical_parent.join("compose.yaml")).unwrap();
-        let logical_cwd = logical_parent.join("link");
-        symlink(&physical, &logical_cwd).unwrap();
-        assert!(!physical.parent().unwrap().join("compose.yaml").exists());
-        assert!(logical_parent.join("compose.yaml").is_file());
-        command
-            .current_dir(&logical_cwd)
-            .env("PWD", &logical_cwd)
-            .env("AUDIT_TEST_LOGICAL_CWD", &logical_cwd)
-            .args(["--live", "-f", "../compose.yaml", "--json"])
-            .output()
-            .unwrap()
-    });
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stderr.is_empty());
-    let calls: Vec<_> = log.lines().collect();
-    assert_eq!(calls[0], "compose -f ../compose.yaml config --format json");
-    assert_eq!(calls[3], "compose -f ../compose.yaml ps --all --quiet");
-    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["complete"], true);
+    for mode in ["--json", "--sarif"] {
+        for (valid_pwd, physical_source) in [(true, false), (true, true), (false, true)] {
+            let (output, log) = fake_docker(script, |command, compose| {
+                let dir = compose.parent().unwrap();
+                let physical = dir.join("physical/deep");
+                fs::create_dir_all(&physical).unwrap();
+                let logical_parent = dir.join("logical");
+                fs::create_dir(&logical_parent).unwrap();
+                fs::copy(compose, logical_parent.join("compose.yaml")).unwrap();
+                let logical_cwd = logical_parent.join("link");
+                symlink(&physical, &logical_cwd).unwrap();
+                if physical_source {
+                    fs::copy(compose, physical.parent().unwrap().join("compose.yaml")).unwrap();
+                }
+                let pwd = if valid_pwd {
+                    &logical_cwd
+                } else {
+                    &logical_parent
+                };
+                let docker_pwd = if valid_pwd {
+                    logical_cwd.clone()
+                } else {
+                    physical.canonicalize().unwrap()
+                };
+                assert!(logical_parent.join("compose.yaml").is_file());
+                command
+                    .current_dir(&logical_cwd)
+                    .env("PWD", pwd)
+                    .env("AUDIT_TEST_LOGICAL_CWD", docker_pwd)
+                    .args(["--live", "-f", "../compose.yaml", mode])
+                    .output()
+                    .unwrap()
+            });
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stderr.is_empty());
+            let calls: Vec<_> = log.lines().collect();
+            assert_eq!(calls[0], "compose -f ../compose.yaml config --format json");
+            assert_eq!(calls[3], "compose -f ../compose.yaml ps --all --quiet");
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            if mode == "--sarif" {
+                assert_eq!(report["runs"][0]["properties"]["complete"], true);
+                let location = &report["runs"][0]["results"][0]["locations"][0];
+                let uri = location["physicalLocation"]["artifactLocation"]["uri"]
+                    .as_str()
+                    .unwrap();
+                assert!(
+                    uri.ends_with(if valid_pwd {
+                        "/logical/compose.yaml"
+                    } else {
+                        "/physical/compose.yaml"
+                    }),
+                    "{uri}"
+                );
+            } else {
+                assert_eq!(report["complete"], true);
+            }
+        }
+    }
 }
 
 #[cfg(unix)]

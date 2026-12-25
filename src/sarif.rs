@@ -271,6 +271,49 @@ fn absolute_uri(path: &str, windows: bool) -> String {
     uri
 }
 
+pub(crate) fn compose_sources(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    #[cfg(not(unix))]
+    {
+        Ok(paths.to_vec())
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        use std::path::Component;
+        let current = std::env::current_dir()
+            .map_err(|_| "Could not resolve the SARIF working directory.")?;
+        let identity = std::fs::metadata(&current)
+            .map_err(|_| "Could not resolve the SARIF working directory.")?;
+        let cwd = std::env::var_os("PWD")
+            .map(PathBuf::from)
+            .filter(|path| {
+                path.is_absolute()
+                    && path.metadata().is_ok_and(|metadata| {
+                        metadata.dev() == identity.dev() && metadata.ino() == identity.ino()
+                    })
+            })
+            .unwrap_or(current);
+        Ok(paths
+            .iter()
+            .map(|path| {
+                if path.as_os_str() == "-" {
+                    return path.clone();
+                }
+                // Compose cleans paths against Go's validated logical working directory.
+                let mut source = PathBuf::new();
+                for component in cwd.join(path).components() {
+                    if component == Component::ParentDir {
+                        source.pop();
+                    } else {
+                        source.push(component.as_os_str());
+                    }
+                }
+                source
+            })
+            .collect())
+    }
+}
+
 fn artifact_location(path: &Path) -> Result<ArtifactLocation, String> {
     if path.as_os_str() == "-" {
         return Err("SARIF source association requires file inputs instead of stdin; use --compose FILE, explicit live -f FILE inputs, or saved report files.".to_owned());
