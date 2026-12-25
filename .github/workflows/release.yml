@@ -57,6 +57,7 @@ jobs:
           TARGET: ${{ matrix.target }}
           BINARY: ${{ matrix.binary }}
         run: |
+          "target/$TARGET/release/$BINARY" --version
           python scripts/package.py --binary "target/$TARGET/release/$BINARY" --target "$TARGET" --output dist --tag "$RELEASE_TAG"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

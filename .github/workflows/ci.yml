@@ -10,7 +10,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, macos-15-intel, windows-2025]
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            binary: volhint
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            binary: volhint
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            binary: volhint.exe
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     steps:
@@ -28,6 +37,16 @@ jobs:
         run: cargo fmt --check
       - run: cargo test --locked
       - run: python -B -m unittest discover -s tests -p 'test_*.py'
+      - run: cargo build --release --locked
+      - name: Check the native release archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          BINARY: ${{ matrix.binary }}
+          ARCHIVE_OUTPUT: ${{ runner.temp }}/volhint-archive-check
+        run: |
+          "target/release/$BINARY" --version
+          python scripts/package.py --binary "target/release/$BINARY" --target "$TARGET" --output "$ARCHIVE_OUTPUT"
       - name: Validate JSON and SARIF output schemas
         if: runner.os == 'Linux'
         env:
