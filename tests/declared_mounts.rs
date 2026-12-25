@@ -439,7 +439,7 @@ fn declaration_identity_changes_reopen_drift_at_the_declared_target() {
     );
     assert_eq!(original.exit_code(), 1);
     assert_eq!(original.findings.len(), 1);
-    assert_eq!(original.findings[0].code, "CSA005");
+    assert_eq!(original.findings[0].code, "VH005");
     let baseline = Baseline::from_report(&original).unwrap();
     for declaration in [
         json!({"kind":"config","source":"entry"}),
