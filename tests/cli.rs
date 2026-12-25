@@ -4053,16 +4053,17 @@ fn sarif_invocation_exit_code_matches_distinct_policy_and_preserves_baseline_err
     assert_eq!(run["invocations"][0]["executionSuccessful"], false);
     assert_eq!(
         run["properties"]["baseline_summary"]["existing_warnings"],
-        0
+        1
     );
-    assert_eq!(run["properties"]["baseline_summary"]["new_warnings"], 1);
+    assert_eq!(run["properties"]["baseline_summary"]["new_warnings"], 0);
     assert!(
         run["results"]
             .as_array()
             .unwrap()
             .iter()
             .any(|finding| finding["ruleId"] == "VH002"
-                && finding["properties"]["evidence_level"] == "warning")
+                && finding["properties"]["evidence_level"] == "warning"
+                && finding["properties"]["baseline_status"] == "reviewed")
     );
     assert!(
         run["results"]
