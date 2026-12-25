@@ -196,11 +196,8 @@ fn file_target_aliases_and_duplicate_explicit_volumes_stay_unknown() {
             let report = inspect(desired, None);
             assert_eq!(report.exit_code(), 2, "{kind} {volume}");
             assert!(
-                report
-                    .findings
-                    .iter()
-                    .any(|finding| finding.code == "VH007"
-                        && finding.message == "Duplicate mount target.")
+                report.findings.iter().any(|finding| finding.code == "VH007"
+                    && finding.message == "Duplicate mount target.")
             );
             assert_eq!(report.services[0].configured_mounts.len(), 1);
             assert!(Baseline::from_report(&report).is_err());
