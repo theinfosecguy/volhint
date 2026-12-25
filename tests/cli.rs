@@ -57,7 +57,7 @@ fn offline_cli_json_and_human_reports_warn_without_environment_secrets() {
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["findings"][0]["code"], "CSA002");
     assert_eq!(json["complete"], true);
-    assert_eq!(json["schema_version"], 3);
+    assert_eq!(json["schema_version"], 4);
     assert_eq!(json["tool_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(json["project_name"], "fixture");
     assert!(json["daemon_id"].is_null());
@@ -80,6 +80,53 @@ fn offline_cli_json_and_human_reports_warn_without_environment_secrets() {
 }
 
 #[test]
+fn foreign_container_human_identity_is_bounded_while_json_keeps_the_name() {
+    let dir = Temp::new();
+    let path = dir.0.join("foreign.json");
+    let name = format!("/foreign\n\u{202e}{}private-name-tail", "資料".repeat(4000));
+    let id = format!("foreign\u{1b}{}private-id-tail", "y".repeat(4000));
+    fs::write(&path, serde_json::to_vec(&json!([{
+        "Id":id,"Name":name,"Image":"sha256:fixture",
+        "Config":{"Labels":{"com.docker.compose.project":"other","com.docker.compose.service":"db"}},
+        "HostConfig":{},"Mounts":[]
+    }])).unwrap()).unwrap();
+    for json_output in [false, true] {
+        let mut cmd = command();
+        cmd.arg("--compose")
+            .arg(fixture("shadowed-compose.json"))
+            .arg("--images")
+            .arg(fixture("images.json"))
+            .arg("--containers")
+            .arg(&path);
+        if json_output {
+            cmd.arg("--json");
+        }
+        let output = cmd.output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stderr.is_empty());
+        if json_output {
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert!(
+                report["findings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|finding| finding["container"] == name)
+            );
+        } else {
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(text.len() < 6000, "{}", text.len());
+            assert!(text.contains("could not be associated"));
+            assert!(text.contains(r"/foreign\\n"));
+            assert!(!text.contains("private-name-tail"));
+            assert!(!text.contains("private-id-tail"));
+            assert!(!text.contains('\u{202e}'));
+            assert!(!text.contains('\u{1b}'));
+        }
+    }
+}
+
+#[test]
 fn human_report_names_the_selected_project_and_explains_unmatched_services() {
     let dir = Temp::new();
     let containers = dir.0.join("containers.json");
@@ -97,6 +144,115 @@ fn human_report_names_the_selected_project_and_explains_unmatched_services() {
     assert!(text.contains("Compose project: fixture"));
     assert!(text.contains("no deployed container matched this service"));
     assert!(text.contains("selected project, profiles and Docker context"));
+}
+
+#[test]
+fn replica_findings_escape_names_in_text_and_preserve_raw_json_identity() {
+    let dir = Temp::new();
+    let compose_path = dir.0.join("compose.json");
+    let containers_path = dir.0.join("containers.json");
+    fs::write(
+        &compose_path,
+        serde_json::to_vec(&json!({
+            "name":"fixture", "services":{"db":{"image":"audit-fixture:1", "volumes":[
+                {"type":"volume","source":"db","target":"/data/db"}]}},
+            "volumes":{"db":{"name":"fixture_db"}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let name = "/fixture-db-2\x1b[31m\n\r\t\u{202e}";
+    let replica = |id: &str, name: &str, source: &str| {
+        json!({
+            "Id":id, "Name":name, "Image":"sha256:fixture",
+            "Config":{"Labels":{"com.docker.compose.service":"db", "com.docker.compose.project":"fixture"}},
+            "HostConfig":{"Mounts":[{"Type":"volume","Source":source,"Target":"/data/db"}]},
+            "Mounts":[{"Type":"volume","Name":source,"Destination":"/data/db","RW":true}]
+        })
+    };
+    fs::write(
+        &containers_path,
+        serde_json::to_vec(&json!([
+            replica("replica-1", "/fixture-db-1", "fixture_db"),
+            replica("replica-2", name, "other")
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    for json_output in [false, true] {
+        let mut cmd = command();
+        cmd.arg("--compose")
+            .arg(&compose_path)
+            .arg("--images")
+            .arg(fixture("images.json"))
+            .arg("--containers")
+            .arg(&containers_path);
+        if json_output {
+            cmd.arg("--json");
+        }
+        let output = cmd.output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stderr.is_empty());
+        if json_output {
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["findings"].as_array().unwrap().len(), 1);
+            assert_eq!(report["findings"][0]["container"], name);
+            assert_eq!(report["findings"][0]["target"], "/data/db");
+        } else {
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(text.contains(&format!(
+                "[warning CSA005] db container {} /data/db:",
+                name.escape_debug()
+            )));
+            assert!(!text.contains('\x1b'));
+            assert!(!text.contains('\r'));
+            assert!(!text.contains('\t'));
+            assert!(!text.contains('\u{202e}'));
+        }
+    }
+}
+
+#[test]
+fn empty_deployed_inventory_explains_project_and_profile_selection() {
+    let dir = Temp::new();
+    let containers = dir.0.join("containers.json");
+    fs::write(&containers, b"[]").unwrap();
+    let make_command = || {
+        let mut cmd = command();
+        cmd.arg("--compose")
+            .arg(fixture("shadowed-compose.json"))
+            .arg("--images")
+            .arg(fixture("images.json"));
+        cmd
+    };
+    let output = make_command()
+        .arg("--containers")
+        .arg(&containers)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains(
+        "No deployed containers were reported. Check the Compose project and profile options"
+    ));
+    let output = make_command().output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        !String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("No deployed containers were reported")
+    );
+    let output = make_command()
+        .arg("--containers")
+        .arg(&containers)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["complete"], true);
+    assert_eq!(report["actual_mounts_requested"], true);
+    assert_eq!(report["services"][0]["containers"], json!([]));
 }
 
 #[test]
@@ -160,10 +316,12 @@ fn configured_mount_text_shows_paths_modes_and_absent_sources_safely() {
 }
 
 #[test]
-fn normalized_image_volume_aliases_emit_one_warning_per_target() {
+fn normalized_image_volume_aliases_save_compare_and_baseline() {
     let dir = Temp::new();
     let compose = dir.0.join("compose.json");
     let images = dir.0.join("images.json");
+    let saved = dir.0.join("report.json");
+    let reviewed = dir.0.join("reviewed.json");
     fs::write(&compose, br#"{"services":{"app":{"image":"fixture:1"}}}"#).unwrap();
     for (volumes, targets) in [
         (json!({"/data":{}}), json!(["/data"])),
@@ -202,6 +360,32 @@ fn normalized_image_volume_aliases_emit_one_warning_per_target() {
         assert_eq!(report["complete"], true);
         assert_eq!(report["services"][0]["image_volumes"], targets);
         assert_eq!(report["findings"].as_array().unwrap().len(), warnings);
+        fs::write(&saved, output.stdout).unwrap();
+        let diff = command()
+            .arg("diff")
+            .arg(&saved)
+            .arg(&saved)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(diff.status.code(), Some(0));
+        assert!(diff.stderr.is_empty());
+        let comparison: Value = serde_json::from_slice(&diff.stdout).unwrap();
+        assert_eq!(comparison["complete"], true);
+        assert_eq!(comparison["changes"], json!([]));
+        let baseline = command().arg("baseline").arg(&saved).output().unwrap();
+        assert_eq!(baseline.status.code(), Some(0));
+        assert!(baseline.stderr.is_empty());
+        fs::write(&reviewed, baseline.stdout).unwrap();
+        let accepted = audit().arg("--baseline").arg(&reviewed).output().unwrap();
+        assert_eq!(accepted.status.code(), Some(0));
+        assert!(accepted.stderr.is_empty());
+        let report: Value = serde_json::from_slice(&accepted.stdout).unwrap();
+        assert_eq!(report["findings"].as_array().unwrap().len(), warnings);
+        assert_eq!(
+            report["baseline_summary"],
+            json!({"existing_warnings":warnings, "new_warnings":0, "stale_warnings":0})
+        );
     }
 }
 
@@ -256,6 +440,107 @@ fn comparison_text_describes_values_and_escapes_controls_without_changing_json_v
 }
 
 #[test]
+fn copied_file_human_reports_and_comparisons_describe_intent_without_values() {
+    let dir = Temp::new();
+    let compose = dir.0.join("compose.json");
+    let images = dir.0.join("images.json");
+    let left = dir.0.join("before.json");
+    let right = dir.0.join("after.json");
+    fs::write(
+        &compose,
+        serde_json::to_vec(&json!({"name":"fixture","services":{
+        "app":{"image":"fixture:1","configs":["entry"]}},
+        "configs":{"entry":{"content":"PRIVATE_COPIED_CONTENT"}}}))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &images,
+        br#"[{"Id":"sha256:fixture","RepoTags":["fixture:1"],"Config":{}}]"#,
+    )
+    .unwrap();
+    let output = command()
+        .arg("--compose")
+        .arg(&compose)
+        .arg("--images")
+        .arg(&images)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("copied config entry -> /entry (declaration only"));
+    assert!(text.contains("presence, contents and file mode are not checked"));
+    assert!(!text.contains("PRIVATE_"));
+    let output = command()
+        .arg("--compose")
+        .arg(&compose)
+        .arg("--images")
+        .arg(&images)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    fs::write(&left, &output.stdout).unwrap();
+    let mut report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    report["services"][0]["copied_files"][0]["declaration"]["source"] = json!("renamed");
+    fs::write(&right, serde_json::to_vec(&report).unwrap()).unwrap();
+    let output = command()
+        .arg("diff")
+        .arg(&left)
+        .arg(&right)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("changed copied file: app /entry"));
+    assert!(text.contains("before: copied config entry (declaration only)"));
+    assert!(text.contains("after: copied config renamed (declaration only)"));
+}
+
+#[test]
+fn comparison_text_retains_file_subpath_and_inheritance_evidence() {
+    let dir = Temp::new();
+    let left = dir.0.join("before.json");
+    let right = dir.0.join("after.json");
+    let mut report = json!({
+        "schema_version":1,"complete":true,"actual_mounts_requested":false,"findings":[],
+        "services":[{"service":"app","image":"fixture:1","image_id":"sha256:fixture",
+            "image_volumes":[],"containers":[],"volumes_from":["source:rw"],
+            "configured_mounts":[
+                {"type":"bind","source":"/host/token","target":"/token","read_only":true,
+                    "declaration":{"kind":"secret","source":"token"}},
+                {"type":"volume","source":"data","resolved_source":"engine-data","target":"/data",
+                    "read_only":false,"volume":{"subpath":"one"}}
+            ]}]
+    });
+    fs::write(&left, serde_json::to_vec(&report).unwrap()).unwrap();
+    let service = &mut report["services"][0];
+    service["volumes_from"] = json!(["source:ro"]);
+    service["configured_mounts"][0]["declaration"]["source"] = json!("renamed");
+    service["configured_mounts"][1]["volume"]["subpath"] = json!("two");
+    fs::write(&right, serde_json::to_vec(&report).unwrap()).unwrap();
+    let output = command()
+        .arg("diff")
+        .arg(&left)
+        .arg(&right)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    let text = String::from_utf8(output.stdout).unwrap();
+    for evidence in [
+        "; secret token",
+        "; secret renamed",
+        "; subpath one",
+        "; subpath two",
+        "; volumes from source:rw",
+        "; volumes from source:ro",
+    ] {
+        assert!(text.contains(evidence), "{text}");
+    }
+}
+
+#[test]
 fn malformed_inputs_and_arguments_exit_two_without_echoing_values() {
     let dir = Temp::new();
     let invalid = dir.0.join("invalid.json");
@@ -287,7 +572,14 @@ fn malformed_inputs_and_arguments_exit_two_without_echoing_values() {
 
 #[test]
 fn file_options_require_a_path_before_the_next_option() {
-    for option in ["--compose", "--images", "--containers", "--docker", "-f"] {
+    for option in [
+        "--compose",
+        "--images",
+        "--containers",
+        "--daemon-info",
+        "--docker",
+        "-f",
+    ] {
         for next in [
             Some("--json"),
             Some("--help"),
@@ -306,6 +598,7 @@ fn file_options_require_a_path_before_the_next_option() {
             Some("--compose"),
             Some("--images"),
             Some("--containers"),
+            Some("--daemon-info"),
             Some("-f"),
             None,
         ] {
@@ -434,6 +727,7 @@ fn equals_options_preserve_validation_and_baseline_behavior() {
         "--compose",
         "--images",
         "--containers",
+        "--daemon-info",
         "--baseline",
         "--timeout",
         "--project-name",
@@ -2443,6 +2737,14 @@ fn baseline_json_caps_identical_warning_occurrences_and_ignores_saved_statuses()
     assert_eq!(duplicate.len(), 2);
     let mut reviewed = (*duplicate[0]).clone();
     let mut new = (*duplicate[1]).clone();
+    assert_eq!(
+        reviewed.as_object_mut().unwrap().remove("container"),
+        Some(json!("/project-a-db-1"))
+    );
+    assert_eq!(
+        new.as_object_mut().unwrap().remove("container"),
+        Some(json!("/project-a-db-2"))
+    );
     reviewed.as_object_mut().unwrap().remove("baseline_status");
     new.as_object_mut().unwrap().remove("baseline_status");
     assert_eq!(reviewed, new);
@@ -2876,5 +3178,514 @@ fn baseline_json_partial_mount_distinct_exit_keeps_scoped_markers() {
             if index == 1 { "reviewed" } else { "new" }
         );
         baseline_warning_statuses(&report);
+    }
+}
+
+#[test]
+fn windows_bind_replay_keeps_json_and_text_outputs_private() {
+    let dir = Temp::new();
+    let compose = dir.0.join("compose.json");
+    let containers = dir.0.join("containers.json");
+    let source = r"c:\private-data\db";
+    fs::write(
+        &compose,
+        serde_json::to_vec(&json!({"name":"fixture", "services":{"db":{
+        "image":"audit-fixture:1", "environment":{"PASSWORD":"never-print-this"},
+        "volumes":[{"type":"bind", "source":source, "target":"/data/db"}]}}}))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(&containers, serde_json::to_vec(&json!([{
+        "Id":"container-1", "Name":"/fixture-db-1", "Image":"sha256:fixture",
+        "Config":{"Env":["PASSWORD=never-print-this"], "Labels":{
+            "com.docker.compose.service":"db", "com.docker.compose.project":"fixture"}},
+        "Mounts":[{"Type":"bind", "Source":"C:/private-data/db/", "Destination":"/data/db", "RW":true}]
+    }])).unwrap()).unwrap();
+    for json_output in [false, true] {
+        let mut command = command();
+        command
+            .arg("--compose")
+            .arg(&compose)
+            .arg("--images")
+            .arg(fixture("images.json"))
+            .arg("--containers")
+            .arg(&containers);
+        if json_output {
+            command.arg("--json");
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(!text.contains("never-print-this"));
+        assert!(text.contains("C:/private-data/db"));
+        if json_output {
+            let report: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(report["complete"], true);
+            assert_eq!(
+                report["services"][0]["containers"][0]["mounts"][0]["source"],
+                "C:/private-data/db"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+fn orphan_snapshot() -> Value {
+    json!({"schema_version":2,"tool_version":env!("CARGO_PKG_VERSION"),
+    "project_name":"fixture","daemon_id":"fixture-daemon", "complete":true,
+    "actual_mounts_requested":true,"findings":[],"services":[{
+        "service":"db","image":"fixture:1","image_id":"sha256:fixture","image_volumes":["/data"],
+        "configured_mounts":[],"containers":[{
+            "id":"old-container","name":"/fixture-db-1","image":"sha256:fixture",
+            "mounts":[{"type":"volume","source":"anonymous-captured","target":"/data",
+                "classification":"anonymous_volume","read_only":false}]
+        }]
+    }]})
+}
+
+#[cfg(unix)]
+const ORPHAN_DOCKER: &str = r#"#!/usr/bin/python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+log = pathlib.Path(os.environ['AUDIT_TEST_LOG'])
+previous = log.read_text().splitlines() if log.exists() else []
+with log.open('a') as output:
+    output.write(json.dumps(args) + '\n')
+mode = os.environ.get('AUDIT_TEST_ORPHAN_MODE', 'orphan')
+if args == ['info', '--format', '{{.ID}}']:
+    print('private-daemon-canary' if mode == 'different-daemon' or (mode == 'daemon-switch' and previous) else 'fixture-daemon')
+elif args == ['volume', 'ls', '--quiet', '--filter', 'name=anonymous-captured']:
+    if mode == 'deleted':
+        pass
+    elif mode == 'deleted-list-error':
+        print('private-value-canary')
+        sys.exit(1)
+    elif mode == 'deleted-invalid-list':
+        print('/private-value-canary')
+    elif mode == 'deleted-excessive-list':
+        print('other-volume\n' * 100001)
+    elif mode == 'transient-inspect-error':
+        print('anonymous-captured')
+    else:
+        sys.exit(99)
+elif args == ['volume', 'inspect', '--', 'anonymous-captured']:
+    if mode == 'missing' or mode.startswith('deleted') or mode == 'transient-inspect-error':
+        print('untrusted-partial-output')
+        print('private-value-canary', file=sys.stderr)
+        sys.exit(1)
+    if mode == 'malformed-inspect':
+        print('private-value-canary')
+    elif mode == 'wrong-name':
+        print('[{"Name":"private-value-canary"}]')
+    elif mode == 'extra-volumes':
+        print('[{"Name":"anonymous-captured"},{"Name":"extra-volume"}]')
+    else:
+        print('[{"Name":"anonymous-captured","Options":{"PASSWORD":"private-value-canary"}}]')
+elif args == ['ps', '--all', '--quiet', '--filter', 'volume=anonymous-captured']:
+    if mode in ['stopped-attachment', 'foreign-attachment']:
+        print('aaaaaaaaaaaa')
+    elif mode == 'listing-error':
+        print('private-value-canary')
+        sys.exit(1)
+    elif mode == 'invalid-attachment':
+        print('private-value-canary')
+    elif mode == 'timeout':
+        import time
+        time.sleep(60)
+    elif mode == 'oversized':
+        sys.stdout.write('a' * (64 * 1024 * 1024 + 1))
+else:
+    sys.exit(99)
+"#;
+
+#[cfg(unix)]
+fn run_orphans(value: &Value, mode: &str, json: bool) -> (Output, String) {
+    fake_docker(ORPHAN_DOCKER, |command, compose| {
+        let report = compose.with_extension("report.json");
+        fs::write(&report, serde_json::to_vec(value).unwrap()).unwrap();
+        command
+            .arg("orphans")
+            .arg(report)
+            .env("AUDIT_TEST_ORPHAN_MODE", mode);
+        if mode == "timeout" {
+            command.args(["--timeout", "1"]);
+        }
+        if json {
+            command.arg("--json");
+        }
+        command.output().unwrap()
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn orphan_checks_only_captured_anonymous_names_and_deduplicates_replicas() {
+    let mut saved = orphan_snapshot();
+    let mut replica = saved["services"][0]["containers"][0].clone();
+    replica["id"] = json!("replica");
+    replica["name"] = json!("/fixture-db-2");
+    saved["services"][0]["containers"]
+        .as_array_mut()
+        .unwrap()
+        .push(replica);
+    for (index, classification) in ["named_volume", "explicit_or_reused_volume"]
+        .into_iter()
+        .enumerate()
+    {
+        saved["services"][0]["containers"][0]["mounts"].as_array_mut().unwrap().push(json!({
+            "type":"volume","source":format!("uncaptured-name-{index}"),"target":format!("/other-{index}"),
+            "classification":classification,"read_only":false
+        }));
+    }
+    let (output, log) = run_orphans(&saved, "orphan", true);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report,
+        json!({"schema_version":1,"complete":true,"project_name":"fixture",
+        "daemon_id":"fixture-daemon","candidate_count":1,"orphans":["anonymous-captured"],"uncertainties":[]})
+    );
+    let calls: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        calls,
+        vec![
+            json!(["info", "--format", "{{.ID}}"]),
+            json!(["volume", "inspect", "--", "anonymous-captured"]),
+            json!([
+                "ps",
+                "--all",
+                "--quiet",
+                "--filter",
+                "volume=anonymous-captured"
+            ]),
+            json!(["info", "--format", "{{.ID}}"])
+        ]
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(!text.contains("private-value-canary"));
+    let (output, _) = run_orphans(&saved, "orphan", false);
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains("Unattached captured volume: anonymous-captured")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn orphan_checks_include_stopped_and_other_project_attachments() {
+    for mode in ["stopped-attachment", "foreign-attachment"] {
+        let (output, _) = run_orphans(&orphan_snapshot(), mode, true);
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["complete"], true);
+        assert_eq!(report["candidate_count"], 1);
+        assert_eq!(report["orphans"], json!([]));
+    }
+    let mut saved = orphan_snapshot();
+    saved["services"][0]["containers"] = json!([]);
+    let (output, log) = run_orphans(&saved, "orphan", true);
+    assert_eq!(output.status.code(), Some(0));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["candidate_count"], 0);
+    assert_eq!(report["orphans"], json!([]));
+    assert_eq!(log.lines().count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn orphan_missing_or_failed_evidence_stays_unknown_and_private() {
+    for mode in [
+        "missing",
+        "malformed-inspect",
+        "wrong-name",
+        "extra-volumes",
+        "listing-error",
+        "invalid-attachment",
+        "deleted-list-error",
+        "deleted-invalid-list",
+        "deleted-excessive-list",
+        "transient-inspect-error",
+    ] {
+        let (output, _) = run_orphans(&orphan_snapshot(), mode, true);
+        assert_eq!(output.status.code(), Some(2), "{mode}");
+        assert!(output.stderr.is_empty());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["complete"], false);
+        assert_eq!(report["orphans"], json!([]));
+        assert!(!report["uncertainties"].as_array().unwrap().is_empty());
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("private-value-canary"));
+    }
+    let mut saved = orphan_snapshot();
+    saved["complete"] = json!(false);
+    saved["services"][0]["containers"][0]["mounts"][0]["classification"] =
+        json!("volume_origin_unknown");
+    let (output, log) = run_orphans(&saved, "orphan", true);
+    assert_eq!(output.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["candidate_count"], 0);
+    assert_eq!(report["orphans"], json!([]));
+    assert_eq!(log.lines().count(), 2);
+    saved["services"][0]["containers"][0]["mounts"][0]["classification"] =
+        json!("anonymous_volume");
+    let (output, _) = run_orphans(&saved, "orphan", true);
+    assert_eq!(output.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["orphans"], json!(["anonymous-captured"]));
+    assert_eq!(report["complete"], false);
+}
+
+#[cfg(unix)]
+#[test]
+fn orphan_deleted_volume_is_clear_only_after_successful_absence_check() {
+    let (output, log) = run_orphans(&orphan_snapshot(), "deleted", true);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["candidate_count"], 1);
+    assert_eq!(report["complete"], true);
+    assert_eq!(report["orphans"], json!([]));
+    assert_eq!(report["uncertainties"], json!([]));
+    assert!(log.contains(r#"["volume", "ls", "--quiet", "--filter", "name=anonymous-captured"]"#));
+    assert!(!log.contains(r#"["ps""#));
+    let (output, _) = run_orphans(&orphan_snapshot(), "deleted", false);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("No unattached volumes found"));
+}
+
+#[cfg(unix)]
+#[test]
+fn orphan_checks_require_known_identity_and_discard_cross_daemon_evidence() {
+    for field in ["project_name", "daemon_id"] {
+        let mut saved = orphan_snapshot();
+        saved.as_object_mut().unwrap().remove(field);
+        let (output, log) = run_orphans(&saved, "orphan", true);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(log.is_empty());
+    }
+    for source in [
+        Value::Null,
+        json!(""),
+        json!("--private-value-canary"),
+        json!("private-value-canary\n"),
+    ] {
+        let mut saved = orphan_snapshot();
+        saved["services"][0]["containers"][0]["mounts"][0]["source"] = source;
+        let (output, log) = run_orphans(&saved, "orphan", true);
+        assert_eq!(output.status.code(), Some(2));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["candidate_count"], 0);
+        assert_eq!(log.lines().count(), 2);
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("private-value-canary"));
+    }
+    for mode in ["different-daemon", "daemon-switch"] {
+        let (output, _) = run_orphans(&orphan_snapshot(), mode, true);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("private-daemon-canary"));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(if mode == "different-daemon" {
+                "saved report belongs to a different Docker daemon"
+            } else {
+                "identity changed during collection"
+            })
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn orphan_checks_reuse_override_equals_stdin_and_deadline_boundaries() {
+    let saved = orphan_snapshot();
+    let (output, log) = fake_docker(ORPHAN_DOCKER, |command, compose| {
+        let dir = compose.parent().unwrap();
+        let executable = dir.join("selected docker;literal");
+        fs::rename(dir.join("docker"), &executable).unwrap();
+        let report = dir.join("stdin.json");
+        fs::write(&report, serde_json::to_vec(&saved).unwrap()).unwrap();
+        command
+            .arg("orphans")
+            .arg("-")
+            .arg(format!("--docker={}", executable.display()))
+            .args(["--timeout=2", "--json"])
+            .stdin(fs::File::open(report).unwrap())
+            .output()
+            .unwrap()
+    });
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(log.lines().count(), 4);
+    for mode in ["timeout", "oversized"] {
+        let (output, _) = run_orphans(&saved, mode, true);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
+fn orphan_argument_validation_is_private_and_does_not_collect() {
+    for arguments in [
+        vec!["orphans"],
+        vec!["orphans", "one", "two"],
+        vec!["orphans", "one", "--timeout=0"],
+        vec!["orphans", "one", "--timeout=private-value-canary"],
+        vec!["orphans", "one", "--timeout=1", "--timeout=2"],
+        vec!["orphans", "one", "--docker=first", "--docker=second"],
+        vec!["orphans", "one", "--json=private-value-canary"],
+    ] {
+        let output = command().args(arguments).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("private-value-canary"));
+    }
+}
+
+#[test]
+fn offline_desktop_metadata_is_optional_bounded_and_redacted() {
+    let directory = Temp::new();
+    let containers = directory.0.join("containers.json");
+    let metadata = directory.0.join("daemon.json");
+    let mut actual: Value =
+        serde_json::from_slice(&fs::read(fixture("shadowed-containers.json")).unwrap()).unwrap();
+    actual[0]["HostConfig"]["Binds"] = json!(["/host_mnt/host/data:/data:rw"]);
+    actual[0]["Mounts"][0]["Source"] = json!("/host_mnt/host/data");
+    fs::write(&containers, serde_json::to_vec(&actual).unwrap()).unwrap();
+    for (os, expected_findings) in [("Docker Desktop", 1), ("Ubuntu 24.04", 2)] {
+        fs::write(
+            &metadata,
+            serde_json::to_vec(&json!({"OperatingSystem":os,"Ignored":"private-info"})).unwrap(),
+        )
+        .unwrap();
+        let output = command()
+            .arg("--compose")
+            .arg(fixture("shadowed-compose.json"))
+            .arg("--images")
+            .arg(fixture("images.json"))
+            .arg("--containers")
+            .arg(&containers)
+            .arg(format!("--daemon-info={}", metadata.display()))
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stderr.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("private-info"));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            report["findings"].as_array().unwrap().len(),
+            expected_findings
+        );
+        assert!(report["daemon_id"].is_null());
+    }
+    fs::write(
+        &metadata,
+        br#"{"OperatingSystem":{"private-info":"secret"}}"#,
+    )
+    .unwrap();
+    let output = offline()
+        .arg("--daemon-info")
+        .arg(&metadata)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("private-info"));
+    let output = command()
+        .arg("--live")
+        .arg("--daemon-info")
+        .arg(&metadata)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("Live mode does not accept offline JSON inputs")
+    );
+    let output = offline()
+        .arg("--daemon-info")
+        .arg(&metadata)
+        .arg("--daemon-info")
+        .arg(&metadata)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("can only be supplied once"));
+}
+
+#[cfg(unix)]
+#[test]
+fn live_desktop_metadata_query_is_minimal_and_precedes_daemon_recheck() {
+    let script = r#"#!/usr/bin/python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+with open(os.environ['AUDIT_TEST_LOG'], 'a') as log:
+    log.write(json.dumps(args) + '\n')
+if args[:2] == ['compose', '-f']:
+    if args[3] == 'config':
+        print(pathlib.Path(os.environ['AUDIT_TEST_COMPOSE']).read_text())
+    elif args[3] == 'ps':
+        print('aaaaaaaaaaaa')
+    else:
+        sys.exit(99)
+elif args == ['info', '--format', '{{.ID}}']:
+    print('fixture-daemon')
+elif args == ['info', '--format', '{"OperatingSystem":{{json .OperatingSystem}}}']:
+    if os.environ['AUDIT_TEST_OS'] == 'failure':
+        print('private-daemon-error', file=sys.stderr)
+        sys.exit(9)
+    print(json.dumps({'OperatingSystem': os.environ['AUDIT_TEST_OS']}))
+elif args[:2] == ['image', 'inspect']:
+    print(pathlib.Path(os.environ['AUDIT_TEST_IMAGES']).read_text())
+elif args[:2] == ['container', 'inspect']:
+    actual = json.loads(pathlib.Path(os.environ['AUDIT_TEST_CONTAINERS']).read_text())
+    actual[0]['HostConfig']['Binds'] = ['/host_mnt/host/data:/data:rw']
+    actual[0]['Mounts'][0]['Source'] = '/host_mnt/host/data'
+    print(json.dumps(actual))
+else:
+    sys.exit(99)
+"#;
+    for (os, expected_findings) in [("Docker Desktop", 1), ("Ubuntu 24.04", 2), ("failure", 0)] {
+        let (output, log) = fake_docker(script, |command, compose| {
+            command
+                .env("AUDIT_TEST_OS", os)
+                .args(["--live", "-f"])
+                .arg(compose)
+                .arg("--json")
+                .output()
+                .unwrap()
+        });
+        let calls: Vec<Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            calls[5],
+            json!([
+                "info",
+                "--format",
+                r#"{"OperatingSystem":{{json .OperatingSystem}}}"#
+            ])
+        );
+        if os == "failure" {
+            assert_eq!(output.status.code(), Some(2));
+            assert!(output.stdout.is_empty());
+            assert!(!String::from_utf8_lossy(&output.stderr).contains("private-daemon-error"));
+            assert_eq!(calls.len(), 6);
+        } else {
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stderr.is_empty());
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(
+                report["findings"].as_array().unwrap().len(),
+                expected_findings
+            );
+            assert_eq!(calls.len(), 7);
+            assert_eq!(calls[6], json!(["info", "--format", "{{.ID}}"]));
+        }
     }
 }

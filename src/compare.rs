@@ -1,5 +1,5 @@
 use crate::limits::{ByteBudget, MAX_FINDINGS, MAX_REPORT_BYTES};
-use crate::{ContainerReport, Mount, ObservedMount, Report, ServiceReport, normalize_path};
+use crate::{ContainerReport, Mount, ObservedMount, Report, ServiceReport, normalize_bind_source};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -100,7 +100,7 @@ fn keys<'a, T, U>(
 
 fn source(kind: &str, value: &Option<String>, comparison: &mut Comparison) -> Option<String> {
     if kind == "bind" {
-        match value.as_deref().map(normalize_path) {
+        match value.as_deref().map(normalize_bind_source) {
             Some(Ok(path)) => Some(path),
             _ => {
                 comparison.uncertain("A bind mount source is missing or unsupported.");
@@ -128,8 +128,15 @@ fn configured(mount: &Mount, comparison: &mut Comparison) -> Value {
     {
         comparison.uncertain("A configured named volume engine name is missing.");
     }
-    json!({"type":mount.kind,"source":source(&mount.kind, &mount.source, comparison),
-        "resolved_source":mount.resolved_source,"read_only":mount.read_only})
+    let mut value = json!({"type":mount.kind,"source":source(&mount.kind, &mount.source, comparison),
+        "resolved_source":mount.resolved_source,"read_only":mount.read_only});
+    if let Some(declaration) = &mount.declaration {
+        value["declaration"] = json!(declaration);
+    }
+    if let Some(subpath) = mount.subpath() {
+        value["subpath"] = json!(subpath);
+    }
+    value
 }
 
 fn service_state(service: &ServiceReport, comparison: &mut Comparison) -> Value {
@@ -140,7 +147,7 @@ fn service_state(service: &ServiceReport, comparison: &mut Comparison) -> Value 
     {
         comparison.uncertain("An inspected target image identity is missing.");
     }
-    json!({"image":service.image,"image_id":service.image_id})
+    json!({"image":service.image,"image_id":service.image_id,"volumes_from":service.volumes_from})
 }
 
 fn observed(mount: &ObservedMount, comparison: &mut Comparison) -> Value {
@@ -151,8 +158,12 @@ fn observed(mount: &ObservedMount, comparison: &mut Comparison) -> Value {
     if mount.read_only.is_none() {
         comparison.uncertain("An observed mount read-only mode is missing.");
     }
-    json!({"type":mount.kind,"source":source,"classification":mount.classification,
-        "read_only":mount.read_only})
+    let mut value = json!({"type":mount.kind,"source":source,"classification":mount.classification,
+        "read_only":mount.read_only});
+    if let Some(subpath) = mount.subpath.as_ref().filter(|path| !path.is_empty()) {
+        value["subpath"] = json!(subpath);
+    }
+    value
 }
 
 fn compare_container(
@@ -209,6 +220,16 @@ fn compare_container(
             if left.read_only.is_none() || right.read_only.is_none() {
                 left_value["read_only"] = Value::Null;
                 right_value["read_only"] = Value::Null;
+            }
+            if left.kind == "volume"
+                && right.kind == "volume"
+                && (left.subpath.is_none() || right.subpath.is_none())
+                && (left.subpath.as_ref().is_some_and(|path| !path.is_empty())
+                    || right.subpath.as_ref().is_some_and(|path| !path.is_empty()))
+            {
+                comparison.uncertain("Observed volume subpath evidence is missing.");
+                left_value.as_object_mut().unwrap().remove("subpath");
+                right_value.as_object_mut().unwrap().remove("subpath");
             }
             if left.kind == right.kind
                 && matches!(left.kind.as_str(), "bind" | "volume")
@@ -374,6 +395,7 @@ pub fn compare(before: &Report, after: &Report) -> Result<Comparison, String> {
         let after_state = after.map(|service| service_state(service, &mut comparison));
         if before.zip(after).is_none_or(|(before, after)| {
             before.image != after.image
+                || before.volumes_from != after.volumes_from
                 || before
                     .image_id
                     .as_ref()
@@ -445,6 +467,29 @@ pub fn compare(before: &Report, after: &Report) -> Result<Comparison, String> {
                 Some(target),
                 before,
                 after,
+            );
+        }
+        let before_copied: BTreeMap<_, _> = before
+            .into_iter()
+            .flat_map(|service| &service.copied_files)
+            .map(|entry| (entry.target.as_str(), &entry.declaration))
+            .collect();
+        let after_copied: BTreeMap<_, _> = after
+            .into_iter()
+            .flat_map(|service| &service.copied_files)
+            .map(|entry| (entry.target.as_str(), &entry.declaration))
+            .collect();
+        for target in keys(&before_copied, &after_copied) {
+            if comparison.limited {
+                break;
+            }
+            comparison.change(
+                "copied_file",
+                service,
+                None,
+                Some(target),
+                before_copied.get(target).map(|entry| json!(entry)),
+                after_copied.get(target).map(|entry| json!(entry)),
             );
         }
         // A missing declaration list is unknown, rather than an empty list.

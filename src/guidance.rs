@@ -26,6 +26,7 @@ mod tests {
             code: "CSA002".into(),
             level: "warning".into(),
             service: Some("db".into()),
+            container: None,
             target: Some("/data/\x1b[31m\nsecret".into()),
             message: "A child volume shadows its parent.".into(),
             baseline_status: None,

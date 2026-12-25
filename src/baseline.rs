@@ -1,4 +1,6 @@
-use crate::{Report, ServiceReport, normalize_path};
+use crate::{
+    CopiedFile, FileDeclaration, Report, ServiceReport, normalize_bind_source, normalize_path,
+};
 use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,7 +32,11 @@ struct ServiceContext {
     image: String,
     image_id: Option<String>,
     image_volumes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    volumes_from: Vec<String>,
     configured_mounts: Vec<ConfiguredMount>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    copied_files: Vec<CopiedFile>,
     observed_containers: Vec<ContainerContext>,
 }
 
@@ -42,6 +48,10 @@ struct ConfiguredMount {
     resolved_source: Option<String>,
     target: String,
     read_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    declaration: Option<FileDeclaration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subpath: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -59,6 +69,8 @@ struct ObservedMount {
     target: String,
     read_only: Option<bool>,
     classification: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subpath: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -139,7 +151,7 @@ impl Baseline {
         }
         services.sort_by(|left, right| left.service.cmp(&right.service));
         let baseline = Self {
-            schema_version: 1,
+            schema_version: 2,
             actual_mounts_requested: report.actual_mounts_requested,
             project_name: report.project_name.clone(),
             daemon_id: report.daemon_id.clone(),
@@ -150,7 +162,7 @@ impl Baseline {
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.schema_version != 1 {
+        if !matches!(self.schema_version, 1 | 2) {
             return Err("Unsupported baseline schema version.");
         }
         if self.project_name.as_deref().is_some_and(|name| !text(name))
@@ -164,6 +176,9 @@ impl Baseline {
         let mut services = BTreeSet::new();
         let mut total = 0usize;
         for service in &self.services {
+            if self.schema_version < 2 && !service.context.copied_files.is_empty() {
+                return Err("Copied-file context requires baseline schema version 2.");
+            }
             if !compose_key(&service.service) || !services.insert(&service.service) {
                 return Err("Invalid or duplicate baseline service.");
             }
@@ -304,6 +319,7 @@ impl Baseline {
                     Some(target) => before.matches(&after, &allowance.code, target),
                     None => {
                         previous.context.image == current.image
+                            && previous.context.volumes_from == current.volumes_from
                             && previous.context.same_image_identities(&current)
                     }
                 };
@@ -349,8 +365,44 @@ impl ServiceContext {
         // Review logical storage intent; diff separately retains physical identities.
         context.image_id = None;
         context.image_volumes.sort();
+        context.copied_files.sort();
+        if !self.volumes_from.is_empty() && !self.observed_containers.is_empty() {
+            let configured: BTreeMap<_, _> = self
+                .configured_mounts
+                .iter()
+                .filter(|mount| {
+                    mount.kind == "volume"
+                        && mount.source.is_some()
+                        && mount.source == mount.resolved_source
+                })
+                .map(|mount| (mount.target.as_str(), mount))
+                .collect();
+            let mut proved = BTreeMap::new();
+            for container in &self.observed_containers {
+                for mount in &container.mounts {
+                    if mount.kind == "volume"
+                        && matches!(
+                            mount.classification.as_str(),
+                            "anonymous_volume" | "explicit_or_reused_volume"
+                        )
+                        && let Some(configured) = configured.get(mount.target.as_str())
+                        && mount.source == configured.source
+                        && mount.read_only == configured.read_only
+                        && mount.subpath == configured.subpath
+                    {
+                        *proved.entry(mount.target.as_str()).or_insert(0) += 1;
+                    }
+                }
+            }
+            for mount in &mut context.configured_mounts {
+                if proved.get(mount.target.as_str()) == Some(&self.observed_containers.len()) {
+                    mount.source = None;
+                    mount.resolved_source = None;
+                }
+            }
+        }
         context.configured_mounts.sort();
-        let configured: BTreeMap<_, _> = self
+        let configured: BTreeMap<_, _> = context
             .configured_mounts
             .iter()
             .map(|m| (m.target.as_str(), m))
@@ -392,7 +444,10 @@ impl ServiceContext {
             return false;
         }
         if let Some(configured) = configured {
-            if configured.kind != mount.kind || configured.read_only != mount.read_only {
+            if configured.kind != mount.kind
+                || configured.read_only != mount.read_only
+                || configured.subpath != mount.subpath
+            {
                 return false;
             }
             return match configured.kind.as_str() {
@@ -412,6 +467,7 @@ impl ServiceContext {
         image_declared
             && mount.kind == "volume"
             && mount.read_only == Some(false)
+            && mount.subpath.is_none()
             && matches!(
                 mount.classification.as_str(),
                 "anonymous_volume" | "explicit_or_reused_volume"
@@ -429,10 +485,22 @@ impl ServiceContext {
             .iter()
             .map(|mount| ConfiguredMount {
                 kind: mount.kind.clone(),
-                source: mount.source.clone().filter(|source| !source.is_empty()),
+                source: mount
+                    .source
+                    .clone()
+                    .filter(|source| !source.is_empty())
+                    .map(|source| {
+                        if mount.kind == "bind" {
+                            normalize_bind_source(&source).unwrap_or(source)
+                        } else {
+                            source
+                        }
+                    }),
                 resolved_source: mount.resolved_source.clone(),
                 target: mount.target.clone(),
                 read_only: mount.read_only,
+                declaration: mount.declaration.clone(),
+                subpath: mount.subpath().map(str::to_owned),
             })
             .collect();
         configured_mounts.sort();
@@ -448,7 +516,7 @@ impl ServiceContext {
                         .filter(|source| !source.is_empty())
                         .map(|source| {
                             if mount.kind == "bind" {
-                                normalize_path(&source).unwrap_or(source)
+                                normalize_bind_source(&source).unwrap_or(source)
                             } else {
                                 source
                             }
@@ -456,6 +524,7 @@ impl ServiceContext {
                     target: mount.target.clone(),
                     read_only: mount.read_only,
                     classification: mount.classification.clone(),
+                    subpath: mount.subpath.clone().filter(|path| !path.is_empty()),
                 });
             }
             mounts.sort();
@@ -473,7 +542,9 @@ impl ServiceContext {
             image: service.image.clone().ok_or("Image reference is missing.")?,
             image_id: service.image_id.clone(),
             image_volumes,
+            volumes_from: service.volumes_from.clone(),
             configured_mounts,
+            copied_files: service.copied_files.clone(),
             observed_containers,
         })
     }
@@ -501,6 +572,19 @@ impl ServiceContext {
 
     fn validate(&self, actual_mounts_requested: bool) -> Result<(), &'static str> {
         self.validate_identity(actual_mounts_requested)?;
+        let mut copied_targets = BTreeSet::new();
+        for entry in &self.copied_files {
+            if !entry.valid() || !copied_targets.insert(&entry.target) {
+                return Err("Invalid or duplicate baseline copied-file evidence.");
+            }
+        }
+        for reference in &self.volumes_from {
+            if !crate::inheritance::Reference::parse(reference, true)
+                .is_ok_and(|parsed| parsed.canonical() == *reference)
+            {
+                return Err("Invalid baseline volumes_from reference.");
+            }
+        }
         unique_paths(
             self.configured_mounts
                 .iter()
@@ -531,6 +615,15 @@ impl ConfiguredMount {
         self.read_only
             .ok_or("Configured read-only evidence is missing.")?;
         source(&self.kind, self.source.as_deref())?;
+        subpath(&self.kind, self.subpath.as_deref())?;
+        if self.subpath.is_some() && self.source.is_none() {
+            return Err("Baseline subpath requires a named volume.");
+        }
+        if self.declaration.as_ref().is_some_and(|declaration| {
+            !declaration.valid() || self.kind != "bind" || self.read_only != Some(true)
+        }) {
+            return Err("Invalid baseline secret or config evidence.");
+        }
         if self.kind == "volume" && self.source.is_some() {
             if self
                 .resolved_source
@@ -552,6 +645,7 @@ impl ObservedMount {
         self.read_only
             .ok_or("Observed read-only evidence is missing.")?;
         source(&self.kind, self.source.as_deref())?;
+        subpath(&self.kind, self.subpath.as_deref())?;
         if !matches!(
             (self.kind.as_str(), self.classification.as_str()),
             ("bind", "bind")
@@ -574,6 +668,7 @@ struct ContextIndex<'a> {
     context: &'a ServiceContext,
     configured: BTreeMap<&'a str, &'a ConfiguredMount>,
     observed: BTreeMap<&'a str, BTreeSet<&'a ObservedMount>>,
+    copied: BTreeMap<&'a str, &'a CopiedFile>,
 }
 
 impl<'a> ContextIndex<'a> {
@@ -594,11 +689,19 @@ impl<'a> ContextIndex<'a> {
             context,
             configured,
             observed,
+            copied: context
+                .copied_files
+                .iter()
+                .map(|entry| (entry.target.as_str(), entry))
+                .collect(),
         }
     }
 
     fn matches(&self, other: &Self, code: &str, target: &str) -> bool {
-        self.context.image == other.context.image
+        // shortcut: inherited references stay service-scoped until reports track declaration ownership.
+        self.context.volumes_from == other.context.volumes_from
+            && self.context.image == other.context.image
+            && covering(&self.copied, target) == covering(&other.copied, target)
             && self
                 .context
                 .image_volumes
@@ -660,6 +763,17 @@ fn identifier(value: &str) -> bool {
         && compose_key(value)
 }
 
+fn subpath(kind: &str, path: Option<&str>) -> Result<(), &'static str> {
+    if path.is_some_and(|path| {
+        kind != "volume"
+            || !crate::normalize_subpath(path).is_ok_and(|normalized| normalized == path)
+    }) {
+        Err("Invalid or noncanonical baseline volume subpath.")
+    } else {
+        Ok(())
+    }
+}
+
 fn compose_key(value: &str) -> bool {
     !value.is_empty()
         && value
@@ -695,7 +809,11 @@ fn unique_paths<'a>(values: impl Iterator<Item = &'a str>) -> Result<(), &'stati
 
 fn source(kind: &str, value: Option<&str>) -> Result<(), &'static str> {
     match (kind, value) {
-        ("bind", Some(value)) => path(value),
+        ("bind", Some(value))
+            if normalize_bind_source(value).is_ok_and(|normalized| normalized == value) =>
+        {
+            Ok(())
+        }
         ("volume", None) | ("tmpfs", None) => Ok(()),
         ("volume", Some(value)) if compose_key(value) => Ok(()),
         _ => Err("Invalid baseline mount type or source."),

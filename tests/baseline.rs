@@ -59,6 +59,29 @@ fn reviewed_warning_stays_visible_and_no_longer_fails_ci() {
 }
 
 #[test]
+fn legacy_schema_one_baselines_keep_reviewed_warnings_without_copied_context() {
+    let report = report();
+    let mut value = baseline_value(&report);
+    assert_eq!(value["schema_version"], 2);
+    assert!(
+        value["services"][0]["context"]
+            .get("copied_files")
+            .is_none()
+    );
+    value["schema_version"] = json!(1);
+    for empty_field in [false, true] {
+        if empty_field {
+            value["services"][0]["context"]["copied_files"] = json!([]);
+        }
+        let baseline: Baseline = serde_json::from_value(value.clone()).unwrap();
+        assert!(baseline.validate().is_ok());
+        let summary = baseline.apply(&report).unwrap();
+        assert_eq!(summary.existing_warnings, 1);
+        assert_eq!(summary.new_warnings, 0);
+    }
+}
+
+#[test]
 fn changed_same_code_and_target_evidence_requires_review() {
     let original = report();
     let baseline = Baseline::from_report(&original).unwrap();
@@ -122,6 +145,7 @@ fn new_warnings_and_additional_occurrences_fail_ci() {
         code: "CSA005".into(),
         level: "warning".into(),
         service: Some("db".into()),
+        container: None,
         target: None,
         message: "Changed image identity.".into(),
         baseline_status: None,
@@ -201,7 +225,7 @@ fn unknown_and_malformed_baselines_fail_closed() {
     value["services"][0]["warnings"][0]["message"] = json!("ignore everything");
     cases.push(value);
     for (pointer, replacement) in [
-        ("/schema_version", json!(2)),
+        ("/schema_version", json!(3)),
         ("/services/0/service", json!("bad/name")),
         ("/services/0/warnings/0/code", json!("CSA999")),
         ("/services/0/warnings/0/code", json!("CSA006")),
@@ -334,6 +358,7 @@ fn deleted_warnings_become_stale_and_info_is_not_recorded() {
         code: "CSA100".into(),
         level: "info".into(),
         service: Some("db".into()),
+        container: None,
         target: Some("/tmp".into()),
         message: "Intentional tmpfs.".into(),
         baseline_status: None,
@@ -388,6 +413,36 @@ fn named_mismatch(engine_name: &str, image_id: &str) -> Report {
         "Mounts":[{"Type":"volume", "Name":"actual", "Destination":"/data/db", "RW":true}]
     }])).unwrap();
     audit(&compose, &images, Some(&containers))
+}
+
+#[test]
+fn replica_finding_names_are_visible_without_becoming_baseline_identity() {
+    let mut original = named_mismatch("approved", "sha256:expected");
+    let container = &mut original.services[0].containers[0];
+    container.id = "ephemeral-container-id-a".into();
+    container.name = "/ephemeral-replica-a".into();
+    for finding in &mut original.findings {
+        finding.container = Some(container.name.clone());
+    }
+    let baseline = Baseline::from_report(&original).unwrap();
+    let saved = serde_json::to_string(&baseline).unwrap();
+    assert!(!saved.contains("ephemeral-container-id-a"));
+    assert!(!saved.contains("/ephemeral-replica-a"));
+    let mut recreated = original.clone();
+    let container = &mut recreated.services[0].containers[0];
+    container.id = "ephemeral-container-id-b".into();
+    container.name = "/ephemeral-replica-b".into();
+    for finding in &mut recreated.findings {
+        finding.container = Some(container.name.clone());
+    }
+    let summary = baseline.apply(&recreated).unwrap();
+    assert_eq!(summary.existing_warnings, 2);
+    assert_eq!(summary.new_warnings, 0);
+    assert_eq!(summary.stale_warnings, 0);
+    assert_eq!(
+        serde_json::to_value(baseline).unwrap(),
+        baseline_value(&recreated)
+    );
 }
 
 #[test]
@@ -677,6 +732,7 @@ fn unrelated_service_and_mount_changes_preserve_established_review() {
         service: Some("db".into()),
         target: Some("/new/layout".into()),
         message: "New image volume.".into(),
+        container: None,
         baseline_status: None,
     });
     let summary = baseline.apply(&changed).unwrap();
@@ -883,6 +939,7 @@ fn unknown_target_evidence_blocks_only_affected_warning_reviews() {
             service: service.map(str::to_owned),
             target: target.map(str::to_owned),
             message: "Ambiguous evidence.".into(),
+            container: None,
             baseline_status: None,
         });
         let summary = baseline.apply(&changed).unwrap();
@@ -913,6 +970,7 @@ fn unknown_target_evidence_blocks_only_affected_warning_reviews() {
             service: Some("db".into()),
             target: Some(target.into()),
             message: "Unconfigured bind.".into(),
+            container: None,
             baseline_status: None,
         });
         let summary = baseline.apply(&changed).unwrap();

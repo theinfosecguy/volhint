@@ -30,12 +30,23 @@ def workflow_report():
                                          'image': 'sha256:fixture', 'mounts': [mount]}]})
         findings.append({'service': name, 'code': code, 'level': 'warning',
                          'target': '/data/db', 'message': 'Fixture warning'})
-    return {'schema_version': 3, 'tool_version': '0.2.0', 'project_name': 'fixture',
+    return {'schema_version': 4, 'tool_version': '0.2.0', 'project_name': 'fixture',
             'daemon_id': 'fixture-daemon', 'complete': True, 'actual_mounts_requested': True,
             'services': services, 'findings': findings}
 
 
 class WorkflowOracleUnitTests(unittest.TestCase):
+    def test_unit_copied_file_intent_only_reopens_related_warning(self):
+        for target, new in [('/entry', 0), ('/data/db', 1)]:
+            before = workflow_report()
+            before['services'][0]['copied_files'] = [{
+                'declaration': {'kind': 'config', 'source': 'entry'}, 'target': target}]
+            after = json.loads(json.dumps(before))
+            after['services'][0]['copied_files'][0]['declaration']['source'] = 'renamed'
+            self.assertEqual(runner.expected_baseline_summary(before, after)['new_warnings'], new)
+            with self.assertRaises(AssertionError):
+                runner.expected_comparison(before, after)
+
     def test_unit_container_identity_changes_do_not_change_storage(self):
         before = workflow_report()
         after = json.loads(json.dumps(before))
@@ -77,6 +88,23 @@ class WorkflowOracleUnitTests(unittest.TestCase):
         self.assertEqual(runner.expected_comparison(before, after), {
             'schema_version': 1, 'complete': True, 'changes': expected, 'uncertainties': []})
 
+    def test_unit_declared_file_identity_only_reopens_related_warning(self):
+        for target, new in [('/run/secrets/token', 0), ('/data', 1)]:
+            before = workflow_report()
+            service = before['services'][0]
+            if target == '/data':
+                service['configured_mounts'] = []
+                before['findings'][0]['code'] = 'CSA002'
+            service['configured_mounts'].append({
+                'type': 'bind', 'source': '/host/token', 'target': target,
+                'read_only': True, 'declaration': {'kind': 'secret', 'source': 'token'}})
+            after = json.loads(json.dumps(before))
+            after['services'][0]['configured_mounts'][-1]['declaration']['source'] = 'renamed'
+            self.assertEqual(runner.expected_baseline_summary(before, after), {
+                'existing_warnings': 2 - new, 'new_warnings': new, 'stale_warnings': new})
+            with self.assertRaises(AssertionError):
+                runner.expected_comparison(before, after)
+
     def test_unit_changed_source_or_expected_metadata_requires_review(self):
         before = workflow_report()
         for field, value in [('read_only', True),
@@ -98,6 +126,23 @@ class WorkflowOracleUnitTests(unittest.TestCase):
                 self.assertEqual(runner.expected_baseline_summary(before, after)['new_warnings'], 1)
                 with self.assertRaises(AssertionError):
                     runner.expected_comparison(before, after)
+
+    def test_unit_subpaths_and_inheritance_remain_in_review_context(self):
+        before = workflow_report()
+        service = before['services'][0]
+        service['configured_mounts'][0].update(
+            source='data', resolved_source='engine-data', volume={'subpath': 'one'})
+        service['containers'][0]['mounts'][0].update(
+            source='engine-data', classification='named_volume', subpath='one')
+        after = json.loads(json.dumps(before))
+        after['services'][0]['containers'][0]['mounts'][0]['subpath'] = 'two'
+        self.assertEqual(runner.expected_baseline_summary(before, after)['new_warnings'], 1)
+        self.assertEqual(runner.expected_comparison(before, after)['changes'][0]['after']['subpath'], 'two')
+        after = json.loads(json.dumps(before))
+        after['services'][0]['volumes_from'] = ['source:ro']
+        self.assertEqual(runner.expected_baseline_summary(before, after)['new_warnings'], 1)
+        with self.assertRaises(AssertionError):
+            runner.expected_comparison(before, after)
 
 
     def test_unit_renewal_rebuild_and_preflight_preserve_logical_warnings(self):

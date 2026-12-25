@@ -91,7 +91,11 @@ Use `--distinct-exit-codes` with audit or `diff` to give emitted incomplete repo
 exit **3**, keeping errors at **2**. Findings remain visible.
 | `130` | Live inspection interrupted. |
 
-Checks cover Linux bind, volume, and tmpfs mounts. They cannot prove where an
+Use `volhint orphans before.json` after replacement to check proven anonymous
+volume names captured in an earlier live report. It checks all current container
+attachments and never deletes volumes; see the [workflow](docs/workflows.md#check-captured-anonymous-volumes-after-replacement).
+
+Checks cover bind, volume, and tmpfs mounts in Linux containers. They cannot prove where an
 application writes or validate backups. Raw captured Docker JSON can contain
 secrets; reports omit environment values but include local names and paths.
 

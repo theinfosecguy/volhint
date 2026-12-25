@@ -17,6 +17,226 @@ fn container(mounts: Value, host: Value) -> Value {
 }
 
 #[test]
+fn desktop_bind_aliases_require_matching_declared_source_evidence() {
+    for (source, observed) in [
+        ("/", "/host_mnt"),
+        ("/", "/host_mnt/"),
+        ("/private/project/entry", "/host_mnt/private/project/entry"),
+        (
+            "/Users/example/project/entry",
+            "/host_mnt/Users/example/project/entry",
+        ),
+        ("/Volumes/storage/entry", "/host_mnt/Volumes/storage/entry"),
+        ("/tmp/entry", "/host_mnt/tmp/entry"),
+        (
+            "/var/folders/project/entry",
+            "/host_mnt/var/folders/project/entry",
+        ),
+        (r"C:\work\entry", "/run/desktop/mnt/host/c/work/entry"),
+        (r"C:\work\entry", "/run/desktop/mnt/host/C/work/entry"),
+    ] {
+        for kind in ["secret", "config", "bind"] {
+            let mut desired = compose(json!([{"type":"volume","target":"/warning"}]));
+            if kind == "bind" {
+                desired["services"]["db"]["volumes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(
+                        json!({"type":"bind","source":source,"target":"/data/db","read_only":true,
+                        "bind":{"create_host_path":false}}),
+                    );
+            } else {
+                let key = format!("{kind}s");
+                desired["services"]["db"][&key] = json!([{"source":"entry","target":"/data/db"}]);
+                desired[&key] = json!({"entry":{"file":source}});
+            }
+            let actual = container(
+                json!([
+                    {"Type":"bind","Source":observed,"Destination":"/data/db","RW":false},
+                    {"Type":"volume","Name":"warning-cache","Destination":"/warning","RW":true}
+                ]),
+                json!({"Mounts":[
+                    {"Type":"bind","Source":source,"Target":"/data/db","ReadOnly":true},
+                    {"Type":"volume","Target":"/warning"}
+                ]}),
+            );
+            let report = inspect(desired.clone(), Some(actual.clone()));
+            assert!(report.complete, "{kind} {source}");
+            assert_eq!(report.findings.len(), 1, "{kind} {source}");
+            assert_eq!(report.findings[0].code, "CSA003");
+            assert_eq!(
+                report.services[0].containers[0].mounts[0].source.as_deref(),
+                Some(volhint::normalize_bind_source(source).unwrap().as_str())
+            );
+            let mut exact = actual.clone();
+            exact[0]["Mounts"][0]["Source"] = json!(source);
+            let exact = inspect(desired.clone(), Some(exact));
+            assert_eq!(
+                volhint::compare::compare(&report, &exact)
+                    .unwrap()
+                    .exit_code(),
+                0
+            );
+            let summary = volhint::baseline::Baseline::from_report(&report)
+                .unwrap()
+                .apply(&exact)
+                .unwrap();
+            assert_eq!(summary.existing_warnings, 1);
+            assert_eq!(summary.new_warnings, 0);
+            let mut short = actual.clone();
+            short[0]["HostConfig"]["Mounts"]
+                .as_array_mut()
+                .unwrap()
+                .remove(0);
+            short[0]["HostConfig"]["Binds"] = json!([format!("{source}:/data/db:ro")]);
+            assert_eq!(inspect(desired.clone(), Some(short)).findings.len(), 1);
+            for change in ["source", "mode", "missing", "conflicting"] {
+                let mut changed = actual.clone();
+                match change {
+                    "source" => {
+                        changed[0]["Mounts"][0]["Source"] = json!(format!("{observed}-different"))
+                    }
+                    "mode" => changed[0]["Mounts"][0]["RW"] = json!(true),
+                    "missing" => {
+                        changed[0]["HostConfig"]["Mounts"]
+                            .as_array_mut()
+                            .unwrap()
+                            .remove(0);
+                    }
+                    "conflicting" => {
+                        changed[0]["HostConfig"]["Binds"] = json!(["/other:/data/db:ro"])
+                    }
+                    _ => unreachable!(),
+                }
+                let changed = inspect(desired.clone(), Some(changed));
+                assert!(
+                    changed
+                        .findings
+                        .iter()
+                        .any(|finding| finding.code == "CSA005"),
+                    "{kind} {source} {change}"
+                );
+            }
+        }
+    }
+    let report = inspect(
+        compose(json!([{"type":"bind","source":"/host_mnt/private/entry",
+        "target":"/data/db","read_only":true}])),
+        Some(container(
+            json!([{"Type":"bind","Source":"/private/entry","Destination":"/data/db","RW":false}]),
+            json!({"Mounts":[{"Type":"bind","Source":"/host_mnt/private/entry","Target":"/data/db"}]}),
+        )),
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|finding| finding.code == "CSA005")
+    );
+}
+
+#[test]
+fn one_letter_volume_sources_are_not_windows_drive_prefixes() {
+    for (bind, source, classification) in [
+        ("x:/data/db", "x", "explicit_or_reused_volume"),
+        ("d:/data/db:ro", "d", "explicit_or_reused_volume"),
+        ("data:/data/db:ro", "data", "explicit_or_reused_volume"),
+        ("1:/data/db", "1", "explicit_or_reused_volume"),
+        ("/data/db", "anonymous", "anonymous_volume"),
+        ("/data/db:ro", "anonymous", "anonymous_volume"),
+    ] {
+        let report = inspect(
+            compose(json!([])),
+            Some(container(
+                json!([{"Type":"volume","Name":source,"Destination":"/data/db","RW":!bind.ends_with(":ro")}]),
+                json!({"Binds":[bind]}),
+            )),
+        );
+        assert!(report.complete, "{bind}");
+        assert_eq!(
+            report.services[0].containers[0].mounts[0].classification, classification,
+            "{bind}"
+        );
+    }
+}
+
+#[test]
+fn deployed_findings_identify_only_the_affected_replica() {
+    let desired = compose(json!([{"type":"volume","source":"db","target":"/data/db"}]));
+    let regular = container(
+        json!([{"Type":"volume","Name":"fixture_db","Destination":"/data/db","RW":true}]),
+        json!({}),
+    )[0]
+    .clone();
+    for (field, value, message) in [
+        ("/Image", json!("sha256:other"), "different image ID"),
+        ("/Image", Value::Null, "Image evidence is missing"),
+        ("/Mounts", Value::Null, "Mounts evidence is missing"),
+        ("/Mounts", json!([]), "Configured mount is absent"),
+        ("/Mounts/0/RW", Value::Null, "RW mode is missing"),
+        ("/Mounts/0/Name", json!("other"), "differs from Compose"),
+        (
+            "/Mounts/0/Type",
+            json!("unsupported"),
+            "Unsupported observed mount type",
+        ),
+        (
+            "/HostConfig",
+            json!({"Mounts":[{"Target":"/data/db","VolumeOptions":{"Subpath":"child"}}]}),
+            "Volume subpath options",
+        ),
+        (
+            "/Mounts",
+            json!([{"Type":"volume","Name":"extra","Destination":"/extra","RW":true}]),
+            "cannot establish this volume's origin",
+        ),
+    ] {
+        let mut changed = regular.clone();
+        changed["Id"] = json!("replica-2");
+        changed["Name"] = json!("/fixture-db-2");
+        *changed.pointer_mut(field).unwrap() = value;
+        let report = inspect(desired.clone(), Some(json!([regular.clone(), changed])));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.message.contains(message)),
+            "{field}: {message}"
+        );
+        assert!(
+            report.findings.iter().all(|finding| {
+                finding.service.as_deref() == Some("db")
+                    && finding.container.as_deref() == Some("/fixture-db-2")
+            }),
+            "{field}: {message}"
+        );
+    }
+}
+
+#[test]
+fn empty_container_names_fall_back_to_ids_and_service_findings_stay_service_wide() {
+    let mut actual = container(
+        json!([{"Type":"volume","Name":"anonymous","Destination":"/data/db","RW":true}]),
+        json!({}),
+    );
+    actual[0]["Name"] = json!("");
+    actual[0]["Image"] = json!("sha256:other");
+    let report = inspect(
+        compose(json!([{"type":"volume","target":"/data/db"}])),
+        Some(actual),
+    );
+    assert_eq!(report.findings.len(), 2);
+    assert_eq!(report.findings[0].code, "CSA003");
+    assert!(report.findings[0].container.is_none());
+    assert_eq!(report.findings[1].code, "CSA005");
+    assert_eq!(
+        report.findings[1].container.as_deref(),
+        Some("aaaaaaaaaaaa")
+    );
+    assert!(report.validate_snapshot().is_ok());
+}
+
+#[test]
 fn proven_compose_oneoffs_are_excluded_from_normal_replicas() {
     let desired = compose(json!([{"type":"volume","source":"db","target":"/data/db"}]));
     let regular = container(
@@ -95,6 +315,11 @@ fn oneoff_labels_cannot_bypass_offline_project_association() {
         assert_eq!(report.exit_code(), 2);
         assert!(report.services[0].containers.is_empty());
         assert_eq!(report.findings.len(), 1);
+        assert_eq!(
+            report.findings[0].container.as_deref(),
+            Some("/fixture-db-1")
+        );
+        assert!(report.validate_snapshot().is_ok());
         assert!(
             report.findings[0]
                 .message
@@ -153,6 +378,52 @@ fn distinct_path_prefixes_are_not_parent_mounts() {
     );
     assert_eq!(report.findings[0].code, "CSA001");
     assert!(!report.findings.iter().any(|f| f.code == "CSA002"));
+}
+
+#[test]
+fn uncovered_image_volumes_name_one_configured_child_at_a_component_boundary() {
+    for (path, targets, child) in [
+        (
+            "/var/lib/postgresql",
+            vec!["/var/lib/postgresql/data"],
+            Some("/var/lib/postgresql/data"),
+        ),
+        (
+            "/data",
+            vec!["/data-a", "/data/z", "/data/a/nested"],
+            Some("/data/a/nested"),
+        ),
+        ("/", vec!["/z", "/a/data"], Some("/a/data")),
+        ("/data", vec!["/database", "/data-a"], None),
+        ("/data", vec!["/data-a", "/elsewhere/child"], None),
+    ] {
+        for targets in [targets.clone(), targets.into_iter().rev().collect()] {
+            let mounts: Vec<_> = targets
+                .iter()
+                .map(|target| json!({"type":"bind", "source":"/host", "target":target}))
+                .collect();
+            let desired = serde_json::from_value(compose(json!(mounts))).unwrap();
+            let images: Vec<Image> = serde_json::from_value(json!([
+                {"RepoTags":["audit-fixture:1"], "Config":{"Volumes":{path:{}}}}
+            ]))
+            .unwrap();
+            let report = audit(&desired, &images, None);
+            assert_eq!(report.findings.len(), 1);
+            let finding = &report.findings[0];
+            assert_eq!(finding.code, "CSA001");
+            assert_eq!(finding.target.as_deref(), Some(path));
+            if let Some(child) = child {
+                assert!(
+                    finding
+                        .message
+                        .contains(&format!("bind mount at {child} is below"))
+                );
+                assert_eq!(finding.message.matches("is below this volume").count(), 1);
+            } else {
+                assert!(!finding.message.contains("is below this volume"));
+            }
+        }
+    }
 }
 
 #[test]
@@ -1029,15 +1300,15 @@ fn reports_never_include_environment_values() {
 }
 
 #[test]
-fn configured_and_observed_subpaths_require_manual_review() {
+fn observed_subpath_differs_from_configured_volume_root() {
     let mut desired = compose(json!([{"type":"volume","source":"db","target":"/data/db"}]));
     let actual = container(
         json!([{"Type":"volume","Name":"fixture_db","Destination":"/data/db","RW":true}]),
-        json!({"Mounts":[{"Source":"fixture_db","Target":"/data/db","VolumeOptions":{"Subpath":"different"}}]}),
+        json!({"Mounts":[{"Type":"volume","Source":"fixture_db","Target":"/data/db","VolumeOptions":{"Subpath":"different"}}]}),
     );
-    assert_eq!(inspect(desired.clone(), Some(actual)).exit_code(), 2);
+    assert_eq!(inspect(desired.clone(), Some(actual)).exit_code(), 1);
     desired["services"]["db"]["volumes"][0]["volume"] = json!({"subpath":"expected"});
-    assert_eq!(inspect(desired, None).exit_code(), 2);
+    assert_eq!(inspect(desired, None).exit_code(), 0);
 }
 
 #[test]

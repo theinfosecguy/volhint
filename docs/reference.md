@@ -49,11 +49,16 @@ these read operations:
 docker compose [COMPOSE OPTIONS] config --format json
 docker context inspect --format '{{.Name}}' -- CONTEXT
 docker info --format '{{.ID}}'
+docker info --format '{"OperatingSystem":{{json .OperatingSystem}}}'
 docker compose [COMPOSE OPTIONS] config --images -- SERVICE
 docker image inspect -- IMAGE
 docker compose [COMPOSE OPTIONS] ps --all --quiet
 docker container inspect -- ID [...]
 ```
+
+Host operating-system metadata is queried only when inspected bind sources use
+`/host_mnt`, before the final daemon identity check. Only that formatted field is
+collected; full `docker info` output is never retained.
 
 Context metadata is checked only if Compose configuration fails with a nonempty
 `DOCKER_CONTEXT`. An invalid selected context receives context guidance before
@@ -90,6 +95,20 @@ volhint --compose resolved.json --images images.json \
   --containers containers.json --json
 ```
 
+For a Docker Desktop capture whose bind sources are rewritten in both
+`HostConfig` and `Mounts`, capture minimal metadata from the same daemon and pass
+it with `--daemon-info daemon.json`:
+
+```sh
+docker info --format '{"OperatingSystem":{{json .OperatingSystem}}}' > daemon.json
+volhint --compose resolved.json --images images.json \
+  --containers containers.json --daemon-info daemon.json --json
+```
+
+The metadata input is optional, uses the same bounded JSON reader, and is not
+included in the report. Only the exact `Docker Desktop` operating-system value
+establishes the additional rewrite proof. Unrelated Linux paths remain distinct.
+
 `--containers` is optional. Image and container inspections are JSON arrays;
 the Compose input must use resolved long mount syntax. Container association
 requires the Compose `name` and matching `com.docker.compose.service` and
@@ -124,6 +143,10 @@ option name.
 | `CSA007` | Unsupported or ambiguous configuration. |
 | `CSA100` | Explicit tmpfs is intentionally transient. |
 
+When an image volume lacks an exact or parent mount, `CSA001` also names one
+configured child mount, if present. That child does not cover the image volume;
+the report chooses the first child target in lexical order.
+
 Exit **0** means no warning was observed in the supported checks. Exit **1**
 means at least one warning. Exit **2** means invalid input, a command/I/O error,
 or incomplete evidence; incomplete evidence takes precedence over warnings.
@@ -133,12 +156,17 @@ been collected successfully.
 Text reports show configured mount paths and `ro`/`rw` modes, with
 `<anonymous>`, `<memory>`, or `<missing>` for absent sources. Terminal control
 characters in text reports and comparisons are escaped.
+Findings from deployed evidence name the affected container, using its ID when
+the name is empty. Their optional JSON `container` field preserves the raw
+identity. Service and image findings omit it; older saved reports still load.
 
-The JSON schema has `schema_version: 3`, `tool_version`, `project_name`, `daemon_id`, `complete`,
+The JSON schema has `schema_version: 4`, `tool_version`, `project_name`, `daemon_id`, `complete`,
 `actual_mounts_requested`, `services`, and `findings`. `complete` describes this
 check's evidence, not overall persistence safety. No deployed containers is a
 valid preflight state, and appears as an empty `containers` list. Without
 `--containers`, only the image/configuration comparison runs.
+When deployed evidence was requested but no containers are reported, text output
+suggests checking the Compose project and profile options.
 Containers with a case-insensitive `com.docker.compose.oneoff=true` label are
 excluded from normal service replicas after their project and service labels
 are checked. Missing, false or unrecognized one-off labels retain normal auditing.
@@ -147,14 +175,16 @@ are checked. Missing, false or unrecognized one-off labels retain normal auditin
 normalized Compose name and can be null when unknown offline. Live reports record
 the Docker daemon ID; offline reports have a null `daemon_id`. Observed mounts use
 `type`, matching configured mounts. Legacy schema 1 and 2 reports still load
-without provenance metadata and accept observed `kind`; supplying both names is
-rejected. Schema 3 validates provenance metadata. Known different daemon or
+without provenance metadata. Saved reports accept observed `kind`; supplying
+both names is rejected. Schemas 3 and 4 validate provenance metadata. Known different daemon or
 project identities cannot be compared when both reports requested deployed
 evidence. Preflight-only reports can compare configuration across daemons; a
 known project name change is reported as a `project` change with an empty service
 field.
 
-New baselines retain known project and daemon context. A known project change
+New schema 2 baselines retain known project and daemon context and optional
+copied-file declarations. Schema 1 baselines still load with empty copied-file
+context. A known project change
 requires reviewing warnings again. A known daemon change also requires review
 when both collections requested deployed evidence. Preflight and deployed reports
 can share reviewed logical warnings when their storage intent matches. Legacy
@@ -166,12 +196,34 @@ named engine volumes, deployed `containers[].image`, and configured/observed
 evidence: comparisons exit 2 and baselines cannot approve them. Omitted modes in
 Compose input retain Compose's read-write default.
 
+File-backed Compose secrets and configs appear as read-only configured bind
+mounts, with optional `declaration` containing their `kind` (`secret` or `config`)
+and Compose `source` key. Snapshots, comparisons and baselines retain that identity.
+Schema 4 adds optional `services[].copied_files` entries containing only a
+`declaration` (`kind` and logical `source` key) and canonical `target`. These record
+inline config and environment config/secret copy intent. They establish no bind
+mount and do not verify copied-file presence, contents, ownership or mode.
+Nonempty copied-file metadata requires report schema 4 and baseline schema 2.
+For file-backed mounts at an identical raw target, volumes take precedence over
+secrets, then configs. Repeated file-backed secret or config declarations use the last entry. Equivalent target
+spellings and duplicate explicit volume targets remain unknown.
+
 `volhint diff BEFORE.json AFTER.json [--json]` compares saved reports. Exit 1
 means changes and exit 2 means invalid or incomparable evidence.
 `volhint baseline REPORT.json` emits a versioned reviewed-warning baseline.
 Add `--baseline FILE` to live or offline audits to fail on new warnings while
 retaining all findings. Incomplete evidence still exits 2. See the
 [workflow recipes and matching rules](workflows.md).
+
+`volhint orphans BEFORE.json [--docker PATH] [--timeout SECONDS] [--json]`
+checks only proven anonymous volume names captured in a saved live report, using
+matching project and daemon metadata. It runs `docker volume inspect -- NAME`
+and `docker ps --all --quiet --filter volume=NAME`; the attachment query includes
+stopped containers and other projects. If inspection fails, a successful
+`docker volume ls --quiet --filter name=NAME` inventory must establish that the
+exact name is absent before it is treated as deleted. No deletion commands are run. Exit 0 means
+no orphan among captured candidates, 1 means an existing unattached candidate,
+and 2 means unknown or failed evidence. See the [lineage workflow](workflows.md#check-captured-anonymous-volumes-after-replacement).
 
 ## Deliberate limits
 
@@ -182,8 +234,32 @@ retaining all findings. Incomplete evidence still exits 2. See the
 - Linux container paths only. Path comparison uses components (`/data` is not
   `/database`); repeated separators and trailing slashes are normalized. `.` and
   `..` components are reported as unknown rather than guessed across symlinks.
-- Only bind, volume, and tmpfs mounts are assessed. Volume subpaths, `volumes_from`,
-  missing image configurations, and services without an available referenced
+  Host bind sources additionally accept absolute Windows drive paths and backslash-led
+  UNC paths. Drive letters and separators are normalized; UNC names retain their case.
+  Drive-relative paths, device namespaces, dot navigation and trailing dot/space
+  components are unsupported. Forward-slash-led paths retain Linux semantics.
+  Docker Desktop's `/host_mnt` prefix for absolute macOS sources and Windows drive to
+  `/run/desktop/mnt/host/<drive>` rewrites are recognized only when the inspected
+  bind declaration or proved inheritance establishes the matching host source.
+  When both inspected sources use `/host_mnt`, minimal daemon metadata must also
+  establish Docker Desktop. Reports retain the canonical host path, so saved
+  comparisons and reviewed baselines use the same source identity. Other rewrites,
+  missing declaration evidence and symlink equivalence require manual review.
+- Only bind, volume, and tmpfs mounts are assessed. Named volume subpaths are
+  compared using relative paths and inspected `HostConfig.Mounts.VolumeOptions`;
+  missing deployed options remain unknown. Rejected configured subpaths remain raw
+  evidence in incomplete saved reports and can be compared; they never establish
+  applied content or authorize a baseline. `volumes_from` uses supplied source
+  container inspections and `HostConfig.VolumesFrom` links, including recursive
+  inheritance. Before deployment, with no containers supplied or an empty capture,
+  it derives inherited intent from resolved Compose mounts and available source
+  image declarations. This establishes configuration, not deployed storage.
+  Direct mounts override inherited targets; later inheritance
+  sources override earlier ones. `ro` restricts access and `rw` preserves the
+  source's access mode. Missing sources, ambiguous replicas, cycles and excessive
+  depth remain unknown. External `container:` sources must be supplied in offline
+  inspections; live collection inspects only this Compose project's containers.
+  Missing image configurations and services without an available referenced
   local image produce incomplete reports.
 - Missing `RW` evidence makes the report incomplete rather than assuming that
   access modes match. For tmpfs, mode evidence can also come from Docker's
@@ -191,9 +267,15 @@ retaining all findings. Incomplete evidence still exits 2. See the
   is reported as unknown.
 - Duplicate observed mount targets, including equivalent normalized paths, make
   the report incomplete because the supplied evidence is ambiguous.
-- Additional observed mounts outside Compose `volumes` and image declarations
-  are reported as unassessed. Compose configs/secrets can legitimately generate
-  these mounts; Volhint does not interpret them.
+- File-backed Compose secrets and configs are compared by source path, target
+  and read-only mode. Linux defaults are `/run/secrets/<source>` for secrets and
+  `/<source>` for configs; relative custom targets use the same directories.
+  File contents, ownership and file permission bits are not inspected. Inline
+  configs and environment configs/secrets record copy intent separately; they do
+  not cover image volumes or become inherited mounts. External, driver and
+  ambiguous definitions remain unknown because their storage cannot be established.
+  Additional undeclared mounts remain
+  unassessed, including mounts under `/run/secrets`.
 - A volume's name shape never determines its origin. Actual `HostConfig` and
   `Config.Volumes` evidence distinguish anonymous storage from an explicit or
   reused volume. Named-volume classification requires the observed engine name

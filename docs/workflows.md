@@ -99,3 +99,44 @@ volume names, though it omits environment values and finding messages. CI should
 use a reviewed baseline file and must not regenerate it automatically during
 the check. JSON reports and exit codes work with existing CI runners; no separate
 service or hosted account is required.
+
+## Check captured anonymous volumes after replacement
+
+Save a live report before replacing or removing containers, then use the same
+Docker connection to check the captured anonymous volume names:
+
+```sh
+volhint --live -f compose.yaml --json > before.json
+# Replace containers through your usual deployment process.
+volhint orphans before.json --json
+```
+
+This command requires a saved project name, Docker daemon identity and deployed
+mount evidence. Older or offline reports without daemon identity cannot establish
+this lineage; capture a new live report before replacement. The live daemon must
+match the saved identity at the start and end of collection.
+
+Only mounts recorded as proven `anonymous_volume` candidates are considered.
+Names are deduplicated; named volumes, uncertain origins, and unrelated daemon
+volumes are excluded. Volhint inspects each exact candidate and lists every
+container attached to it, including stopped containers and other projects.
+A candidate is reported as an orphan only when its volume exists and no current
+container attachment is listed. After an inspection failure, a successful filtered
+volume listing can establish that the captured name is absent. Such a deleted
+candidate is clear. Failed or malformed listings, or a name that remains present
+despite failed inspection, remain unknown.
+
+JSON contains `schema_version: 1`, `complete`, `project_name`, `daemon_id`,
+`candidate_count`, `orphans` (volume names), and `uncertainties`. Exit 0 means no
+orphans among the captured candidates; exit 1 means at least one orphan; exit 2
+means incomplete or failed evidence. An incomplete input report keeps the result
+incomplete even when some captured orphans are established. Zero candidates is
+reported explicitly and does not establish a complete project or daemon inventory.
+`--docker PATH`, `--timeout SECONDS`, long-option equals values and one stdin
+report (`-`) follow the audit command's bounds. All Docker commands share the
+collection deadline and combined inspection output is limited to 64 MiB.
+
+This check does not delete or prune anything, determine whether data is useful,
+or establish permission to remove it. Volume names can be reused, and attachment
+state can change after listing; review the deployment and data before taking
+any action. Reports expose volume and project names; keep captures private.

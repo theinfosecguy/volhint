@@ -1,6 +1,7 @@
 mod docker;
 mod guidance;
 mod input;
+mod orphans;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -15,7 +16,7 @@ use std::time::Duration;
 
 use volhint::baseline::{Baseline, BaselineSummary};
 use volhint::compare::{Comparison, compare};
-use volhint::{Compose, Container, Image, Report, audit};
+use volhint::{Compose, Container, DaemonInfo, Image, Report, audit_with_daemon_info};
 
 static STDIN_READ: AtomicBool = AtomicBool::new(false);
 
@@ -28,12 +29,14 @@ const HELP: &str = concat!(
 Read-only checks of image-declared volumes, resolved Compose mounts and optional deployed mounts.
 
 Offline:
-  volhint --compose resolved.json --images images.json [--containers containers.json] [--json]
+  volhint --compose resolved.json --images images.json [--containers containers.json] [--daemon-info daemon.json] [--json]
 Live (local images only, never pulls or starts containers):
   volhint --live [-f compose.yaml] [-f override.yaml] [COMPOSE OPTIONS] [--docker PATH] [--timeout SECONDS] [--json]
   Compose options: -p/--project-name NAME, --profile NAME, --env-file FILE, --project-directory DIR
 Compare saved reports:
   volhint diff before.json after.json [--json]
+Check captured anonymous volumes after replacement:
+  volhint orphans before.json [--docker PATH] [--timeout SECONDS] [--json]
 Review existing warnings for CI:
   volhint baseline report.json > reviewed.json
   volhint --live -f compose.yaml --baseline reviewed.json [--json]
@@ -56,6 +59,7 @@ struct Args {
     compose: Option<PathBuf>,
     images: Option<PathBuf>,
     containers: Option<PathBuf>,
+    daemon_info: Option<PathBuf>,
     baseline: Option<PathBuf>,
     docker: Option<PathBuf>,
     files: Vec<PathBuf>,
@@ -98,6 +102,7 @@ fn is_option(value: &OsStr) -> bool {
                 | "--compose"
                 | "--images"
                 | "--containers"
+                | "--daemon-info"
                 | "--baseline"
                 | "--docker"
                 | "-f"
@@ -145,8 +150,8 @@ fn arguments() -> Result<Option<Args>, String> {
                 }
             }
             Some(
-                option @ ("--compose" | "--images" | "--containers" | "--baseline" | "--docker"
-                | "-f"),
+                option @ ("--compose" | "--images" | "--containers" | "--daemon-info"
+                | "--baseline" | "--docker" | "-f"),
             ) => {
                 let path = attached
                     .map(OsStr::to_os_string)
@@ -167,6 +172,11 @@ fn arguments() -> Result<Option<Args>, String> {
                     "--containers" => {
                         if args.containers.replace(path.into()).is_some() {
                             return Err("--containers can only be supplied once.".into());
+                        }
+                    }
+                    "--daemon-info" => {
+                        if args.daemon_info.replace(path.into()).is_some() {
+                            return Err("--daemon-info can only be supplied once.".into());
                         }
                     }
                     "--baseline" => {
@@ -217,7 +227,11 @@ fn arguments() -> Result<Option<Args>, String> {
         }
     }
     if args.live {
-        if args.compose.is_some() || args.images.is_some() || args.containers.is_some() {
+        if args.compose.is_some()
+            || args.images.is_some()
+            || args.containers.is_some()
+            || args.daemon_info.is_some()
+        {
             return Err("Live mode does not accept offline JSON inputs.".into());
         }
     } else if args.compose.is_none()
@@ -481,8 +495,25 @@ fn live(args: &Args) -> Result<Report, String> {
             "container inspection",
         )?
     };
+    let daemon_info = if containers.iter().any(Container::has_desktop_bind_candidate) {
+        Some(parse::<DaemonInfo>(
+            &docker.checked(
+                &[
+                    "info",
+                    "--format",
+                    r#"{"OperatingSystem":{{json .OperatingSystem}}}"#,
+                ]
+                .map(str::to_owned),
+                "Docker host operating system",
+            )?,
+            "daemon information",
+        )?)
+    } else {
+        None
+    };
     check_daemon(&docker, &daemon_id)?;
-    let mut report = audit(&compose, &images, Some(&containers));
+    let mut report =
+        audit_with_daemon_info(&compose, &images, Some(&containers), daemon_info.as_ref());
     report.daemon_id = Some(daemon_id);
     docker.check("storage analysis")?;
     Ok(report)
@@ -497,6 +528,11 @@ fn display(report: &Report, baseline: Option<&BaselineSummary>) -> String {
         out.push_str(&format!("\n{}\n", service.service.escape_debug()));
         for mount in &service.configured_mounts {
             out.push_str(&format!("  configured {mount}\n"));
+        }
+        for entry in &service.copied_files {
+            out.push_str(&format!(
+                "  {entry} (declaration only; presence, contents and file mode are not checked)\n"
+            ));
         }
         if let Some(paths) = &service.image_volumes {
             for path in paths {
@@ -519,9 +555,17 @@ fn display(report: &Report, baseline: Option<&BaselineSummary>) -> String {
             out.push_str("  no deployed container matched this service; actual mounts were not compared. For live inspection, check the selected project, profiles and Docker context.\n");
         }
     }
+    if report.actual_mounts_requested
+        && report
+            .services
+            .iter()
+            .all(|service| service.containers.is_empty())
+    {
+        out.push_str("\nNo deployed containers were reported. Check the Compose project and profile options; configuration and image checks are shown above.\n");
+    }
     for (index, finding) in report.findings.iter().enumerate() {
         out.push_str(&format!(
-            "\n[{} {}{}] {}{}: {}\n",
+            "\n[{} {}{}] {}{}{}: {}\n",
             finding.level,
             finding.code,
             baseline
@@ -536,6 +580,12 @@ fn display(report: &Report, baseline: Option<&BaselineSummary>) -> String {
                 .as_deref()
                 .unwrap_or("project")
                 .escape_debug(),
+            finding
+                .container
+                .as_ref()
+                .filter(|_| finding.service.is_some())
+                .map(|container| format!(" container {}", container.escape_debug()))
+                .unwrap_or_default(),
             finding
                 .target
                 .as_ref()
@@ -588,7 +638,33 @@ fn display_change_value(area: &str, value: &serde_json::Value) -> String {
             .to_string()
     };
     match area {
-        "service" => format!("image {} (inspected {})", text("image"), text("image_id")),
+        "service" => {
+            let mut description =
+                format!("image {} (inspected {})", text("image"), text("image_id"));
+            if let Some(references) = value["volumes_from"]
+                .as_array()
+                .filter(|values| !values.is_empty())
+            {
+                description.push_str(&format!(
+                    "; volumes from {}",
+                    references
+                        .iter()
+                        .map(|reference| reference
+                            .as_str()
+                            .unwrap_or("<unknown>")
+                            .escape_debug()
+                            .to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            description
+        }
+        "copied_file" => format!(
+            "copied {} {} (declaration only)",
+            text("kind"),
+            text("source")
+        ),
         "configured_mount" | "observed_mount" => {
             let mode = match value["read_only"].as_bool() {
                 Some(true) => "read-only",
@@ -610,6 +686,19 @@ fn display_change_value(area: &str, value: &serde_json::Value) -> String {
             }
             if value["classification"].is_string() {
                 description.push_str(&format!("; origin {}", text("classification")));
+            }
+            if value["subpath"].is_string() {
+                description.push_str(&format!("; subpath {}", text("subpath")));
+            }
+            if let Some(kind) = value["declaration"]["kind"].as_str() {
+                description.push_str(&format!(
+                    "; {} {}",
+                    kind.escape_debug(),
+                    value["declaration"]["source"]
+                        .as_str()
+                        .unwrap_or("<unknown>")
+                        .escape_debug()
+                ));
             }
             description
         }
@@ -723,6 +812,79 @@ fn saved_command(command: &str) -> Result<i32, String> {
     })
 }
 
+fn orphans_command() -> Result<i32, String> {
+    let mut report_path = None;
+    let mut docker_path = None;
+    let mut timeout = None;
+    let mut json = false;
+    let mut arguments = env::args_os().skip(2);
+    while let Some(arg) = arguments.next() {
+        let (option, attached) = option_parts(&arg);
+        match option.to_str() {
+            Some("--help" | "-h") if attached.is_none() => {
+                io::stdout()
+                    .write_all(HELP.as_bytes())
+                    .map_err(|_| "Could not write help.")?;
+                return Ok(0);
+            }
+            Some("--version") if attached.is_none() => return version(),
+            Some("--json") if attached.is_none() && !json => json = true,
+            Some("--timeout") => {
+                let seconds = attached
+                    .map(OsStr::to_os_string)
+                    .or_else(|| arguments.next())
+                    .and_then(|value| value.to_str().and_then(|value| value.parse::<u64>().ok()))
+                    .filter(|seconds| (1..=3600).contains(seconds))
+                    .ok_or("--timeout requires an integer from 1 to 3600 seconds.")?;
+                if timeout.replace(Duration::from_secs(seconds)).is_some() {
+                    return Err("--timeout can only be supplied once.".to_owned());
+                }
+            }
+            Some("--docker") => {
+                let path = attached
+                    .map(OsStr::to_os_string)
+                    .or_else(|| arguments.next())
+                    .filter(|path| !path.is_empty() && (attached.is_some() || !is_option(path)))
+                    .ok_or("--docker requires an executable path.")?;
+                if docker_path.replace(PathBuf::from(path)).is_some() {
+                    return Err("--docker can only be supplied once.".to_owned());
+                }
+            }
+            _ if arg != "-" && arg.as_encoded_bytes().starts_with(b"-") => {
+                return Err(format!(
+                    "Unknown option {:?} for orphan checks. Use --help for usage.",
+                    option
+                ));
+            }
+            _ => {
+                if report_path.replace(PathBuf::from(arg)).is_some() {
+                    return Err("orphans requires one saved live audit report.".to_owned());
+                }
+            }
+        }
+    }
+    let timeout = timeout.unwrap_or(Duration::from_secs(30));
+    let before: Report = read(
+        &report_path.ok_or("orphans requires one saved live audit report.")?,
+        "saved audit report",
+        timeout,
+    )?;
+    let docker = docker::Docker::new(
+        docker_path
+            .as_deref()
+            .unwrap_or(std::path::Path::new("docker")),
+        timeout,
+    )?;
+    let report = orphans::collect(&before, &docker)?;
+    let mut stdout = io::stdout().lock();
+    if json {
+        write_json(&report, &mut stdout)?;
+    } else {
+        write_text(&report.display(), &mut stdout)?;
+    }
+    Ok(report.exit_code())
+}
+
 #[derive(Serialize)]
 struct BaselineAudit<'a> {
     #[serde(flatten)]
@@ -732,6 +894,9 @@ struct BaselineAudit<'a> {
 
 fn run() -> Result<i32, String> {
     let first = env::args_os().nth(1);
+    if first.as_deref() == Some(OsStr::new("orphans")) {
+        return orphans_command();
+    }
     if let Some(command @ ("diff" | "baseline")) = first.as_deref().and_then(|arg| arg.to_str()) {
         return saved_command(command);
     }
@@ -763,7 +928,17 @@ fn run() -> Result<i32, String> {
             .as_ref()
             .map(|p| read(p, "container inspection", timeout))
             .transpose()?;
-        audit(&compose, &images, containers.as_deref())
+        let daemon_info: Option<DaemonInfo> = args
+            .daemon_info
+            .as_ref()
+            .map(|path| read(path, "daemon information", timeout))
+            .transpose()?;
+        audit_with_daemon_info(
+            &compose,
+            &images,
+            containers.as_deref(),
+            daemon_info.as_ref(),
+        )
     };
     let assessment = args
         .baseline
