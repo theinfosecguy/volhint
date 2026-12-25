@@ -72,8 +72,8 @@ names and input ordering. Changed context requires reviewing all warnings for
 that service again. Reattaching an anonymous volume explicitly can change its
 reported origin even when its data survives; that also requires review.
 
-Incomplete evidence, unknown findings, malformed baselines and missing image or
-mount metadata cannot be approved by a baseline. Regenerate older captures with
+Incomplete evidence, unknown findings and malformed baselines cannot be approved.
+Warnings with missing image or mount metadata cannot be approved by a baseline. Regenerate older captures with
 the current version. Baseline application errors produce exit 2 without a
 report; rerun without `--baseline` to inspect the audit findings.
 
