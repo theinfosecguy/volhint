@@ -733,6 +733,43 @@ fn targetless_drift_reviews_follow_inherited_reference_intent() {
 }
 
 #[test]
+fn missing_images_do_not_hide_known_inherited_reference_changes() {
+    let mut configured = desired();
+    configured["services"]["other"] = configured["services"]["source"].clone();
+    configured["services"]["app"]["image"] = json!("missing:1");
+    let original = inspect(configured.clone(), None);
+    configured["services"]["app"]["volumes_from"] = json!(["other"]);
+    let changed = inspect(configured, None);
+    assert!(!original.complete && !changed.complete);
+    assert_eq!(
+        serde_json::to_value(&app(&original).configured_mounts).unwrap(),
+        serde_json::to_value(&app(&changed).configured_mounts).unwrap()
+    );
+    for (before, after, first, second) in [
+        (&original, &changed, "source:rw", "other:rw"),
+        (&changed, &original, "other:rw", "source:rw"),
+    ] {
+        let comparison = compare(before, after).unwrap();
+        assert_eq!(comparison.exit_code(), 2);
+        assert_eq!(comparison.changes.len(), 1);
+        let change = &comparison.changes[0];
+        assert_eq!(change.area, "service");
+        assert_eq!(change.service, "app");
+        assert_eq!(
+            change.before.as_ref().unwrap()["volumes_from"],
+            json!([first])
+        );
+        assert_eq!(
+            change.after.as_ref().unwrap()["volumes_from"],
+            json!([second])
+        );
+        assert!(change.before.as_ref().unwrap()["image_id"].is_null());
+        assert!(change.after.as_ref().unwrap()["image_id"].is_null());
+    }
+    assert!(compare(&original, &original).unwrap().changes.is_empty());
+}
+
+#[test]
 fn preflight_derives_recursive_configured_intent_without_deployed_containers() {
     for actual in [None, Some(json!([]))] {
         let report = inspect(desired(), actual);

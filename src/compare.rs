@@ -395,6 +395,7 @@ pub fn compare(before: &Report, after: &Report) -> Result<Comparison, String> {
         let after_state = after.map(|service| service_state(service, &mut comparison));
         if before.zip(after).is_none_or(|(before, after)| {
             before.image != after.image
+                || before.volumes_from != after.volumes_from
                 || before
                     .image_id
                     .as_ref()
