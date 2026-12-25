@@ -41,7 +41,6 @@ See the [PostgreSQL 18 example](docs/postgresql.md) for a version-specific case.
 
 ## Quick start
 
-Published binary archives are listed under [Releases](https://github.com/theinfosecguy/volhint/releases).
 From a checkout, with Rust 1.88 or newer:
 
 ```sh

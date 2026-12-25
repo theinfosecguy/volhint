@@ -110,9 +110,12 @@ python3 scripts/package.py --binary target/release/volhint \
 ```
 
 Use the target matching the actual build; the packager does not cross-compile.
-It refuses existing output files and mismatched version tags. The release
-workflow builds and tests Linux x86_64/ARM64, macOS ARM64 and Windows x86_64 on
-native runners. Manual runs upload archives as workflow artifacts. A matching
+It checks the executable format, CPU and platform headers before creating output,
+and refuses existing output files and mismatched version tags. GNU Linux builds
+must use the target's GNU loader; the musl build must be statically linked.
+The release workflow builds and tests GNU Linux x86_64/ARM64, static Linux x86_64,
+macOS x86_64/ARM64 and Windows x86_64 on native runners. Manual runs upload
+archives as workflow artifacts. A matching
 version tag additionally prepares a **draft** GitHub release for review; publish
 it after verifying the checks and archives. A successful local package test does
 not establish that the hosted release matrix passed.
@@ -122,7 +125,9 @@ extract it with `tar -xzf`, and install `volhint` into a directory on `PATH`.
 For macOS use `shasum -a 256` to compare the published hash; for Windows use
 PowerShell `Get-FileHash -Algorithm SHA256` and extract the ZIP. The archives
 include the license and usage documentation. Linux GNU builds depend on the
-runner's libc; test on the oldest environment you intend to support.
+runner's libc; test on the oldest environment you intend to support. The static
+musl archive avoids that GNU libc requirement. No crates.io publication is
+performed by this workflow; install from the checkout until a release is published.
 
 ## Where changes belong
 
