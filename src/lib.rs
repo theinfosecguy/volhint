@@ -910,18 +910,14 @@ fn configured_mounts(
                     target: match normalize_path(&target) {
                         Ok(target) => target,
                         Err(reason) => {
-                            report.finding("VH007",
-                                Some(name),
-                                None,
-                                Some(&target),
-                                reason,
-                            );
+                            report.finding("VH007", Some(name), None, Some(&target), reason);
                             continue;
                         }
                     },
                 };
                 if !entry.valid() || !copied_targets.insert(entry.target.clone()) {
-                    report.finding("VH007",
+                    report.finding(
+                        "VH007",
                         Some(name),
                         None,
                         Some(&entry.target),

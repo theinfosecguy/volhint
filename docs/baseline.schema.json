@@ -1,13 +1,13 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/theinfosecguy/volhint/main/docs/baseline.schema.json",
-  "title": "Volhint reviewed baseline schema 1",
+  "title": "Volhint reviewed baseline schema 2",
   "description": "Current baseline command output. Audit and baseline JSON have distinct mount and context shapes. Legacy CSA aliases remain accepted input, not current output. Runtime baseline validation also checks identities, canonical paths, uniqueness and evidence consistency.",
   "type": "object",
   "additionalProperties": false,
   "properties": {
     "schema_version": {
-      "const": 1
+      "const": 2
     },
     "actual_mounts_requested": {
       "type": "boolean"
@@ -88,6 +88,13 @@
           "items": {
             "$ref": "#/$defs/container"
           }
+        },
+        "copied_files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/copiedFile"
+          },
+          "maxItems": 100000
         }
       },
       "required": [
@@ -253,6 +260,22 @@
       "required": [
         "kind",
         "source"
+      ]
+    },
+    "copiedFile": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "declaration": {
+          "$ref": "#/$defs/fileDeclaration"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "declaration",
+        "target"
       ]
     }
   }

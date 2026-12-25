@@ -52,7 +52,8 @@
             "configured_mount",
             "image_volume",
             "observed_mount",
-            "container_image"
+            "container_image",
+            "copied_file"
           ]
         },
         "service": {
@@ -340,6 +341,39 @@
                   },
                   {
                     "type": "string"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "area": {
+                "const": "copied_file"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "before": {
+                "anyOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/$defs/fileDeclaration"
+                  }
+                ]
+              },
+              "after": {
+                "anyOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/$defs/fileDeclaration"
                   }
                 ]
               }

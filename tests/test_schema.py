@@ -23,7 +23,7 @@ class ReportSchemaTests(unittest.TestCase):
         Draft202012Validator.check_schema(schema)
         self.validator = Draft202012Validator(schema)
         self.report = {
-            'schema_version': 3, 'tool_version': '0.2.0', 'project_name': None,
+            'schema_version': 4, 'tool_version': '0.2.0', 'project_name': None,
             'daemon_id': None, 'complete': True, 'actual_mounts_requested': False,
             'services': [{'service': 'db', 'image': 'fixture:1', 'image_volumes': ['/data'],
                           'configured_mounts': [{'type': 'volume', 'source': 'db',
@@ -81,6 +81,15 @@ class ReportSchemaTests(unittest.TestCase):
         mount = self.report['services'][0]['containers'][0]['mounts'][0]
         mount['kind'] = mount.pop('type')
         self.assertFalse(self.validator.is_valid(self.report))
+
+    def test_copied_file_metadata_has_no_payload_fields(self):
+        self.report['services'][0]['copied_files'] = [{
+            'declaration': {'kind': 'config', 'source': 'entry'}, 'target': '/entry'}]
+        self.validator.validate(self.report)
+        for key in ['content', 'environment', 'hash']:
+            invalid = copy.deepcopy(self.report)
+            invalid['services'][0]['copied_files'][0][key] = 'PRIVATE_VALUE'
+            self.assertFalse(self.validator.is_valid(invalid))
 
     def actual_cli_reports(self, output_format):
         with tempfile.TemporaryDirectory(prefix='volhint-schema-') as directory:
@@ -194,7 +203,7 @@ class OtherOutputSchemaTests(unittest.TestCase):
                              f'https://raw.githubusercontent.com/theinfosecguy/volhint/main/docs/{name}.schema.json')
             self.validators[name] = Draft202012Validator(schema)
         self.baseline = {
-            'schema_version': 1, 'actual_mounts_requested': True,
+            'schema_version': 2, 'actual_mounts_requested': True,
             'project_name': 'fixture', 'daemon_id': 'fixture-daemon',
             'services': [{'service': 'db', 'context': {
                 'image': 'fixture:1', 'image_id': 'sha256:fixture', 'image_volumes': ['/data'],
@@ -212,6 +221,7 @@ class OtherOutputSchemaTests(unittest.TestCase):
 
     def test_comparison_schema_covers_each_evidence_shape(self):
         values = {
+            'copied_file': {'kind': 'config', 'source': 'entry'},
             'project': 'fixture', 'image_volume': '/data', 'container_image': 'sha256:fixture',
             'service': {'image': 'fixture:1', 'image_id': 'sha256:fixture', 'volumes_from': []},
             'configured_mount': {'type': 'bind', 'source': '/host', 'resolved_source': None,
@@ -238,7 +248,7 @@ class OtherOutputSchemaTests(unittest.TestCase):
 
     def test_baseline_schema_preserves_distinct_context_and_mount_fields(self):
         self.validators['baseline'].validate(self.baseline)
-        for mutate in [lambda r: r.update(schema_version=2),
+        for mutate in [lambda r: r.update(schema_version=1),
                        lambda r: r['services'][0]['warnings'][0].update(code='CSA005'),
                        lambda r: r['services'][0]['warnings'][0].update(count=0),
                        lambda r: r['services'][0]['context'].update(image_id=None),
@@ -246,6 +256,15 @@ class OtherOutputSchemaTests(unittest.TestCase):
                        lambda r: r['services'][0]['context']['configured_mounts'][0].update(read_only=0)]:
             invalid = copy.deepcopy(self.baseline)
             mutate(invalid)
+            self.assertFalse(self.validators['baseline'].is_valid(invalid))
+
+    def test_copied_file_metadata_has_no_payload_fields(self):
+        entry = {'declaration': {'kind': 'config', 'source': 'entry'}, 'target': '/entry'}
+        self.baseline['services'][0]['context']['copied_files'] = [entry]
+        self.validators['baseline'].validate(self.baseline)
+        for key in ['content', 'environment', 'hash']:
+            invalid = copy.deepcopy(self.baseline)
+            invalid['services'][0]['context']['copied_files'][0][key] = 'PRIVATE_VALUE'
             self.assertFalse(self.validators['baseline'].is_valid(invalid))
 
     def test_orphan_schema_accepts_partial_evidence_and_rejects_wrong_types(self):
@@ -258,6 +277,49 @@ class OtherOutputSchemaTests(unittest.TestCase):
             invalid = copy.deepcopy(self.orphans)
             mutate(invalid)
             self.assertFalse(self.validators['orphans'].is_valid(invalid))
+
+    @unittest.skipUnless(os.environ.get('VOLHINT_BINARY'), 'set VOLHINT_BINARY to validate actual CLI output')
+    def test_actual_copied_file_audit_baseline_and_changes_match_schemas(self):
+        with tempfile.TemporaryDirectory(prefix='copied-schema-') as temporary:
+            directory = Path(temporary)
+            compose = json.loads((ROOT / 'tests/fixtures/shadowed-compose.json').read_text())
+            compose['services']['db']['configs'] = ['settings']
+            compose['services']['db']['secrets'] = ['token']
+            compose['configs'] = {'settings': {'content': 'PRIVATE_CONTENT'}}
+            compose['secrets'] = {'token': {'environment': 'PRIVATE_ENVIRONMENT'}}
+            source = directory / 'compose.json'
+            source.write_text(json.dumps(compose))
+            output = subprocess.run([os.environ['VOLHINT_BINARY'], '--compose', str(source), '--images',
+                                     str(ROOT / 'tests/fixtures/images.json'), '--containers',
+                                     str(ROOT / 'tests/fixtures/shadowed-containers.json'), '--json'],
+                                    capture_output=True, timeout=30)
+            self.assertEqual(output.returncode, 1, output.stderr)
+            self.assertNotIn(b'PRIVATE_', output.stdout + output.stderr)
+            before = json.loads(output.stdout)
+            self.validators['report'].validate(before)
+            self.assertEqual(len(before['services'][0]['copied_files']), 2)
+            before_path, after_path = directory / 'before.json', directory / 'after.json'
+            before_path.write_text(json.dumps(before))
+            output = subprocess.run([os.environ['VOLHINT_BINARY'], 'baseline', str(before_path)],
+                                    capture_output=True, timeout=30)
+            self.assertEqual(output.returncode, 0, output.stderr)
+            baseline = json.loads(output.stdout)
+            self.validators['baseline'].validate(baseline)
+            self.assertEqual(baseline['services'][0]['context']['copied_files'],
+                             before['services'][0]['copied_files'])
+            after = copy.deepcopy(before)
+            after['services'][0]['copied_files'][0]['declaration']['source'] = 'renamed'
+            after_path.write_text(json.dumps(after))
+            for output_format in ['--json', '--sarif']:
+                output = subprocess.run([os.environ['VOLHINT_BINARY'], 'diff', str(before_path),
+                                         str(after_path), output_format], capture_output=True, timeout=30)
+                self.assertEqual(output.returncode, 1, output.stderr)
+                result = json.loads(output.stdout)
+                if output_format == '--json':
+                    self.validators['diff'].validate(result)
+                    self.assertEqual([change['area'] for change in result['changes']], ['copied_file'])
+                elif os.environ.get('SARIF_SCHEMA_PATH'):
+                    Draft7Validator(json.loads(Path(os.environ['SARIF_SCHEMA_PATH']).read_text())).validate(result)
 
     @unittest.skipUnless(os.environ.get('VOLHINT_BINARY'), 'set VOLHINT_BINARY to validate actual CLI output')
     def test_actual_diff_and_baseline_output_matches_schemas_and_sarif(self):

@@ -63,7 +63,7 @@ fn desktop_bind_aliases_require_matching_declared_source_evidence() {
             let report = inspect(desired.clone(), Some(actual.clone()));
             assert!(report.complete, "{kind} {source}");
             assert_eq!(report.findings.len(), 1, "{kind} {source}");
-            assert_eq!(report.findings[0].code, "CSA003");
+            assert_eq!(report.findings[0].code, "VH003");
             assert_eq!(
                 report.services[0].containers[0].mounts[0].source.as_deref(),
                 Some(volhint::normalize_bind_source(source).unwrap().as_str())
@@ -113,7 +113,7 @@ fn desktop_bind_aliases_require_matching_declared_source_evidence() {
                     changed
                         .findings
                         .iter()
-                        .any(|finding| finding.code == "CSA005"),
+                        .any(|finding| finding.code == "VH005"),
                     "{kind} {source} {change}"
                 );
             }
@@ -131,7 +131,7 @@ fn desktop_bind_aliases_require_matching_declared_source_evidence() {
         report
             .findings
             .iter()
-            .any(|finding| finding.code == "CSA005")
+            .any(|finding| finding.code == "VH005")
     );
 }
 
