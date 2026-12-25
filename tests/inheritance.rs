@@ -703,7 +703,7 @@ fn targetless_drift_reviews_follow_inherited_reference_intent() {
     let original = inspect(configured.clone(), Some(actual.clone()));
     assert_eq!(original.exit_code(), 1);
     assert_eq!(original.findings.len(), 1);
-    assert_eq!(original.findings[0].code, "CSA005");
+    assert_eq!(original.findings[0].code, "VH005");
     assert!(original.findings[0].target.is_none());
     let baseline = Baseline::from_report(&original).unwrap();
     assert_eq!(baseline.apply(&original).unwrap().existing_warnings, 1);
@@ -942,7 +942,7 @@ fn unresolved_sources_do_not_hide_known_inherited_reference_changes() {
             assert_eq!(app(report).volumes_from, [reference]);
             assert!(app(report).configured_mounts.is_empty());
             assert!(report.findings.iter().any(
-                |finding| finding.code == "CSA007" && finding.service.as_deref() == Some("app")
+                |finding| finding.code == "VH007" && finding.service.as_deref() == Some("app")
             ));
             assert!(Baseline::from_report(report).is_err());
             report.validate_snapshot().unwrap();
