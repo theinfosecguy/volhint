@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 
 try:
@@ -80,17 +81,102 @@ class ReportSchemaTests(unittest.TestCase):
         mount['kind'] = mount.pop('type')
         self.assertFalse(self.validator.is_valid(self.report))
 
+    def actual_cli_reports(self, output_format):
+        with tempfile.TemporaryDirectory(prefix='volhint-schema-') as directory:
+            directory = Path(directory)
+            compose = json.loads((ROOT / 'tests/fixtures/shadowed-compose.json').read_text())
+            compose['services']['unknown'] = {'image': 'missing:1'}
+            unknown = directory / 'unknown.json'
+            unknown.write_text(json.dumps(compose))
+            inherited = directory / 'inherited.json'
+            inherited.write_text(json.dumps({
+                'name': 'fixture', 'services': {
+                    'source': {'image': 'audit-fixture:1', 'volumes': [{
+                        'type': 'volume', 'source': 'data', 'target': '/data/db',
+                        'volume': {'subpath': 'tree/child'},
+                    }]},
+                    'app': {'image': 'audit-fixture:1', 'volumes_from': ['source:ro']},
+                }, 'volumes': {'data': {'name': 'fixture_data'}},
+            }))
+            containers = directory / 'inherited-containers.json'
+            containers.write_text(json.dumps([{
+                'Id': name + '-id', 'Name': '/fixture-' + name + '-1', 'Image': 'sha256:fixture',
+                'Config': {'Labels': {'com.docker.compose.project': 'fixture',
+                                      'com.docker.compose.service': name},
+                           'Volumes': {'/data/db': {}}},
+                'HostConfig': {'Mounts': [{
+                    'Type': 'volume', 'Source': 'fixture_data', 'Target': '/data/db',
+                    'ReadOnly': False, 'VolumeOptions': {'Subpath': 'tree/child'},
+                }]} if name == 'source' else {'VolumesFrom': ['source-id:ro']},
+                'Mounts': [{'Type': 'volume', 'Name': 'fixture_data',
+                            'Destination': '/data/db', 'RW': name == 'source'}],
+            } for name in ['source', 'app']]))
+            for label, compose, observed, expected in [
+                ('warning', ROOT / 'tests/fixtures/shadowed-compose.json',
+                 ROOT / 'tests/fixtures/shadowed-containers.json', 1),
+                ('unknown', unknown, ROOT / 'tests/fixtures/shadowed-containers.json', 2),
+                ('inherited', inherited, containers, 0),
+            ]:
+                command = [os.environ['VOLHINT_BINARY'], '--compose', str(compose),
+                           '--images', str(ROOT / 'tests/fixtures/images.json'),
+                           '--containers', str(observed), output_format]
+                output = subprocess.run(command, check=False, capture_output=True, timeout=30)
+                self.assertEqual(output.returncode, expected, (label, output.stderr))
+                yield label, json.loads(output.stdout)
+
     @unittest.skipUnless(os.environ.get('VOLHINT_BINARY'), 'set VOLHINT_BINARY to validate actual CLI output')
-    def test_actual_cli_output_matches_published_schema_and_optional_sarif_standard(self):
-        command = [os.environ['VOLHINT_BINARY'], '--compose', str(ROOT / 'tests/fixtures/shadowed-compose.json'),
-                   '--images', str(ROOT / 'tests/fixtures/images.json'),
-                   '--containers', str(ROOT / 'tests/fixtures/shadowed-containers.json')]
-        output = subprocess.run(command + ['--json'], check=False, capture_output=True, timeout=30)
-        self.assertEqual(output.returncode, 1, output.stderr)
-        self.validator.validate(json.loads(output.stdout))
-        if os.environ.get('SARIF_SCHEMA_PATH'):
-            schema = json.loads(Path(os.environ['SARIF_SCHEMA_PATH']).read_text())
-            Draft7Validator.check_schema(schema)
-            output = subprocess.run(command + ['--sarif'], check=False, capture_output=True, timeout=30)
-            self.assertEqual(output.returncode, 1, output.stderr)
-            Draft7Validator(schema).validate(json.loads(output.stdout))
+    def test_actual_declared_file_keys_keep_incomplete_reports_schema_valid(self):
+        with tempfile.TemporaryDirectory(prefix='declaration-schema-') as temporary:
+            directory = Path(temporary)
+            images = directory / 'images.json'
+            images.write_text(json.dumps([{'Id': 'sha256:fixture', 'RepoTags': ['fixture:1'],
+                                          'Os': 'linux', 'Config': {}}]))
+            compose = directory / 'compose.json'
+            for kind, declaration in [('secrets', 'secret'), ('configs', 'config')]:
+                for source, valid in [('entry.name-1', True), ('bad/name', False), ('', False),
+                                      ('déclaration', False), ('PRIVATE_SOURCE/name', False)]:
+                    with self.subTest(kind=kind, source=source):
+                        compose.write_text(json.dumps({'name': 'fixture', 'services': {'app': {
+                            'image': 'fixture:1', kind: [{'source': source, 'target': '/entry'}],
+                            'environment': {'PRIVATE_ENV': 'PRIVATE_VALUE'}}},
+                            kind: {source: {'file': '/host/entry'}}}))
+                        output = subprocess.run([os.environ['VOLHINT_BINARY'], '--compose', str(compose),
+                                                 '--images', str(images), '--json'],
+                                                check=False, capture_output=True, timeout=30)
+                        self.assertEqual(output.returncode, 0 if valid else 2, output.stderr)
+                        self.assertEqual(output.stderr, b'')
+                        report = json.loads(output.stdout)
+                        self.validator.validate(report)
+                        self.assertIs(report['complete'], valid)
+                        expected = {'type': 'bind', 'source': '/host/entry', 'target': '/entry', 'read_only': True}
+                        if valid:
+                            expected['declaration'] = {'kind': declaration, 'source': source}
+                            self.assertEqual(report['findings'], [])
+                        else:
+                            self.assertEqual([(f['code'], f['level']) for f in report['findings']], [('VH007', 'unknown')])
+                        self.assertEqual(report['services'][0]['configured_mounts'], [expected])
+                        self.assertNotIn(b'PRIVATE_', output.stdout + output.stderr)
+
+    @unittest.skipUnless(os.environ.get('VOLHINT_BINARY'), 'set VOLHINT_BINARY to validate actual CLI output')
+    def test_actual_json_output_matches_published_schema(self):
+        for label, report in self.actual_cli_reports('--json'):
+            with self.subTest(case=label):
+                self.validator.validate(report)
+                if label == 'inherited':
+                    app = next(service for service in report['services'] if service['service'] == 'app')
+                    self.assertEqual(app['volumes_from'], ['source:ro'])
+                    self.assertEqual(app['configured_mounts'][0]['volume']['subpath'], 'tree/child')
+                    self.assertEqual(app['containers'][0]['mounts'][0]['subpath'], 'tree/child')
+                elif label == 'unknown':
+                    self.assertFalse(report['complete'])
+                    self.assertTrue(any(finding['level'] == 'unknown' for finding in report['findings']))
+
+    @unittest.skipUnless(os.environ.get('VOLHINT_BINARY') and os.environ.get('SARIF_SCHEMA_PATH'),
+                         'set VOLHINT_BINARY and SARIF_SCHEMA_PATH to validate actual SARIF output')
+    def test_actual_sarif_output_matches_official_standard(self):
+        schema = json.loads(Path(os.environ['SARIF_SCHEMA_PATH']).read_text())
+        Draft7Validator.check_schema(schema)
+        validator = Draft7Validator(schema)
+        for label, report in self.actual_cli_reports('--sarif'):
+            with self.subTest(case=label):
+                validator.validate(report)
