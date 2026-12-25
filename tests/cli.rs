@@ -3974,7 +3974,41 @@ fn sarif_invocation_exit_code_matches_distinct_policy_and_preserves_baseline_err
         .args(["--sarif", "--distinct-exit-codes"])
         .output()
         .unwrap();
-    assert_eq!(incomplete.status.code(), Some(2));
-    assert!(incomplete.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&incomplete.stderr).contains("incomplete"));
+    assert_eq!(incomplete.status.code(), Some(3));
+    assert!(incomplete.stderr.is_empty());
+    let log: Value = serde_json::from_slice(&incomplete.stdout).unwrap();
+    let run = &log["runs"][0];
+    assert_eq!(run["invocations"][0]["exitCode"], 3);
+    assert_eq!(run["invocations"][0]["executionSuccessful"], false);
+    assert_eq!(
+        run["properties"]["baseline_summary"]["existing_warnings"],
+        0
+    );
+    assert_eq!(run["properties"]["baseline_summary"]["new_warnings"], 1);
+    assert!(
+        run["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["ruleId"] == "VH002"
+                && finding["properties"]["evidence_level"] == "warning")
+    );
+    assert!(
+        run["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["properties"]["evidence_level"] == "unknown")
+    );
+
+    fs::write(&baseline_path, "{}").unwrap();
+    let malformed = offline()
+        .arg("--baseline")
+        .arg(&baseline_path)
+        .args(["--sarif", "--distinct-exit-codes"])
+        .output()
+        .unwrap();
+    assert_eq!(malformed.status.code(), Some(2));
+    assert!(malformed.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&malformed.stderr).contains("reviewed baseline"));
 }
