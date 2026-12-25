@@ -25,7 +25,7 @@ class StressTests(unittest.TestCase):
         self.directory = Path(temporary.name)
         self.inputs = stress.inputs(1, 1)
         self.report = {
-            'schema_version': 1, 'complete': True, 'actual_mounts_requested': True, 'findings': [],
+            'schema_version': 2, 'complete': True, 'actual_mounts_requested': True, 'findings': [],
             'services': [{'service': 'service-0', 'image': 'offline-stress:image-0',
                           'image_id': self.inputs['containers'][0]['Image'],
                           'image_volumes': ['/data/p0'],

@@ -286,7 +286,7 @@ impl ServiceContext {
             .collect();
         let declarations: BTreeSet<_> = self.image_volumes.iter().map(String::as_str).collect();
         for container in &mut context.observed_containers {
-            container.image = context.image.clone();
+            container.image.clear();
             container.mounts.retain(|mount| {
                 !Self::matches_intent(
                     mount,

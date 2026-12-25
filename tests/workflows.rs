@@ -283,3 +283,66 @@ fn human_baseline_audits_mark_each_reviewed_warning() {
             .contains("[warning CSA002 reviewed]")
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn baseline_replica_matching_does_not_multiply_long_image_references() {
+    let temp = Temp::new();
+    let image = format!("cache:{}", "x".repeat(1024 * 1024));
+    let image_id = format!("sha256:{:064x}", 1);
+    let compose = temp.save(
+        "compose.json",
+        &json!({"name":"fixture","services":{
+            "cache":{"image":image}
+        }}),
+    );
+    let images = temp.save(
+        "images.json",
+        &json!([{
+            "Id":image_id,"RepoTags":[image],"Os":"linux","Config":{"Volumes":{"/cache":{}}}
+        }]),
+    );
+    let containers = temp.save("containers.json", &json!((0..300).map(|index| json!({
+        "Id":format!("{index:064x}"),"Name":format!("/fixture-cache-{index}"),
+        "Image":format!("sha256:{:064x}", index + 2),
+        "Config":{"Labels":{"com.docker.compose.project":"fixture","com.docker.compose.service":"cache"}},
+        "HostConfig":{},"Mounts":[]
+    })).collect::<Vec<_>>()));
+    let mut audit = command();
+    audit
+        .arg("--compose")
+        .arg(compose)
+        .arg("--images")
+        .arg(images)
+        .arg("--containers")
+        .arg(containers)
+        .arg("--json");
+    let output = audit.output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["complete"], true);
+    let report = temp.save("report.json", &report);
+    let output = command().arg("baseline").arg(report).output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let baseline = temp.save(
+        "baseline.json",
+        &serde_json::from_slice(&output.stdout).unwrap(),
+    );
+    let output = Command::new("sh")
+        .args(["-c", "ulimit -c 0; ulimit -v 262144; exec \"$@\"", "sh"])
+        .arg(audit.get_program())
+        .args(audit.get_args())
+        .arg("--baseline")
+        .arg(baseline)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["baseline_summary"]["existing_warnings"], 301);
+    assert_eq!(report["baseline_summary"]["new_warnings"], 0);
+}

@@ -74,7 +74,7 @@ def unique_rows(rows, key):
 
 def validate_report(report, supplied):
     require(isinstance(report, dict), "report must be an object")
-    require(type(report.get("schema_version")) is int and report["schema_version"] == 1,
+    require(type(report.get("schema_version")) is int and report["schema_version"] == 2,
             "unexpected report schema version")
     require(report.get("complete") is True, "report is incomplete")
     require(report.get("actual_mounts_requested") is True, "observed mounts were not assessed")
