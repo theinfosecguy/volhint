@@ -2,6 +2,7 @@ mod docker;
 mod guidance;
 mod input;
 mod orphans;
+mod sarif;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -29,9 +30,9 @@ const HELP: &str = concat!(
 Read-only checks of image-declared volumes, resolved Compose mounts and optional deployed mounts.
 
 Offline:
-  volhint --compose resolved.json --images images.json [--containers containers.json] [--daemon-info daemon.json] [--json]
+  volhint --compose resolved.json --images images.json [--containers containers.json] [--daemon-info daemon.json] [--json | --sarif]
 Live (local images only, never pulls or starts containers):
-  volhint --live [-f compose.yaml] [-f override.yaml] [COMPOSE OPTIONS] [--docker PATH] [--timeout SECONDS] [--json]
+  volhint --live [-f compose.yaml] [-f override.yaml] [COMPOSE OPTIONS] [--docker PATH] [--timeout SECONDS] [--json | --sarif]
   Compose options: -p/--project-name NAME, --profile NAME, --env-file FILE, --project-directory DIR
 Compare saved reports:
   volhint diff before.json after.json [--json]
@@ -39,7 +40,10 @@ Check captured anonymous volumes after replacement:
   volhint orphans before.json [--docker PATH] [--timeout SECONDS] [--json]
 Review existing warnings for CI:
   volhint baseline report.json > reviewed.json
-  volhint --live -f compose.yaml --baseline reviewed.json [--json]
+  volhint --live -f compose.yaml --baseline reviewed.json [--json | --sarif]
+
+Explain a finding without Docker access:
+  volhint --explain VH002
 
 Inputs are standard Docker JSON: compose config --format json, image inspect, container inspect.
 Exit 0: no warning observed in supported checks; 1: warning(s); 2: incomplete evidence or an error.
@@ -66,6 +70,8 @@ struct Args {
     compose_options: Vec<OsString>,
     live: bool,
     json: bool,
+    sarif: bool,
+    explain: Option<String>,
     timeout: Option<Duration>,
     version: bool,
     distinct_exit_codes: bool,
@@ -98,6 +104,8 @@ fn is_option(value: &OsStr) -> bool {
                 | "--live"
                 | "--json"
                 | "--distinct-exit-codes"
+                | "--sarif"
+                | "--explain"
                 | "--timeout"
                 | "--compose"
                 | "--images"
@@ -136,6 +144,18 @@ fn arguments() -> Result<Option<Args>, String> {
             Some("--distinct-exit-codes") if attached.is_none() => {
                 if std::mem::replace(&mut args.distinct_exit_codes, true) {
                     return Err("--distinct-exit-codes can only be supplied once.".into());
+                }
+            }
+            Some("--sarif") if attached.is_none() => args.sarif = true,
+            Some("--explain") => {
+                let code = attached
+                    .map(OsStr::to_os_string)
+                    .or_else(|| input.next())
+                    .and_then(|code| code.into_string().ok())
+                    .filter(|code| !code.is_empty() && !code.starts_with('-'))
+                    .ok_or("--explain requires a finding code.")?;
+                if args.explain.replace(code).is_some() {
+                    return Err("--explain can only be supplied once.".into());
                 }
             }
             Some("--timeout") => {
@@ -225,6 +245,26 @@ fn arguments() -> Result<Option<Args>, String> {
             }
             _ => return Err(format!("Unknown option {option:?}. Use --help for usage.")),
         }
+    }
+    if args.json && args.sarif {
+        return Err("--json and --sarif cannot be combined.".into());
+    }
+    if args.explain.is_some() {
+        if args.live
+            || args.json
+            || args.sarif
+            || args.distinct_exit_codes
+            || args.compose.is_some()
+            || args.images.is_some()
+            || args.containers.is_some()
+            || args.baseline.is_some()
+            || args.docker.is_some()
+            || args.timeout.is_some()
+            || !args.compose_options.is_empty()
+        {
+            return Err("--explain cannot be combined with audit options.".into());
+        }
+        return Ok(Some(args));
     }
     if args.live {
         if args.compose.is_some()
@@ -909,6 +949,18 @@ fn run() -> Result<i32, String> {
     if args.version {
         return version();
     }
+    if let Some(code) = &args.explain {
+        let metadata = volhint::findings::lookup(code)
+            .ok_or("Unknown finding code. Use a supported VH finding code from the reference.")?;
+        write_text(
+            &format!(
+                "{} ({}): {}\n\n{}\n",
+                metadata.code, metadata.level, metadata.title, metadata.explanation
+            ),
+            &mut io::stdout().lock(),
+        )?;
+        return Ok(0);
+    }
     let timeout = args.timeout.unwrap_or(Duration::from_secs(30));
     let mut report = if args.live {
         live(&args)?
@@ -959,8 +1011,20 @@ fn run() -> Result<i32, String> {
             }
         }
     }
+    let exit_code = if args.distinct_exit_codes && !report.complete {
+        3
+    } else {
+        assessment
+            .as_ref()
+            .map_or_else(|| report.exit_code(), |summary| summary.exit_code(&report))
+    };
     let mut stdout = io::stdout().lock();
-    if args.json {
+    if args.sarif {
+        write_json(
+            &sarif::Sarif::new(&report, assessment.as_ref(), exit_code),
+            &mut stdout,
+        )?;
+    } else if args.json {
         if let Some(summary) = &assessment {
             write_json(
                 &BaselineAudit {
@@ -983,13 +1047,7 @@ fn run() -> Result<i32, String> {
         }
         write_text(&text, &mut stdout)?;
     }
-    Ok(if args.distinct_exit_codes && !report.complete {
-        3
-    } else {
-        assessment
-            .as_ref()
-            .map_or_else(|| report.exit_code(), |summary| summary.exit_code(&report))
-    })
+    Ok(exit_code)
 }
 
 fn main() -> ExitCode {
@@ -1005,6 +1063,25 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_sarif_leaves_no_partial_output() {
+        let compose: Compose =
+            serde_json::from_str(include_str!("../tests/fixtures/shadowed-compose.json")).unwrap();
+        let images: Vec<Image> =
+            serde_json::from_str(include_str!("../tests/fixtures/images.json")).unwrap();
+        let mut report = audit(&compose, &images, None);
+        report.findings[0].message = "x".repeat(volhint::limits::MAX_REPORT_BYTES as usize);
+        let mut output = Vec::new();
+        assert!(
+            write_json(
+                &sarif::Sarif::new(&report, None, report.exit_code()),
+                &mut output
+            )
+            .is_err()
+        );
+        assert!(output.is_empty());
+    }
 
     #[test]
     fn oversized_json_leaves_no_partial_output() {

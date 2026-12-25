@@ -3689,3 +3689,288 @@ else:
         }
     }
 }
+
+#[test]
+fn sarif_preserves_warning_context_and_omits_invented_source_locations() {
+    let output = offline().arg("--sarif").output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let log: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(log["version"], "2.1.0");
+    let run = &log["runs"][0];
+    assert_eq!(run["tool"]["driver"]["name"], "volhint");
+    assert_eq!(run["tool"]["driver"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(run["tool"]["driver"]["rules"].as_array().unwrap().len(), 8);
+    assert_eq!(run["results"][0]["ruleId"], "VH002");
+    assert_eq!(run["results"][0]["level"], "warning");
+    assert_eq!(run["results"][0]["properties"]["service"], "db");
+    assert_eq!(run["results"][0]["properties"]["target"], "/data/db");
+    assert_eq!(run["properties"]["project_name"], "fixture");
+    assert_eq!(run["invocations"][0]["executionSuccessful"], true);
+    assert_eq!(run["invocations"][0]["exitCode"], 1);
+    assert!(
+        run["invocations"][0]["toolExecutionNotifications"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    for absent in [
+        "locations",
+        "physicalLocation",
+        "artifactLocation",
+        "never-print-this",
+        "PASSWORD",
+        "Env",
+        "commandLine",
+    ] {
+        assert!(!text.contains(absent), "{absent}");
+    }
+    let incompatible = offline().args(["--sarif", "--json"]).output().unwrap();
+    assert!(incompatible.stdout.is_empty());
+    assert_eq!(incompatible.status.code(), Some(2));
+}
+
+#[test]
+fn sarif_retains_unknown_evidence_info_levels_and_replica_context() {
+    let dir = Temp::new();
+    let compose_path = dir.0.join("compose.json");
+    fs::write(&compose_path, serde_json::to_vec(&json!({
+        "name":"fixture", "services":{
+            "db":{"image":"audit-fixture:1","volumes":[{"type":"volume","source":"db","target":"/data/db"}]},
+            "missing":{"image":"missing:1","tmpfs":["/cache"]}
+        }, "volumes":{"db":{"name":"fixture_db"}}
+    })).unwrap()).unwrap();
+    let output = command()
+        .arg("--compose")
+        .arg(compose_path)
+        .arg("--images")
+        .arg(fixture("images.json"))
+        .arg("--containers")
+        .arg(fixture("shadowed-containers.json"))
+        .arg("--sarif")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let log: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let run = &log["runs"][0];
+    assert_eq!(run["properties"]["complete"], false);
+    assert_eq!(run["invocations"][0]["executionSuccessful"], false);
+    assert_eq!(run["invocations"][0]["exitCode"], 2);
+    assert_eq!(
+        run["invocations"][0]["toolExecutionNotifications"][0]["level"],
+        "warning"
+    );
+    let results = run["results"].as_array().unwrap();
+    assert!(results.iter().any(|result| result["ruleId"] == "VH004"
+        && result["level"] == "warning"
+        && result["properties"]["evidence_level"] == "unknown"));
+    assert!(
+        results
+            .iter()
+            .any(|result| result["ruleId"] == "VH100" && result["level"] == "note")
+    );
+    assert!(results.iter().any(|result| result["ruleId"] == "VH005"
+        && result["properties"]["container"] == "/fixture-db-1"));
+    for rule in run["tool"]["driver"]["rules"].as_array().unwrap() {
+        let expected = if rule["id"] == "VH100" {
+            "note"
+        } else {
+            "warning"
+        };
+        assert_eq!(rule["defaultConfiguration"]["level"], expected);
+        assert!(!rule["fullDescription"]["text"].as_str().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn sarif_baselines_keep_reviewed_and_new_warnings_visible() {
+    let dir = Temp::new();
+    let report_path = dir.0.join("report.json");
+    fs::write(
+        &report_path,
+        offline().arg("--json").output().unwrap().stdout,
+    )
+    .unwrap();
+    let baseline = command().arg("baseline").arg(report_path).output().unwrap();
+    assert!(baseline.status.success());
+    let baseline_path = dir.0.join("reviewed.json");
+    fs::write(&baseline_path, baseline.stdout).unwrap();
+    let reviewed = offline()
+        .arg("--baseline")
+        .arg(&baseline_path)
+        .arg("--sarif")
+        .output()
+        .unwrap();
+    assert!(reviewed.status.success());
+    let log: Value = serde_json::from_slice(&reviewed.stdout).unwrap();
+    let run = &log["runs"][0];
+    assert_eq!(
+        run["properties"]["baseline_summary"]["existing_warnings"],
+        1
+    );
+    assert_eq!(run["results"][0]["level"], "warning");
+    assert_eq!(run["invocations"][0]["exitCode"], 0);
+    let mut compose: Value =
+        serde_json::from_slice(&fs::read(fixture("shadowed-compose.json")).unwrap()).unwrap();
+    compose["services"]["db"]["volumes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"volume","target":"/extra"}));
+    let compose_path = dir.0.join("changed.json");
+    fs::write(&compose_path, serde_json::to_vec(&compose).unwrap()).unwrap();
+    let changed = command()
+        .arg("--compose")
+        .arg(compose_path)
+        .arg("--images")
+        .arg(fixture("images.json"))
+        .arg("--containers")
+        .arg(fixture("shadowed-containers.json"))
+        .arg("--baseline")
+        .arg(baseline_path)
+        .arg("--sarif")
+        .output()
+        .unwrap();
+    assert_eq!(changed.status.code(), Some(1));
+    let log: Value = serde_json::from_slice(&changed.stdout).unwrap();
+    assert!(
+        log["runs"][0]["properties"]["baseline_summary"]["new_warnings"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(
+        log["runs"][0]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|result| result["ruleId"] == "VH003")
+    );
+}
+
+#[test]
+fn explain_accepts_public_and_legacy_codes_without_docker_or_inputs() {
+    let dir = Temp::new();
+    for metadata in volhint::findings::FINDING_CODES {
+        let public = command()
+            .args(["--explain", metadata.code])
+            .env("PATH", &dir.0)
+            .output()
+            .unwrap();
+        assert!(public.status.success());
+        let legacy = command()
+            .arg(format!(
+                "--explain={}",
+                metadata.code.replacen("VH", "CSA", 1)
+            ))
+            .env("PATH", &dir.0)
+            .output()
+            .unwrap();
+        assert!(legacy.status.success());
+        assert_eq!(legacy.stdout, public.stdout);
+        let text = String::from_utf8(public.stdout).unwrap();
+        assert!(text.contains(metadata.code));
+        assert!(text.contains(metadata.level));
+        assert!(text.contains(metadata.explanation));
+    }
+    for args in [
+        vec!["--explain", "private-canary"],
+        vec!["--explain"],
+        vec!["--explain="],
+        vec!["--explain", "VH001", "--live"],
+        vec!["--explain", "VH001", "--sarif"],
+        vec!["--explain", "VH001", "--distinct-exit-codes"],
+    ] {
+        let output = command().args(args).env("PATH", &dir.0).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("private-canary"));
+    }
+    let unknown = command().args(["--explain", "VH999"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("Unknown finding code"));
+}
+
+#[test]
+fn sarif_invocation_exit_code_matches_distinct_policy_and_preserves_baseline_errors() {
+    let dir = Temp::new();
+    let compose_path = dir.0.join("mixed.json");
+    let mut compose: Value =
+        serde_json::from_slice(&fs::read(fixture("shadowed-compose.json")).unwrap()).unwrap();
+    compose["services"]["unknown"] = json!({"image":"missing:1"});
+    fs::write(&compose_path, serde_json::to_vec(&compose).unwrap()).unwrap();
+    for (compose, expected) in [
+        (fixture("shadowed-compose.json"), 1),
+        (compose_path.clone(), 2),
+    ] {
+        for distinct in [false, true] {
+            let mut run = command();
+            run.arg("--compose")
+                .arg(&compose)
+                .arg("--images")
+                .arg(fixture("images.json"))
+                .arg("--sarif");
+            if distinct {
+                run.arg("--distinct-exit-codes");
+            }
+            let output = run.output().unwrap();
+            let exit = if distinct && expected == 2 {
+                3
+            } else {
+                expected
+            };
+            assert_eq!(output.status.code(), Some(exit));
+            let log: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(log["runs"][0]["invocations"][0]["exitCode"], exit);
+            assert_eq!(
+                log["runs"][0]["invocations"][0]["executionSuccessful"],
+                expected != 2
+            );
+            assert!(
+                log["runs"][0]["results"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|finding| finding["level"] == "warning")
+            );
+        }
+    }
+    let report_path = dir.0.join("report.json");
+    fs::write(
+        &report_path,
+        offline().arg("--json").output().unwrap().stdout,
+    )
+    .unwrap();
+    let reviewed = command()
+        .arg("baseline")
+        .arg(&report_path)
+        .output()
+        .unwrap();
+    assert!(reviewed.status.success());
+    let baseline_path = dir.0.join("reviewed.json");
+    fs::write(&baseline_path, reviewed.stdout).unwrap();
+    let accepted = offline()
+        .arg("--baseline")
+        .arg(&baseline_path)
+        .args(["--sarif", "--distinct-exit-codes"])
+        .output()
+        .unwrap();
+    assert!(accepted.status.success());
+    let log: Value = serde_json::from_slice(&accepted.stdout).unwrap();
+    assert_eq!(log["runs"][0]["invocations"][0]["exitCode"], 0);
+    assert_eq!(
+        log["runs"][0]["properties"]["baseline_summary"]["existing_warnings"],
+        1
+    );
+    let incomplete = command()
+        .arg("--compose")
+        .arg(&compose_path)
+        .arg("--images")
+        .arg(fixture("images.json"))
+        .arg("--baseline")
+        .arg(&baseline_path)
+        .args(["--sarif", "--distinct-exit-codes"])
+        .output()
+        .unwrap();
+    assert_eq!(incomplete.status.code(), Some(2));
+    assert!(incomplete.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&incomplete.stderr).contains("incomplete"));
+}

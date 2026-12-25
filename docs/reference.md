@@ -26,9 +26,10 @@ same order. `-p`/`--project-name`, `--profile`, `--env-file`, and
 including build-only image resolution. Repeat `--profile` and `--env-file` in
 Compose order; project name and directory accept one value each. All commands
 inherit the same working directory and `PWD`. These options require `--live`.
-Omit `--json` for a readable inventory that names the resolved Compose project.
-If no deployed container matches a service, check the selected project, profiles
-and Docker context. `--help` or `-h` prints usage
+Choose `--json` for audit JSON or `--sarif` for SARIF 2.1.0; the two flags are
+mutually exclusive. Omit both for a readable inventory that names the resolved
+Compose project. If no deployed container matches a service, check the selected
+project, profiles and Docker context. `--help` or `-h` prints usage
 and the installed version. `--version` prints only the installed version.
 Invoking `volhint` without arguments prints usage and exits 0. Long options that
 accept values also accept `--option=value`, including paths with spaces and `=`.
@@ -164,7 +165,8 @@ Findings from deployed evidence name the affected container, using its ID when
 the name is empty. Their optional JSON `container` field preserves the raw
 identity. Service and image findings omit it; older saved reports still load.
 
-The JSON schema has `schema_version: 4`, `tool_version`, `project_name`, `daemon_id`, `complete`,
+The published [audit JSON schema](report.schema.json) describes current output
+with `schema_version: 4`, `tool_version`, `project_name`, `daemon_id`, `complete`,
 `actual_mounts_requested`, `services`, and `findings`. `complete` describes this
 check's evidence, not overall persistence safety. No deployed containers is a
 valid preflight state, and appears as an empty `containers` list. Without
@@ -211,6 +213,30 @@ Nonempty copied-file metadata requires report schema 4 and baseline schema 2.
 For file-backed mounts at an identical raw target, volumes take precedence over
 secrets, then configs. Repeated file-backed secret or config declarations use the last entry. Equivalent target
 spellings and duplicate explicit volume targets remain unknown.
+
+`volhint --explain VH002` prints the finding's meaning, severity and guidance
+without reading files or contacting Docker. Legacy `CSA` aliases are accepted;
+unknown codes exit 2. This standalone option cannot be combined with audit options.
+
+`--sarif` emits a [SARIF 2.1.0](https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/schemas/sarif-schema-2.1.0.json)
+log for either audit mode. Rules use the public finding codes. Warnings map to
+SARIF `warning`, information to `note`, and unknown evidence to `warning` with
+`properties.evidence_level: "unknown"`. Service, container and target context
+stay in result properties; container paths are not reported as source file
+locations. Project/daemon context and a supplied baseline summary are run
+properties. Reviewed warnings remain in the results. Incomplete analysis sets
+`invocations[].executionSuccessful` to false and adds a warning notification;
+`invocations[].exitCode` matches the selected exit policy, including exit 3 for
+emitted incomplete reports with `--distinct-exit-codes`. Baseline validation errors
+still exit 2 without a report. The 64 MiB/100,000 finding limits are unchanged. JSON and SARIF
+are checked against the output byte limit before any bytes are emitted.
+
+The schema describes current audit output, including nullable metadata and an
+optional finding `container`. The saved-report reader additionally accepts schema
+1, old observed mount `kind` fields and earlier `CSA` codes; these are legacy input
+formats rather than current output. Neither SARIF nor audit JSON contains raw
+inspect environment values or command lines; names and storage paths remain
+potentially sensitive.
 
 `volhint diff BEFORE.json AFTER.json [--json]` compares saved reports. Exit 1
 means changes and exit 2 means invalid or incomparable evidence.
