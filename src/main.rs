@@ -199,6 +199,10 @@ fn live(args: &Args) -> Result<Report, String> {
         &docker.checked(&config_args, "Compose configuration")?,
         "Compose",
     )?;
+    docker.checked(
+        &["version", "--format", "{{.Server.Version}}"].map(str::to_owned),
+        "Docker daemon access",
+    )?;
     let references: std::collections::BTreeSet<_> = compose
         .services
         .values()

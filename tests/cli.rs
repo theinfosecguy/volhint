@@ -546,6 +546,7 @@ case "$1 $2" in
       ps) printf 'aaaaaaaaaaaa\n' ;;
       *) exit 99 ;;
     esac ;;
+  'version --format') printf '28.0.0\n' ;;
   'image inspect') cat "$AUDIT_TEST_IMAGES" ;;
   'container inspect') cat "$AUDIT_TEST_CONTAINERS" ;;
   *) exit 99 ;;
@@ -564,11 +565,45 @@ esac
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["findings"][0]["code"], "CSA002");
     let calls: Vec<_> = log.lines().collect();
-    assert_eq!(calls.len(), 4);
+    assert_eq!(calls.len(), 5);
     assert!(calls[0].ends_with("config --format json"));
-    assert_eq!(calls[1], "image inspect -- audit-fixture:1");
-    assert!(calls[2].ends_with("ps --all --quiet"));
-    assert_eq!(calls[3], "container inspect -- aaaaaaaaaaaa");
+    assert_eq!(calls[1], "version --format {{.Server.Version}}");
+    assert_eq!(calls[2], "image inspect -- audit-fixture:1");
+    assert!(calls[3].ends_with("ps --all --quiet"));
+    assert_eq!(calls[4], "container inspect -- aaaaaaaaaaaa");
+}
+
+#[cfg(unix)]
+#[test]
+fn live_daemon_failure_is_distinct_from_missing_images_and_redacted() {
+    let script = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$AUDIT_TEST_LOG"
+case "$1 $2" in
+  'compose -f') cat "$AUDIT_TEST_COMPOSE" ;;
+  'version --format')
+    printf 'untrusted-partial-output\n'
+    printf 'expanded-secret-value\n' >&2
+    exit 1 ;;
+  *) exit 99 ;;
+esac
+"#;
+    let (output, log) = fake_docker(script, |command, compose| {
+        command
+            .args(["--live", "-f"])
+            .arg(compose)
+            .output()
+            .unwrap()
+    });
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("Docker daemon access"));
+    assert!(!error.contains("images must already exist"));
+    assert!(!error.contains("untrusted-partial-output"));
+    assert!(!error.contains("expanded-secret-value"));
+    let calls: Vec<_> = log.lines().collect();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1], "version --format {{.Server.Version}}");
 }
 
 #[cfg(unix)]
@@ -602,6 +637,7 @@ case "$1 $2" in
       ps) printf 'aaaaaaaaaaaa\n' ;;
       *) exit 99 ;;
     esac ;;
+  'version --format') printf '28.0.0\n' ;;
   'image inspect') cat "$AUDIT_TEST_IMAGES" ;;
   'container inspect') cat "$AUDIT_TEST_CONTAINERS" ;;
   *) exit 99 ;;
@@ -643,13 +679,13 @@ esac
             assert_eq!(output.status.code(), Some(1), "{logical_cwd} {case}");
             assert!(output.stderr.is_empty());
             let calls: Vec<_> = log.lines().collect();
-            assert_eq!(calls.len(), 4);
+            assert_eq!(calls.len(), 5);
             assert_eq!(
                 calls[0],
                 format!("compose -f {} config --format json", expected.display())
             );
             assert_eq!(
-                calls[2],
+                calls[3],
                 format!("compose -f {} ps --all --quiet", expected.display())
             );
         }
@@ -662,6 +698,7 @@ fn failed_image_inspection_is_not_accepted_even_with_valid_partial_json() {
     let script = r#"#!/bin/sh
 case "$1 $2" in
   'compose -f') cat "$AUDIT_TEST_COMPOSE" ;;
+  'version --format') printf '28.0.0\n' ;;
   'image inspect') cat "$AUDIT_TEST_IMAGES"; exit 1 ;;
   *) exit 99 ;;
 esac
@@ -741,6 +778,7 @@ case "$1 $2" in
       config) cat "$AUDIT_TEST_COMPOSE" ;;
       ps) printf 'aaaaaaaaaaaa\n' ;;
     esac ;;
+  'version --format') printf '28.0.0\n' ;;
   'image inspect') cat "$AUDIT_TEST_IMAGES" ;;
   'container inspect') cat "$AUDIT_TEST_CONTAINERS" ;;
 esac
@@ -772,6 +810,7 @@ case "$1 $2" in
       config) cat "$AUDIT_TEST_COMPOSE" ;;
       ps) printf 'aaaaaaaaaaaa\n' ;;
     esac ;;
+  'version --format') printf '28.0.0\n' ;;
   'image inspect') cat "$AUDIT_TEST_IMAGES" ;;
   'container inspect') cat "$AUDIT_TEST_CONTAINERS" ;;
 esac

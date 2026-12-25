@@ -18,6 +18,7 @@ these read operations:
 
 ```text
 docker compose -f FILE [...] config --format json
+docker version --format '{{.Server.Version}}'
 docker image inspect -- IMAGE [...]
 docker compose -f FILE [...] ps --all --quiet
 docker container inspect -- ID [...]
@@ -150,6 +151,9 @@ retaining all findings. Incomplete evidence still exits 2. See the
 - **Docker could not run:** check that `docker` is on `PATH` and that your Docker
   connection has daemon access. Use the same environment as a working direct
   Docker command.
+- **Docker daemon access failed:** the read-only server-version check could not
+  reach the daemon. Check the Docker context, connection environment, and socket
+  permissions before checking whether images exist locally.
 - **Local image inspection failed:** check `docker image inspect IMAGE` for each
   referenced image. Images must already exist locally; build-only services
   without an image reference cannot be assessed.
