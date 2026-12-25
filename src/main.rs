@@ -550,6 +550,7 @@ fn display(report: &Report, baseline: Option<&BaselineSummary>) -> String {
             finding
                 .container
                 .as_ref()
+                .filter(|_| finding.service.is_some())
                 .map(|container| format!(" container {}", container.escape_debug()))
                 .unwrap_or_default(),
             finding

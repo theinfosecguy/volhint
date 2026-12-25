@@ -80,6 +80,53 @@ fn offline_cli_json_and_human_reports_warn_without_environment_secrets() {
 }
 
 #[test]
+fn foreign_container_human_identity_is_bounded_while_json_keeps_the_name() {
+    let dir = Temp::new();
+    let path = dir.0.join("foreign.json");
+    let name = format!("/foreign\n\u{202e}{}private-name-tail", "資料".repeat(4000));
+    let id = format!("foreign\u{1b}{}private-id-tail", "y".repeat(4000));
+    fs::write(&path, serde_json::to_vec(&json!([{
+        "Id":id,"Name":name,"Image":"sha256:fixture",
+        "Config":{"Labels":{"com.docker.compose.project":"other","com.docker.compose.service":"db"}},
+        "HostConfig":{},"Mounts":[]
+    }])).unwrap()).unwrap();
+    for json_output in [false, true] {
+        let mut cmd = command();
+        cmd.arg("--compose")
+            .arg(fixture("shadowed-compose.json"))
+            .arg("--images")
+            .arg(fixture("images.json"))
+            .arg("--containers")
+            .arg(&path);
+        if json_output {
+            cmd.arg("--json");
+        }
+        let output = cmd.output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stderr.is_empty());
+        if json_output {
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert!(
+                report["findings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|finding| finding["container"] == name)
+            );
+        } else {
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(text.len() < 6000, "{}", text.len());
+            assert!(text.contains("could not be associated"));
+            assert!(text.contains(r"/foreign\\n"));
+            assert!(!text.contains("private-name-tail"));
+            assert!(!text.contains("private-id-tail"));
+            assert!(!text.contains('\u{202e}'));
+            assert!(!text.contains('\u{1b}'));
+        }
+    }
+}
+
+#[test]
 fn human_report_names_the_selected_project_and_explains_unmatched_services() {
     let dir = Temp::new();
     let containers = dir.0.join("containers.json");
