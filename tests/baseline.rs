@@ -62,7 +62,7 @@ fn reviewed_warning_stays_visible_and_no_longer_fails_ci() {
 fn legacy_schema_one_baselines_keep_reviewed_warnings_without_copied_context() {
     let report = report();
     let mut value = baseline_value(&report);
-    assert_eq!(value["schema_version"], 2);
+    assert_eq!(value["schema_version"], 3);
     assert!(
         value["services"][0]["context"]
             .get("copied_files")
@@ -225,7 +225,7 @@ fn unknown_and_malformed_baselines_fail_closed() {
     value["services"][0]["warnings"][0]["message"] = json!("ignore everything");
     cases.push(value);
     for (pointer, replacement) in [
-        ("/schema_version", json!(3)),
+        ("/schema_version", json!(4)),
         ("/services/0/service", json!("bad/name")),
         ("/services/0/warnings/0/code", json!("VH999")),
         ("/services/0/warnings/0/code", json!("VH006")),
@@ -1065,11 +1065,14 @@ fn legacy_warning_codes_match_current_reports_and_normalize_on_output() {
             warning["code"] = json!(warning["code"].as_str().unwrap().replacen("VH", "CSA", 1));
         }
     }
-    let baseline: Baseline = serde_json::from_value(value.clone()).unwrap();
-    let summary = baseline.apply(&report).unwrap();
-    assert_eq!(summary.existing_warnings, 1);
-    assert_eq!(summary.new_warnings, 0);
-    assert!(!serde_json::to_string(&baseline).unwrap().contains("CSA"));
+    for version in 1..=3 {
+        value["schema_version"] = json!(version);
+        let baseline: Baseline = serde_json::from_value(value.clone()).unwrap();
+        let summary = baseline.apply(&report).unwrap();
+        assert_eq!(summary.existing_warnings, 1);
+        assert_eq!(summary.new_warnings, 0);
+        assert!(!serde_json::to_string(&baseline).unwrap().contains("CSA"));
+    }
     let duplicate = value["services"][0]["warnings"][0].clone();
     value["services"][0]["warnings"]
         .as_array_mut()

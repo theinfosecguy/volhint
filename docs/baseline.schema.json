@@ -1,13 +1,13 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/theinfosecguy/volhint/main/docs/baseline.schema.json",
-  "title": "Volhint reviewed baseline schema 2",
-  "description": "Current baseline command output. Audit and baseline JSON have distinct mount and context shapes. Legacy CSA aliases remain accepted input, not current output. Runtime baseline validation also checks identities, canonical paths, uniqueness and evidence consistency.",
+  "title": "Volhint reviewed baseline schema 3",
+  "description": "Current baseline command output. Audit and baseline JSON have distinct mount and context shapes. Legacy baseline schemas 1 and 2 and CSA aliases remain accepted input, not current output. Runtime baseline validation also checks identities, canonical paths, uniqueness and evidence consistency.",
   "type": "object",
   "additionalProperties": false,
   "properties": {
     "schema_version": {
-      "const": 2
+      "const": 3
     },
     "actual_mounts_requested": {
       "type": "boolean"

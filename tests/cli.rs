@@ -57,7 +57,7 @@ fn offline_cli_json_and_human_reports_warn_without_environment_secrets() {
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["findings"][0]["code"], "VH002");
     assert_eq!(json["complete"], true);
-    assert_eq!(json["schema_version"], 4);
+    assert_eq!(json["schema_version"], 5);
     assert_eq!(json["tool_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(json["project_name"], "fixture");
     assert!(json["daemon_id"].is_null());
@@ -3748,8 +3748,19 @@ fn sarif_preserves_warning_context_with_whole_input_file_locations() {
         location["artifactLocation"]["uri"]
             .as_str()
             .unwrap()
-            .ends_with("/tests/fixtures/shadowed-compose.json")
+            .ends_with("tests/fixtures/shadowed-compose.json")
     );
+    assert!(
+        !location["artifactLocation"]["uri"]
+            .as_str()
+            .unwrap()
+            .starts_with("file:")
+    );
+    assert_eq!(
+        run["results"][0]["locations"][0]["logicalLocations"][0]["fullyQualifiedName"],
+        "services/db"
+    );
+    assert!(run["results"][0].get("suppressions").is_none());
     assert!(location.get("region").is_none());
     assert_eq!(run["artifacts"].as_array().unwrap().len(), 1);
     assert!(
@@ -3856,6 +3867,10 @@ fn sarif_baselines_keep_reviewed_and_new_warnings_visible() {
         "reviewed"
     );
     assert_eq!(run["results"][0]["level"], "warning");
+    assert_eq!(
+        run["results"][0]["suppressions"],
+        json!([{"kind":"external","status":"accepted"}])
+    );
     assert_eq!(run["invocations"][0]["exitCode"], 0);
     let mut compose: Value =
         serde_json::from_slice(&fs::read(fixture("shadowed-compose.json")).unwrap()).unwrap();
@@ -3890,6 +3905,12 @@ fn sarif_baselines_keep_reviewed_and_new_warnings_visible() {
             .iter()
             .any(|result| result["properties"]["baseline_status"] == "new")
     );
+    for result in results {
+        assert_eq!(
+            result.get("suppressions").is_some(),
+            result["properties"]["baseline_status"] == "reviewed"
+        );
+    }
     assert_eq!(
         log["runs"][0]["properties"]["baseline_summary"]["existing_warnings"],
         1
@@ -4086,7 +4107,7 @@ fn sarif_invocation_exit_code_matches_distinct_policy_and_preserves_baseline_err
 }
 
 #[test]
-fn sarif_input_locations_encode_paths_and_reject_unassociated_stdin() {
+fn sarif_input_locations_encode_paths_and_support_stdin_logical_context() {
     let dir = Temp::new();
     let source = dir.0.join("compose ü #%.json");
     fs::copy(fixture("shadowed-compose.json"), &source).unwrap();
@@ -4116,9 +4137,78 @@ fn sarif_input_locations_encode_paths_and_reject_unassociated_stdin() {
         .stdin(fs::File::open(&source).unwrap())
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("file inputs instead of stdin"));
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    let log: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let run = &log["runs"][0];
+    assert!(run["artifacts"].as_array().unwrap().is_empty());
+    for result in run["results"].as_array().unwrap() {
+        let location = &result["locations"][0];
+        assert!(location.get("physicalLocation").is_none());
+        assert_eq!(
+            location["logicalLocations"][0]["fullyQualifiedName"],
+            "services/db"
+        );
+    }
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(!text.contains("never-print-this"));
+    assert!(!text.contains("PASSWORD"));
+}
+
+#[test]
+fn sarif_source_associates_stdin_without_reading_or_inventing_source_lines() {
+    let dir = Temp::new();
+    let source = dir.0.join("source ü #.yaml");
+    fs::write(&source, "services: {} # private-source-payload\n").unwrap();
+    for attached in [false, true] {
+        let mut cmd = command();
+        cmd.current_dir(&dir.0)
+            .args(["--compose", "-"])
+            .arg("--images")
+            .arg(fixture("images.json"))
+            .arg("--sarif")
+            .stdin(fs::File::open(fixture("shadowed-compose.json")).unwrap());
+        if attached {
+            cmd.arg(format!("--sarif-source={}", source.display()));
+        } else {
+            cmd.arg("--sarif-source").arg(&source);
+        }
+        let output = cmd.output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stderr.is_empty());
+        let log: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let run = &log["runs"][0];
+        assert_eq!(run["artifacts"].as_array().unwrap().len(), 1);
+        let location = &run["results"][0]["locations"][0];
+        assert_eq!(
+            location["physicalLocation"]["artifactLocation"]["uri"],
+            "source%20%C3%BC%20%23.yaml"
+        );
+        assert!(location["physicalLocation"].get("region").is_none());
+        assert_eq!(location["logicalLocations"][0]["name"], "db");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("private-source-payload"));
+    }
+    for args in [
+        vec!["--sarif-source"],
+        vec!["--sarif", "--sarif-source", "-"],
+        vec!["--sarif", "--sarif-source="],
+        vec!["--sarif", "--sarif-source", "private-missing.yaml"],
+        vec!["--sarif", "--sarif-source", "--json"],
+        vec!["--sarif", "--sarif-source", dir.0.to_str().unwrap()],
+        vec!["--sarif-source", source.to_str().unwrap()],
+        vec![
+            "--sarif",
+            "--sarif-source",
+            source.to_str().unwrap(),
+            "--sarif-source",
+            source.to_str().unwrap(),
+        ],
+    ] {
+        let output = offline().args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("private-missing"));
+    }
 }
 
 #[cfg(unix)]
@@ -4201,26 +4291,59 @@ else:
     );
     for result in run["results"].as_array().unwrap() {
         assert_eq!(result["locations"].as_array().unwrap().len(), 1);
-        assert_eq!(result["relatedLocations"].as_array().unwrap().len(), 1);
-        assert!(
-            result["locations"][0]["physicalLocation"]
-                .get("region")
-                .is_none()
-        );
-        assert!(
-            result["locations"][0]["message"]["text"]
-                .as_str()
-                .unwrap()
-                .contains("Whole analysis input")
-        );
+        assert!(result["locations"][0].get("physicalLocation").is_none());
+        assert_eq!(result["locations"][0]["logicalLocations"][0]["name"], "db");
+        assert_eq!(result["relatedLocations"].as_array().unwrap().len(), 2);
+        for location in result["relatedLocations"].as_array().unwrap() {
+            assert!(location["physicalLocation"].get("region").is_none());
+            assert!(
+                location["message"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Whole analysis input")
+            );
+        }
     }
     let (output, calls) = fake_docker(script, |command, _| {
         command.args(["--live", "--sarif"]).output().unwrap()
     });
-    assert_eq!(output.status.code(), Some(2));
-    assert!(output.stdout.is_empty());
-    assert!(calls.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("explicit -f FILE"));
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    assert!(!calls.is_empty());
+    let log: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let run = &log["runs"][0];
+    assert!(run["artifacts"].as_array().unwrap().is_empty());
+    assert!(
+        run["results"][0]["locations"][0]
+            .get("physicalLocation")
+            .is_none()
+    );
+    assert_eq!(
+        run["results"][0]["locations"][0]["logicalLocations"][0]["name"],
+        "db"
+    );
+}
+
+#[test]
+fn diff_sarif_deduplicates_identical_and_aliased_operand_artifacts() {
+    let dir = Temp::new();
+    let report = dir.0.join("report.json");
+    fs::write(&report, offline().arg("--json").output().unwrap().stdout).unwrap();
+    let nested = dir.0.join("nested");
+    fs::create_dir(&nested).unwrap();
+    for operand in [&report, &nested.join("../report.json")] {
+        let output = command()
+            .arg("diff")
+            .arg(&report)
+            .arg(operand)
+            .arg("--sarif")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let log: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(log["runs"][0]["artifacts"].as_array().unwrap().len(), 1);
+        assert!(log["runs"][0]["results"].as_array().unwrap().is_empty());
+    }
 }
 
 #[test]
@@ -4274,6 +4397,25 @@ fn diff_sarif_preserves_changes_exit_policy_and_operand_locations() {
                 .get("region")
                 .is_none()
         );
+        let associated = command()
+            .arg("diff")
+            .arg(&before_path)
+            .arg(&after_path)
+            .arg("--sarif")
+            .arg("--sarif-source")
+            .arg(fixture("shadowed-compose.json"))
+            .output()
+            .unwrap();
+        assert_eq!(associated.status.code(), Some(1));
+        let log: Value = serde_json::from_slice(&associated.stdout).unwrap();
+        let result = &log["runs"][0]["results"][0];
+        assert!(
+            result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+                .as_str()
+                .unwrap()
+                .ends_with("tests/fixtures/shadowed-compose.json")
+        );
+        assert_eq!(result["relatedLocations"].as_array().unwrap().len(), 1);
     }
     let mut incomplete = before.clone();
     incomplete["complete"] = json!(false);
@@ -4354,4 +4496,37 @@ fn orphan_sarif_preserves_volume_context_and_incomplete_status() {
         }
         assert!(!String::from_utf8_lossy(&output.stdout).contains("private-value-canary"));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn orphan_sarif_source_retains_the_saved_report_as_related_context() {
+    let (output, _) = fake_docker(ORPHAN_DOCKER, |command, compose| {
+        let report = compose.with_file_name("captured.json");
+        fs::write(&report, serde_json::to_vec(&orphan_snapshot()).unwrap()).unwrap();
+        command
+            .arg("orphans")
+            .arg(report)
+            .arg("--sarif")
+            .arg("--sarif-source")
+            .arg(compose)
+            .env("AUDIT_TEST_ORPHAN_MODE", "orphan")
+            .output()
+            .unwrap()
+    });
+    assert_eq!(output.status.code(), Some(1));
+    let log: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let result = &log["runs"][0]["results"][0];
+    assert!(
+        result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+            .as_str()
+            .unwrap()
+            .ends_with("/compose.yaml")
+    );
+    assert!(
+        result["relatedLocations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+            .as_str()
+            .unwrap()
+            .ends_with("/captured.json")
+    );
 }

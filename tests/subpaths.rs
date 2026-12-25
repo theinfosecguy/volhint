@@ -180,7 +180,7 @@ fn rejected_configured_subpaths_remain_comparable_without_authorizing_baselines(
             !deployed
                 .findings
                 .iter()
-                .any(|finding| finding.code == "CSA005")
+                .any(|finding| finding.code == "VH005")
         );
         assert!(
             deployed.services[0].containers[0].mounts[0]

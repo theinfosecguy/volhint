@@ -1041,7 +1041,7 @@ fn configured_mounts(
 
 fn new_report(project_name: Option<&str>, actual_mounts_requested: bool) -> Report {
     Report {
-        schema_version: 4,
+        schema_version: 5,
         tool_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         project_name: project_name
             .filter(|name| !name.is_empty())

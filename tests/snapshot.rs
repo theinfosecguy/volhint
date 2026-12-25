@@ -59,12 +59,43 @@ fn current_audits_preserve_new_observed_evidence() {
         serde_json::from_str(include_str!("fixtures/shadowed-containers.json")).unwrap();
     let report = audit(&compose, &images, Some(&containers));
     assert!(report.validate_snapshot().is_ok());
-    assert_eq!(serde_json::to_value(&report).unwrap()["schema_version"], 4);
+    assert_eq!(serde_json::to_value(&report).unwrap()["schema_version"], 5);
     let container = &report.services[0].containers[0];
     assert_eq!(container.image.as_deref(), Some("sha256:fixture"));
     assert_eq!(container.mounts[0].read_only, Some(false));
     let loaded: Report = serde_json::from_value(serde_json::to_value(&report).unwrap()).unwrap();
     assert!(loaded.validate_snapshot().is_ok());
+}
+
+#[test]
+fn renamed_findings_preserve_all_supported_saved_report_versions() {
+    let compose: Compose =
+        serde_json::from_str(include_str!("fixtures/shadowed-compose.json")).unwrap();
+    let images: Vec<Image> = serde_json::from_str(include_str!("fixtures/images.json")).unwrap();
+    let current = audit(&compose, &images, None);
+    for version in 1..=5 {
+        for prefix in ["CSA", "VH"] {
+            let mut value = serde_json::to_value(&current).unwrap();
+            value["schema_version"] = json!(version);
+            value["findings"][0]["code"] = json!(format!("{prefix}002"));
+            let saved: Report = serde_json::from_value(value).unwrap();
+            saved.validate_snapshot().unwrap();
+            assert_eq!(saved.findings[0].code, "VH002");
+            assert!(
+                volhint::compare::compare(&current, &saved)
+                    .unwrap()
+                    .changes
+                    .is_empty()
+            );
+        }
+    }
+    let mut future = serde_json::to_value(&current).unwrap();
+    future["schema_version"] = json!(6);
+    future["findings"][0]["code"] = json!("FUTURE002");
+    assert_eq!(
+        validate(future).unwrap_err(),
+        "Unsupported report schema version."
+    );
 }
 
 #[test]
@@ -198,7 +229,7 @@ fn duplicate_inventory_and_noncanonical_targets_are_rejected_privately() {
 #[test]
 fn unsupported_and_inconsistent_snapshot_fields_are_rejected() {
     for (field, replacement) in [
-        ("schema_version", json!(5)),
+        ("schema_version", json!(6)),
         ("actual_mounts_requested", json!(false)),
     ] {
         let mut value = snapshot();

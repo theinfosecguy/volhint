@@ -152,7 +152,7 @@ impl Baseline {
         }
         services.sort_by(|left, right| left.service.cmp(&right.service));
         let baseline = Self {
-            schema_version: 2,
+            schema_version: 3,
             actual_mounts_requested: report.actual_mounts_requested,
             project_name: report.project_name.clone(),
             daemon_id: report.daemon_id.clone(),
@@ -163,7 +163,7 @@ impl Baseline {
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
-        if !matches!(self.schema_version, 1 | 2) {
+        if !matches!(self.schema_version, 1..=3) {
             return Err("Unsupported baseline schema version.");
         }
         if self.project_name.as_deref().is_some_and(|name| !text(name))

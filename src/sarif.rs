@@ -62,12 +62,12 @@ struct Configuration {
     level: &'static str,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Message<'a> {
     text: Cow<'a, str>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 struct ArtifactLocation {
     uri: String,
 }
@@ -78,14 +78,25 @@ struct Artifact {
     roles: [&'static str; 1],
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Location {
-    physical_location: PhysicalLocation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    physical_location: Option<PhysicalLocation>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    logical_locations: Vec<LogicalLocation>,
     message: Message<'static>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LogicalLocation {
+    name: String,
+    fully_qualified_name: String,
+    kind: &'static str,
+}
+
+#[derive(Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PhysicalLocation {
     artifact_location: ArtifactLocation,
@@ -139,7 +150,24 @@ enum Evidence<'a> {
 
 struct Results<'a> {
     evidence: Evidence<'a>,
-    locations: Vec<Location>,
+    locations: Vec<Option<Location>>,
+    source: Option<Location>,
+}
+
+impl Results<'_> {
+    fn operand_locations(&self, index: usize) -> (Vec<Location>, Vec<Location>) {
+        let input = self.locations[index].as_ref();
+        if let Some(source) = &self.source {
+            let related = input
+                .filter(|input| input.physical_location != source.physical_location)
+                .cloned()
+                .into_iter()
+                .collect();
+            (vec![source.clone()], related)
+        } else {
+            (input.cloned().into_iter().collect(), Vec::new())
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -148,10 +176,18 @@ struct SarifResult<'a> {
     rule_id: &'a str,
     level: &'static str,
     message: Message<'a>,
-    locations: &'a [Location],
-    #[serde(skip_serializing_if = "<[Location]>::is_empty")]
-    related_locations: &'a [Location],
+    locations: Vec<Location>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    related_locations: Vec<Location>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suppressions: Option<[Suppression; 1]>,
     properties: ResultProperties<'a>,
+}
+
+#[derive(Serialize)]
+struct Suppression {
+    kind: &'static str,
+    status: &'static str,
 }
 
 #[derive(Serialize)]
@@ -191,15 +227,80 @@ impl Serialize for Results<'_> {
         let mut results = serializer.serialize_seq(Some(count))?;
         match self.evidence {
             Evidence::Audit(findings) => {
+                let mut seen = BTreeSet::new();
+                let sources: Vec<_> = self
+                    .locations
+                    .iter()
+                    .flatten()
+                    .filter(|location| {
+                        seen.insert(
+                            &location
+                                .physical_location
+                                .as_ref()
+                                .unwrap()
+                                .artifact_location
+                                .uri,
+                        )
+                    })
+                    .cloned()
+                    .collect();
+                let single_source =
+                    sources.len() == 1 && self.locations.iter().all(Option::is_some);
+                let source = self
+                    .source
+                    .as_ref()
+                    .or_else(|| single_source.then(|| &sources[0]));
                 for finding in findings {
+                    let mut location = Location {
+                        physical_location: source
+                            .and_then(|source| source.physical_location.clone()),
+                        logical_locations: finding
+                            .service
+                            .iter()
+                            .map(|service| LogicalLocation {
+                                name: service.clone(),
+                                fully_qualified_name: format!("services/{service}"),
+                                kind: "module",
+                            })
+                            .collect(),
+                        message: Message {
+                            text: Cow::Borrowed(
+                                "Analysis context; the precise declaration source and line are not known.",
+                            ),
+                        },
+                    };
+                    if let Some(source) = source {
+                        location.message = source.message.clone();
+                    }
+                    let locations = if location.physical_location.is_some()
+                        || !location.logical_locations.is_empty()
+                    {
+                        vec![location]
+                    } else {
+                        Vec::new()
+                    };
                     results.serialize_element(&SarifResult {
                         rule_id: &finding.code,
                         level: level(&finding.level),
                         message: Message {
                             text: Cow::Borrowed(&finding.message),
                         },
-                        locations: &self.locations[..1],
-                        related_locations: &self.locations[1..],
+                        locations,
+                        related_locations: sources
+                            .iter()
+                            .filter(|input| {
+                                source.is_none_or(|source| {
+                                    input.physical_location != source.physical_location
+                                })
+                            })
+                            .cloned()
+                            .collect(),
+                        suppressions: (finding.level == "warning"
+                            && finding.baseline_status == Some("reviewed"))
+                        .then_some([Suppression {
+                            kind: "external",
+                            status: "accepted",
+                        }]),
                         properties: ResultProperties::Audit {
                             evidence_level: &finding.level,
                             service: &finding.service,
@@ -213,6 +314,7 @@ impl Serialize for Results<'_> {
             Evidence::Comparison(changes) => {
                 for change in changes {
                     let index = usize::from(change.kind != "removed");
+                    let (locations, related_locations) = self.operand_locations(index);
                     results.serialize_element(&SarifResult {
                         rule_id: "volhint/diff",
                         level: "warning",
@@ -222,20 +324,23 @@ impl Serialize for Results<'_> {
                                 change.area, change.kind
                             )),
                         },
-                        locations: &self.locations[index..index + 1],
-                        related_locations: &[],
+                        locations,
+                        related_locations,
+                        suppressions: None,
                         properties: ResultProperties::Comparison { change },
                     })?;
                 }
             }
             Evidence::Orphans(orphans) => {
                 for volume in orphans {
+                    let (locations, related_locations) = self.operand_locations(0);
                     results.serialize_element(&SarifResult {
                         rule_id: "volhint/orphan",
                         level: "warning",
                         message: Message { text: Cow::Owned(format!("Captured anonymous volume is currently unattached: {volume}. Review its data before making changes.")) },
-                        locations: &self.locations[..1],
-                        related_locations: &[],
+                        locations,
+                        related_locations,
+                        suppressions: None,
                         properties: ResultProperties::Orphan { volume },
                     })?;
                 }
@@ -317,22 +422,62 @@ pub(crate) fn compose_sources(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String>
     }
 }
 
-fn artifact_location(path: &Path) -> Result<ArtifactLocation, String> {
-    if path.as_os_str() == "-" {
-        return Err("SARIF source association requires file inputs instead of stdin; use --compose FILE, explicit live -f FILE inputs, or saved report files.".to_owned());
-    }
+fn artifact_location(path: &Path, root: Option<&Path>) -> Result<ArtifactLocation, String> {
     let path = path
         .canonicalize()
         .map_err(|_| "Could not resolve a SARIF input file location.")?;
-    let path = path
+    let relative = root
+        .and_then(|root| path.strip_prefix(root).ok())
+        .filter(|path| !path.as_os_str().is_empty());
+    let path = relative
+        .unwrap_or(&path)
         .to_str()
         .ok_or("SARIF input file paths must be valid Unicode.")?;
     Ok(ArtifactLocation {
-        uri: absolute_uri(path, cfg!(windows)),
+        uri: if relative.is_some() {
+            // Encoding as a URI path also escapes colons in relative file names.
+            absolute_uri(path, cfg!(windows))
+                .trim_start_matches("file:///")
+                .replace(':', "%3A")
+        } else {
+            absolute_uri(path, cfg!(windows))
+        },
     })
 }
 
 impl Sarif<'_> {
+    pub(crate) fn with_source(mut self, source: Option<&Path>) -> Result<Self, String> {
+        if let Some(source) = source {
+            let cwd = std::env::current_dir()
+                .and_then(|path| path.canonicalize())
+                .map_err(|_| "Could not resolve the SARIF working directory.")?;
+            let location = artifact_location(source, Some(&cwd))?;
+            let run = &mut self.runs[0];
+            if !run
+                .artifacts
+                .iter()
+                .any(|artifact| artifact.location == location)
+            {
+                run.artifacts.push(Artifact {
+                    location: location.clone(),
+                    roles: ["analysisTarget"],
+                });
+            }
+            run.results.source = Some(Location {
+                physical_location: Some(PhysicalLocation {
+                    artifact_location: location,
+                }),
+                logical_locations: Vec::new(),
+                message: Message {
+                    text: Cow::Borrowed(
+                        "User-associated source artifact; the precise declaration and line are not known.",
+                    ),
+                },
+            });
+        }
+        Ok(self)
+    }
+
     fn log<'a>(
         evidence: Evidence<'a>,
         properties: RunProperties<'a>,
@@ -342,29 +487,36 @@ impl Sarif<'_> {
         exit_code: i32,
         category: Option<&'static str>,
     ) -> Result<Sarif<'a>, String> {
-        if paths.is_empty() {
-            return Err("Live SARIF output requires explicit -f FILE inputs; discovered Compose sources cannot be associated safely.".to_owned());
-        }
+        let cwd = std::env::current_dir()
+            .and_then(|path| path.canonicalize())
+            .map_err(|_| "Could not resolve the SARIF working directory.")?;
         let sources: Vec<_> = paths
             .iter()
-            .map(|path| artifact_location(path))
+            .map(|path| {
+                if path.as_os_str() == "-" {
+                    Ok(None)
+                } else {
+                    artifact_location(path, Some(&cwd)).map(Some)
+                }
+            })
             .collect::<Result<_, _>>()?;
+        let mut seen = BTreeSet::new();
         let artifacts = sources
             .iter()
+            .flatten()
+            .filter(|location| seen.insert(&location.uri))
             .cloned()
             .map(|location| Artifact {
                 location,
                 roles: ["analysisTarget"],
             })
             .collect();
-        let locations = sources.into_iter().map(|artifact_location| Location {
-            physical_location: PhysicalLocation { artifact_location },
+        let locations = sources.into_iter().map(|source| source.map(|artifact_location| Location {
+            physical_location: Some(PhysicalLocation { artifact_location }),
+            logical_locations: Vec::new(),
             message: Message { text: Cow::Borrowed("Whole analysis input artifact; the precise declaration source and line are not known.") },
-        }).collect();
-        let mut working_directory = artifact_location(
-            &std::env::current_dir()
-                .map_err(|_| "Could not resolve the SARIF working directory.")?,
-        )?;
+        })).collect();
+        let mut working_directory = artifact_location(&cwd, None)?;
         if !working_directory.uri.ends_with('/') {
             working_directory.uri.push('/');
         }
@@ -383,6 +535,7 @@ impl Sarif<'_> {
                 results: Results {
                     evidence,
                     locations,
+                    source: None,
                 },
                 invocations: [Invocation {
                     execution_successful: complete,

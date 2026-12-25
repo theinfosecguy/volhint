@@ -1,13 +1,13 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/theinfosecguy/volhint/main/docs/report.schema.json",
-  "title": "Volhint audit report schema 4",
-  "description": "Current --json audit output. Saved-report readers also support legacy schemas 1, 2 and 3 and CSA finding aliases; those are not current output. An incomplete audit may retain malformed evidence in findings. This schema describes output structure, not persistence safety or all saved-snapshot validation rules.",
+  "title": "Volhint audit report schema 5",
+  "description": "Current --json audit output. Saved-report readers also support legacy schemas 1, 2, 3 and 4 and CSA finding aliases; those are not current output. An incomplete audit may retain malformed evidence in findings. This schema describes output structure, not persistence safety or all saved-snapshot validation rules.",
   "type": "object",
   "additionalProperties": false,
   "properties": {
     "schema_version": {
-      "const": 4
+      "const": 5
     },
     "tool_version": {
       "type": [

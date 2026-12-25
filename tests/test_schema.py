@@ -23,7 +23,7 @@ class ReportSchemaTests(unittest.TestCase):
         Draft202012Validator.check_schema(schema)
         self.validator = Draft202012Validator(schema)
         self.report = {
-            'schema_version': 4, 'tool_version': '0.2.0', 'project_name': None,
+            'schema_version': 5, 'tool_version': '0.2.0', 'project_name': None,
             'daemon_id': None, 'complete': True, 'actual_mounts_requested': False,
             'services': [{'service': 'db', 'image': 'fixture:1', 'image_volumes': ['/data'],
                           'configured_mounts': [{'type': 'volume', 'source': 'db',
@@ -213,7 +213,7 @@ class OtherOutputSchemaTests(unittest.TestCase):
                              f'https://raw.githubusercontent.com/theinfosecguy/volhint/main/docs/{name}.schema.json')
             self.validators[name] = Draft202012Validator(schema)
         self.baseline = {
-            'schema_version': 2, 'actual_mounts_requested': True,
+            'schema_version': 3, 'actual_mounts_requested': True,
             'project_name': 'fixture', 'daemon_id': 'fixture-daemon',
             'services': [{'service': 'db', 'context': {
                 'image': 'fixture:1', 'image_id': 'sha256:fixture', 'image_volumes': ['/data'],
@@ -371,6 +371,12 @@ class OtherOutputSchemaTests(unittest.TestCase):
                                          str(after_path), '--sarif'], capture_output=True, timeout=30)
                 self.assertEqual(output.returncode, 1, output.stderr)
                 validator.validate(json.loads(output.stdout))
+                output = subprocess.run([os.environ['VOLHINT_BINARY'], 'diff', str(before_path),
+                                         str(before_path), '--sarif'], capture_output=True, timeout=30)
+                self.assertEqual(output.returncode, 0, output.stderr)
+                identical = json.loads(output.stdout)
+                validator.validate(identical)
+                self.assertEqual(len(identical['runs'][0]['artifacts']), 1)
             if os.name == 'posix':
                 docker = directory / 'docker-fixture'
                 docker.write_text(f'#!{sys.executable}\n' + """import json, sys

@@ -50,7 +50,7 @@ fn copied_declarations_record_only_logical_identity_and_target() {
             assert_eq!(report.exit_code(), 0);
             assert!(report.services[0].configured_mounts.is_empty());
             let value = serde_json::to_value(&report).unwrap();
-            assert_eq!(value["schema_version"], 4);
+            assert_eq!(value["schema_version"], 5);
             assert_eq!(
                 value["services"][0]["copied_files"],
                 json!([{
@@ -251,7 +251,7 @@ fn copied_metadata_requires_its_declared_report_and_baseline_versions() {
         );
     }
     let mut baseline = serde_json::to_value(Baseline::from_report(&original).unwrap()).unwrap();
-    assert_eq!(baseline["schema_version"], 2);
+    assert_eq!(baseline["schema_version"], 3);
     assert_eq!(
         baseline["services"][0]["context"]["copied_files"][0]["target"],
         "/entry"

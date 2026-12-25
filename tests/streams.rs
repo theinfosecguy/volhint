@@ -211,7 +211,7 @@ fn saved_commands_accept_stdin_and_reject_reading_it_twice() {
             assert!(String::from_utf8_lossy(&output.stderr).contains("only supply one"));
         } else {
             let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(value["schema_version"], 2);
+            assert_eq!(value["schema_version"], 3);
             assert!(output.stderr.is_empty());
         }
     }

@@ -13,7 +13,7 @@ impl Report {
     /// Checks saved-report structure, including incomplete reports. Raw malformed
     /// audit evidence may be reported, but is not suitable for a saved snapshot.
     pub fn validate_snapshot(&self) -> Result<(), String> {
-        if !matches!(self.schema_version, 1..=4) {
+        if !matches!(self.schema_version, 1..=5) {
             return Err("Unsupported report schema version.".to_owned());
         }
         if self.project_name.as_deref().is_some_and(|name| {
@@ -51,7 +51,7 @@ impl Report {
             .findings
             .iter()
             .filter(|finding| {
-                finding.code == "CSA007"
+                finding.code == "VH007"
                     && finding.level == "unknown"
                     && finding.container.is_none()
             })

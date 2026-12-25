@@ -356,7 +356,7 @@ class Experiment:
             assert f'stress-sentinel-{self.run_id}' not in result.stdout + result.stderr
             assert result.returncode == 1, f'{stage} {mode}: expected warning status, got {result.returncode}'
             report = json.loads(result.stdout)
-            assert report['schema_version'] == 4 and type(report['schema_version']) is int
+            assert report['schema_version'] == 5 and type(report['schema_version']) is int
             assert report['tool_version'] == self.result['tool_version']
             assert report['project_name'] == self.project
             assert report['daemon_id'] == (self.result['daemon_id'] if mode == 'live' else None)

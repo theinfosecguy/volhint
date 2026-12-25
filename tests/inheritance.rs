@@ -826,7 +826,7 @@ fn preflight_inheritance_preserves_anonymous_warnings_and_unresolved_sources() {
         report
             .findings
             .iter()
-            .any(|finding| finding.code == "CSA003" && finding.service.as_deref() == Some("app"))
+            .any(|finding| finding.code == "VH003" && finding.service.as_deref() == Some("app"))
     );
     for change in ["missing", "external", "cycle", "image", "subpath"] {
         let mut configured = desired();
@@ -847,13 +847,13 @@ fn preflight_inheritance_preserves_anonymous_warnings_and_unresolved_sources() {
         assert_eq!(report.exit_code(), 2, "{change}");
         assert!(
             report.findings.iter().any(
-                |finding| finding.code == "CSA007" && finding.service.as_deref() == Some("app")
+                |finding| finding.code == "VH007" && finding.service.as_deref() == Some("app")
             ),
             "{change}"
         );
         assert!(
             !report.findings.iter().any(
-                |finding| finding.code == "CSA001" && finding.service.as_deref() == Some("app")
+                |finding| finding.code == "VH001" && finding.service.as_deref() == Some("app")
             ),
             "{change}"
         );
@@ -909,13 +909,13 @@ fn preflight_tmpfs_source_override_does_not_inherit_hidden_storage() {
         report
             .findings
             .iter()
-            .any(|finding| finding.code == "CSA001" && finding.service.as_deref() == Some("app"))
+            .any(|finding| finding.code == "VH001" && finding.service.as_deref() == Some("app"))
     );
     assert!(
         !report
             .findings
             .iter()
-            .any(|finding| finding.code == "CSA003" && finding.service.as_deref() == Some("app"))
+            .any(|finding| finding.code == "VH003" && finding.service.as_deref() == Some("app"))
     );
 }
 

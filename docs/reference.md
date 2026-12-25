@@ -146,7 +146,8 @@ option name.
 
 Saved reports and baselines using the earlier `CSA001`–`CSA007` and `CSA100` codes
 still load. They are normalized to `VH` codes before validation, comparison and
-baseline matching; new output always uses `VH` codes.
+baseline matching; new audit schema 5 and baseline schema 3 output uses `VH`
+codes. Earlier readers reject these versions before interpreting renamed codes.
 
 When an image volume lacks an exact or parent mount, `VH001` also names one
 configured child mount, if present. That child does not cover the image volume;
@@ -166,7 +167,7 @@ the name is empty. Their optional JSON `container` field preserves the raw
 identity. Service and image findings omit it; older saved reports still load.
 
 The published [audit JSON schema](report.schema.json) describes current output
-with `schema_version: 4`, `tool_version`, `project_name`, `daemon_id`, `complete`,
+with `schema_version: 5`, `tool_version`, `project_name`, `daemon_id`, `complete`,
 `actual_mounts_requested`, `services`, and `findings`. `complete` describes this
 check's evidence, not overall persistence safety. No deployed containers is a
 valid preflight state, and appears as an empty `containers` list. Without
@@ -182,15 +183,15 @@ normalized Compose name and can be null when unknown offline. Live reports recor
 the Docker daemon ID; offline reports have a null `daemon_id`. Observed mounts use
 `type`, matching configured mounts. Legacy schema 1 and 2 reports still load
 without provenance metadata. Saved reports accept observed `kind`; supplying
-both names is rejected. Schemas 3 and 4 validate provenance metadata. Known different daemon or
+both names is rejected. Schemas 3 and later validate provenance metadata. Known different daemon or
 project identities cannot be compared when both reports requested deployed
 evidence. Preflight-only reports can compare configuration across daemons; a
 known project name change is reported as a `project` change with an empty service
 field.
 
-New schema 2 baselines retain known project and daemon context and optional
-copied-file declarations. Schema 1 baselines still load with empty copied-file
-context. A known project change
+New schema 3 baselines retain known project and daemon context and optional
+copied-file declarations. Baseline schemas 1 and 2 still load; schema 1 uses empty
+copied-file context. A known project change
 requires reviewing warnings again. A known daemon change also requires review
 when both collections requested deployed evidence. Preflight and deployed reports
 can share reviewed logical warnings when their storage intent matches. Legacy
@@ -209,7 +210,7 @@ Schema 4 adds optional `services[].copied_files` entries containing only a
 `declaration` (`kind` and logical `source` key) and canonical `target`. These record
 inline config and environment config/secret copy intent. They establish no bind
 mount and do not verify copied-file presence, contents, ownership or mode.
-Nonempty copied-file metadata requires report schema 4 and baseline schema 2.
+Nonempty copied-file metadata requires at least report schema 4 and baseline schema 2.
 For file-backed mounts at an identical raw target, volumes take precedence over
 secrets, then configs. Repeated file-backed secret or config declarations use the last entry. Equivalent target
 spellings and duplicate explicit volume targets remain unknown.
@@ -224,21 +225,43 @@ log for either audit mode. Rules use the public finding codes. Warnings map to
 SARIF `warning`, information to `note`, and unknown evidence to `warning` with
 `properties.evidence_level: "unknown"`. Service, container and target context
 stay in result properties; container paths are not reported as source file
-locations. Results link to the actual Compose JSON input or explicit live `-f`
-inputs as whole-file analysis context. The first input is the primary location;
-other Compose inputs are related locations and all inputs appear in `artifacts`.
-These links do not identify a service's originating declaration. No source line
-numbers or snippets are invented. File URIs resolve symlinks and percent-encode
-spaces, reserved characters and Unicode. Live SARIF requires explicit `-f FILE`
-inputs; autodiscovered sources cannot be associated safely. SARIF also requires
-file operands instead of stdin, and paths must be valid Unicode. JSON and text
-retain their existing stdin and discovery support.
+locations. Service findings also carry a logical `services/SERVICE` location.
+A single Compose JSON or explicit live `-f` input supplies whole-file physical
+context. With multiple inputs, the primary location is logical and every file
+appears as related whole-input context; no result is assigned blindly to the first
+file. Stdin and live Compose discovery use logical context because normalized
+Compose output does not retain declaration file provenance. All known input files
+appear once in `artifacts`, including repeated diff operands. No source line
+numbers, snippets or declaration file associations are inferred. Paths resolve
+symlinks and percent-encode spaces, reserved characters and Unicode. Files within
+the working directory use relative URIs; files outside it use absolute file URIs.
+Paths must be valid Unicode.
 
-GitHub requires at least one location to display a code-scanning result. Whole-file
-locations do not establish pull-request line annotations; those require source
-lines in the pull-request diff. Files must also be available to the consumer at
-the recorded path. See [GitHub SARIF support](https://docs.github.com/en/code-security/reference/code-scanning/sarif-files/sarif-support).
-Project/daemon context and a supplied baseline summary are run properties. Reviewed warnings remain in the results. Incomplete analysis sets
+For audit, diff or orphan SARIF, `--sarif-source FILE` explicitly associates every
+result with an existing source file as its primary whole-file physical location;
+known analysis inputs remain related context. This option requires `--sarif`,
+rejects stdin and directories, and never reads or embeds source contents. The
+caller must select the file that supplies useful context, for example:
+
+```sh
+docker compose config --format json | volhint --compose - --images images.json \
+  --sarif --sarif-source compose.yaml
+volhint --live --sarif --sarif-source compose.yaml
+```
+
+GitHub uses only the first physical result location to display a code-scanning
+alert. Logical-only stdin, discovery and multiple-file results remain valid SARIF
+but do not supply a source alert location. An explicit source association supplies
+whole-file context; it does not establish pull-request line annotations, which
+require source lines in the pull-request diff. Files must also be available to the
+consumer at the recorded path. See [GitHub SARIF support](https://docs.github.com/en/code-security/reference/code-scanning/sarif-files/sarif-support).
+Project/daemon context and a supplied baseline summary are run properties.
+Reviewed warnings remain visible at their original severity and carry standard
+`suppressions: [{"kind":"external","status":"accepted"}]` in addition to
+`properties.baseline_status`. Consumers decide how to apply suppressions; GitHub
+code scanning may require a separate alert dismissal and is not guaranteed to
+honor external suppressions. No hosted ingestion or dismissal is performed.
+Incomplete analysis sets
 `invocations[].executionSuccessful` to false and adds a warning notification;
 `invocations[].exitCode` matches the selected exit policy, including exit 3 for
 emitted incomplete reports with `--distinct-exit-codes`. Baseline validation errors
@@ -247,7 +270,7 @@ are checked against the output byte limit before any bytes are emitted.
 
 The schema describes current audit output, including nullable metadata and an
 optional finding `container`. The saved-report reader additionally accepts schemas
-1, 2 and 3, old observed mount `kind` fields and earlier `CSA` codes; these are legacy input
+1, 2, 3 and 4, old observed mount `kind` fields and earlier `CSA` codes; these are legacy input
 formats rather than current output. Neither SARIF nor audit JSON contains raw
 inspect environment values or command lines; names and storage paths remain
 potentially sensitive.

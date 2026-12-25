@@ -79,7 +79,9 @@ image reference and declarations stay the same. Reviewed image mismatch warnings
 Container IDs, names and input ordering do not affect matching. `diff` continues
 to show physical image, source and origin changes. Text audits mark each warning
 as `reviewed` or `new`; JSON warnings and SARIF result properties carry the same
-`baseline_status`. Saved statuses are discarded when reading reports and recomputed
+`baseline_status`. Reviewed SARIF warnings also carry accepted external suppressions;
+consumer support varies, and GitHub alert dismissal may require a separate action.
+Saved statuses are discarded when reading reports and recomputed
 from the supplied baseline.
 
 Creating a baseline requires complete evidence. Unknown findings and warnings
