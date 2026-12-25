@@ -40,7 +40,6 @@ service's data before recreating its containers.
 
 ## Quick start
 
-Published binary archives are listed under [Releases](https://github.com/theinfosecguy/volhint/releases).
 From a checkout, with Rust 1.88 or newer:
 
 ```sh
