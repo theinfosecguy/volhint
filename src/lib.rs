@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod limits;
+
 #[derive(Deserialize)]
 pub struct Compose {
     pub name: Option<String>,
@@ -25,6 +27,8 @@ pub struct Mount {
     #[serde(rename = "type")]
     kind: String,
     source: Option<String>,
+    #[serde(skip)]
+    resolved_source: Option<String>,
     target: String,
     #[serde(default)]
     read_only: bool,
@@ -123,6 +127,10 @@ pub struct Report {
     pub actual_mounts_requested: bool,
     pub services: Vec<ServiceReport>,
     pub findings: Vec<Finding>,
+    #[serde(skip)]
+    used_bytes: u64,
+    #[serde(skip)]
+    limited: bool,
 }
 
 #[derive(Serialize)]
@@ -159,6 +167,34 @@ pub struct Finding {
 }
 
 impl Report {
+    fn limit(&mut self) {
+        if !self.limited {
+            self.limited = true;
+            self.complete = false;
+            self.findings.push(Finding {
+                code: "CSA006",
+                level: "unknown",
+                service: None,
+                target: None,
+                message: "The audit reached its report resource limit; remaining evidence was not assessed.".into(),
+            });
+        }
+    }
+
+    fn reserve(&mut self, value: &impl Serialize) -> bool {
+        if self.limited {
+            return false;
+        }
+        let mut budget = limits::ByteBudget::new(limits::MAX_REPORT_BYTES - self.used_bytes);
+        if serde_json::to_writer(&mut budget, value).is_err() {
+            self.limit();
+            false
+        } else {
+            self.used_bytes = limits::MAX_REPORT_BYTES - budget.remaining();
+            true
+        }
+    }
+
     fn finding(
         &mut self,
         code: &'static str,
@@ -167,14 +203,24 @@ impl Report {
         target: Option<&str>,
         message: impl Into<String>,
     ) {
-        self.complete &= level != "unknown";
-        self.findings.push(Finding {
+        if self.limited {
+            return;
+        }
+        if self.findings.len() >= limits::MAX_FINDINGS {
+            self.limit();
+            return;
+        }
+        let finding = Finding {
             code,
             level,
             service: service.map(str::to_owned),
             target: target.map(str::to_owned),
             message: message.into(),
-        });
+        };
+        if self.reserve(&finding) {
+            self.complete &= level != "unknown";
+            self.findings.push(finding);
+        }
     }
 
     pub fn exit_code(&self) -> i32 {
@@ -304,6 +350,8 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
         actual_mounts_requested: containers.is_some(),
         services: Vec::new(),
         findings: Vec::new(),
+        used_bytes: 0,
+        limited: false,
     };
     if compose.services.is_empty() {
         report.finding("CSA006", "unknown", None, None, "No services to inspect.");
@@ -330,6 +378,9 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
     }
     let mut by_service: BTreeMap<&str, Vec<&Container>> = BTreeMap::new();
     for container in containers.unwrap_or_default() {
+        if report.limited {
+            break;
+        }
         let labels = container.config.as_ref().and_then(|c| c.labels.as_ref());
         let service = labels.and_then(|l| l.get("com.docker.compose.service"));
         let project = labels.and_then(|l| l.get("com.docker.compose.project"));
@@ -349,11 +400,15 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
         }
     }
     for (name, service) in &compose.services {
+        if report.limited {
+            break;
+        }
         let mut mounts = service.volumes.clone();
         mounts.extend(service.tmpfs.iter().map(|target| {
             Mount {
                 kind: "tmpfs".to_owned(),
                 source: None,
+                resolved_source: None,
                 target: target.split(':').next().unwrap_or(target).to_owned(),
                 read_only: target
                     .split_once(':')
@@ -363,6 +418,18 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
         }));
         let mut seen = BTreeSet::new();
         mounts.retain_mut(|mount| {
+            if report.limited {
+                return false;
+            }
+            mount.resolved_source = if mount.kind == "volume" {
+                mount.source.as_deref().filter(|source| !source.is_empty())
+                    .and_then(|source| volume_name(compose, source))
+            } else {
+                None
+            };
+            if !report.reserve(&mount.resolved_source) {
+                return false;
+            }
             match normalize_path(&mount.target) {
                 Ok(target) => mount.target = target,
                 Err(reason) => {
@@ -444,6 +511,9 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
             }) => {
                 let mut paths = Vec::new();
                 for path in config.volumes.iter().flat_map(|v| v.keys()) {
+                    if report.limited {
+                        break;
+                    }
                     match normalize_path(path) {
                         Ok(path) => paths.push(path),
                         Err(reason) => {
@@ -458,9 +528,23 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 None
             }
         };
+        // Charge shared image declarations before expanding them for every service.
+        if !report.reserve(&(name, &service.image, &image_volumes, &mounts)) {
+            report.services.push(ServiceReport {
+                service: name.clone(),
+                image: service.image.clone(),
+                image_volumes: None,
+                configured_mounts: Vec::new(),
+                containers: Vec::new(),
+            });
+            break;
+        }
         let image_volume_targets: BTreeSet<_> =
             image_volumes.iter().flatten().map(String::as_str).collect();
         for path in image_volumes.iter().flatten() {
+            if report.limited {
+                break;
+            }
             if mounts_by_target.contains_key(path.as_str()) {
                 continue;
             }
@@ -475,6 +559,9 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
         }
         let mut container_reports = Vec::new();
         for container in by_service.get(name.as_str()).into_iter().flatten() {
+            if report.limited {
+                break;
+            }
             for mount in container
                 .host_config
                 .as_ref()
@@ -619,6 +706,9 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
             let mut observed = Vec::new();
             let mut observed_targets = BTreeSet::new();
             for (actual, target) in actual.iter().zip(&actual_targets) {
+                if report.limited {
+                    break;
+                }
                 let target = match target {
                     Ok(target) => target.clone(),
                     Err(reason) => {
@@ -696,6 +786,9 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 });
             }
             for configured in &mounts {
+                if report.limited {
+                    break;
+                }
                 let actual = actual_by_target
                     .get(&configured.target)
                     .map(|&index| &actual[index]);
@@ -717,10 +810,10 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                         .and_then(|p| normalize_path(p).ok())
                         != configured.source;
                 } else if configured.kind == "volume"
-                    && let Some(source) = configured.source.as_ref().filter(|s| !s.is_empty())
+                    && configured.source.as_ref().is_some_and(|s| !s.is_empty())
                 {
-                    if let Some(expected) = volume_name(compose, source) {
-                        mismatch |= actual.name.as_ref() != Some(&expected);
+                    if let Some(expected) = configured.resolved_source.as_ref() {
+                        mismatch |= actual.name.as_ref() != Some(expected);
                     } else {
                         report.finding("CSA006", "unknown", Some(name), Some(&configured.target), "Named volume's engine name could not be resolved from the Compose volume declarations and project name.");
                     }
@@ -730,11 +823,15 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                     report.finding("CSA005", "warning", Some(name), Some(&configured.target), "Observed mount type, source, or read-only mode differs from Compose. Equivalent symlink or daemon paths require manual verification.");
                 }
             }
-            container_reports.push(ContainerReport {
+            let container_report = ContainerReport {
                 id: container.id.clone(),
                 name: container.name.clone(),
                 mounts: observed,
-            });
+            };
+            if !report.reserve(&container_report) {
+                break;
+            }
+            container_reports.push(container_report);
         }
         report.services.push(ServiceReport {
             service: name.clone(),

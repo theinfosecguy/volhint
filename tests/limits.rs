@@ -1,0 +1,72 @@
+use serde_json::json;
+use volhint::{Compose, Image, audit};
+
+fn fanout(services: usize, paths: Vec<String>) -> volhint::Report {
+    let compose: Compose = serde_json::from_value(json!({
+        "services": (0..services).map(|i| (format!("s{i}"), json!({"image":"fixture:1"})))
+            .collect::<serde_json::Map<_, _>>()
+    }))
+    .unwrap();
+    let images: Vec<Image> = serde_json::from_value(json!([{
+        "Id":"sha256:fixture", "RepoTags":["fixture:1"], "Os":"linux",
+        "Config":{"Volumes":paths.into_iter().map(|path| (path, json!({})))
+            .collect::<serde_json::Map<_, _>>()}
+    }]))
+    .unwrap();
+    audit(&compose, &images, None)
+}
+
+#[test]
+fn shared_image_fanout_stops_with_visible_warnings_and_incomplete_evidence() {
+    let report = fanout(20_000, (0..500).map(|i| format!("/data/p{i}")).collect());
+    assert!(!report.complete);
+    assert_eq!(report.exit_code(), 2);
+    assert!(report.services.len() < 20_000);
+    assert_eq!(report.findings.len(), volhint::limits::MAX_FINDINGS + 1);
+    assert_eq!(report.findings[0].code, "CSA001");
+    assert_eq!(report.findings.last().unwrap().level, "unknown");
+}
+
+#[test]
+fn repeated_long_paths_are_bounded_before_the_finding_count_limit() {
+    let report = fanout(1_000, vec![format!("/{}", "x".repeat(1024 * 1024))]);
+    assert!(!report.complete);
+    assert_eq!(report.exit_code(), 2);
+    assert!(report.services.len() < 50);
+    assert!(report.findings.len() < 50);
+}
+
+#[test]
+fn ordinary_shared_images_keep_complete_inventory() {
+    let report = fanout(2, (0..500).map(|i| format!("/data/p{i}")).collect());
+    assert!(report.complete);
+    assert_eq!(report.exit_code(), 1);
+    assert_eq!(report.services.len(), 2);
+    assert_eq!(report.findings.len(), 1_000);
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|finding| finding.code == "CSA001")
+    );
+}
+
+#[test]
+fn resolved_volume_names_cannot_expand_shared_project_metadata_without_bound() {
+    let compose: Compose = serde_json::from_value(json!({
+        "name":"p".repeat(1024 * 1024),
+        "services":{"db":{"image":"fixture:1","volumes":(0..1_000).map(|i| json!({
+            "type":"volume","source":"data","target":format!("/data/p{i}")
+        })).collect::<Vec<_>>() }},
+        "volumes":{"data":{}}
+    }))
+    .unwrap();
+    let images: Vec<Image> = serde_json::from_value(json!([{
+        "Id":"sha256:fixture","RepoTags":["fixture:1"],"Os":"linux","Config":{}
+    }]))
+    .unwrap();
+    let report = audit(&compose, &images, None);
+    assert!(!report.complete);
+    assert_eq!(report.exit_code(), 2);
+    assert_eq!(report.findings.last().unwrap().level, "unknown");
+}
