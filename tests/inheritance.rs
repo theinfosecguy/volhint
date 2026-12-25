@@ -43,6 +43,126 @@ fn app(report: &Report) -> &volhint::ServiceReport {
         .unwrap()
 }
 
+fn inherited_warning_report(engine_source: &str, origin: &str) -> Report {
+    let mut desired = desired();
+    desired["services"]["app"]["volumes"] = json!([{"type":"volume","target":"/warning"}]);
+    if origin == "named" {
+        desired["volumes"]["data"]["name"] = json!(engine_source);
+    } else {
+        desired["services"]["source"]["volumes"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("source");
+    }
+    let mut actual = containers();
+    for container in actual.as_array_mut().unwrap() {
+        container["Mounts"][0]["Name"] = json!(engine_source);
+    }
+    if origin == "anonymous" {
+        actual[0]["HostConfig"]["Mounts"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("Source");
+    } else {
+        actual[0]["HostConfig"]["Mounts"][0]["Source"] = json!(engine_source);
+    }
+    actual[1]["HostConfig"]["Mounts"] = json!([{"Type":"volume","Target":"/warning"}]);
+    actual[1]["Mounts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"Type":"volume","Name":"warning-cache","Destination":"/warning","RW":true}));
+    inspect(desired, Some(actual))
+}
+
+#[test]
+fn renewed_inherited_anonymous_and_reused_storage_keeps_logical_warnings() {
+    for origin in ["anonymous", "reused"] {
+        let original = inherited_warning_report("old-cache", origin);
+        assert_eq!(original.exit_code(), 1);
+        let baseline = Baseline::from_report(&original).unwrap();
+        let renewed = inherited_warning_report("new-cache", origin);
+        let summary = baseline.apply(&renewed).unwrap();
+        assert_eq!(summary.new_warnings, 0, "{origin}");
+        assert_eq!(summary.stale_warnings, 0, "{origin}");
+        assert_eq!(
+            summary.existing_warnings,
+            original
+                .findings
+                .iter()
+                .filter(|finding| finding.level == "warning")
+                .count()
+        );
+        assert!(
+            compare(&original, &renewed)
+                .unwrap()
+                .changes
+                .iter()
+                .any(|change| change.area == "configured_mount" && change.service == "app")
+        );
+    }
+    let original = inherited_warning_report("old-named", "named");
+    let baseline = Baseline::from_report(&original).unwrap();
+    let changed = inherited_warning_report("new-named", "named");
+    assert_eq!(baseline.apply(&changed).unwrap().new_warnings, 1);
+}
+
+#[test]
+fn inherited_anonymous_review_requires_matching_sources_modes_subpaths_and_references() {
+    let original = inherited_warning_report("old-cache", "anonymous");
+    let baseline = Baseline::from_report(&original).unwrap();
+    for change in [
+        "source",
+        "mode",
+        "subpath",
+        "reference",
+        "named",
+        "unproved",
+        "replica",
+    ] {
+        let mut value = serde_json::to_value(&original).unwrap();
+        let app = value["services"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|service| service["service"] == "app")
+            .unwrap();
+        let configured = app["configured_mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|mount| mount["target"] == "/data")
+            .unwrap();
+        match change {
+            "source" => app["containers"][0]["mounts"][0]["source"] = json!("drift"),
+            "mode" => {
+                app["configured_mounts"][configured]["read_only"] = json!(true);
+                app["containers"][0]["mounts"][0]["read_only"] = json!(true);
+            }
+            "subpath" => {
+                app["configured_mounts"][configured]["volume"] = json!({"subpath":"child"});
+                app["containers"][0]["mounts"][0]["subpath"] = json!("child");
+            }
+            "reference" => app["volumes_from"] = json!(["source:ro"]),
+            "named" => app["containers"][0]["mounts"][0]["classification"] = json!("named_volume"),
+            "unproved" => app["volumes_from"] = json!([]),
+            "replica" => {
+                let mut replica = app["containers"][0].clone();
+                replica["id"] = json!("app-replica");
+                replica["name"] = json!("/fixture-app-2");
+                replica["mounts"][0]["source"] = json!("drift");
+                app["containers"].as_array_mut().unwrap().push(replica);
+            }
+            _ => unreachable!(),
+        }
+        let changed: Report = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            baseline.apply(&changed).unwrap().new_warnings,
+            2,
+            "{change}"
+        );
+    }
+}
+
 #[test]
 fn service_inheritance_covers_exact_image_volumes_and_bind_mounts() {
     let report = inspect(desired(), Some(containers()));

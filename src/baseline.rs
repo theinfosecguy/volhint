@@ -357,8 +357,43 @@ impl ServiceContext {
         // Review logical storage intent; diff separately retains physical identities.
         context.image_id = None;
         context.image_volumes.sort();
+        if !self.volumes_from.is_empty() && !self.observed_containers.is_empty() {
+            let configured: BTreeMap<_, _> = self
+                .configured_mounts
+                .iter()
+                .filter(|mount| {
+                    mount.kind == "volume"
+                        && mount.source.is_some()
+                        && mount.source == mount.resolved_source
+                })
+                .map(|mount| (mount.target.as_str(), mount))
+                .collect();
+            let mut proved = BTreeMap::new();
+            for container in &self.observed_containers {
+                for mount in &container.mounts {
+                    if mount.kind == "volume"
+                        && matches!(
+                            mount.classification.as_str(),
+                            "anonymous_volume" | "explicit_or_reused_volume"
+                        )
+                        && let Some(configured) = configured.get(mount.target.as_str())
+                        && mount.source == configured.source
+                        && mount.read_only == configured.read_only
+                        && mount.subpath == configured.subpath
+                    {
+                        *proved.entry(mount.target.as_str()).or_insert(0) += 1;
+                    }
+                }
+            }
+            for mount in &mut context.configured_mounts {
+                if proved.get(mount.target.as_str()) == Some(&self.observed_containers.len()) {
+                    mount.source = None;
+                    mount.resolved_source = None;
+                }
+            }
+        }
         context.configured_mounts.sort();
-        let configured: BTreeMap<_, _> = self
+        let configured: BTreeMap<_, _> = context
             .configured_mounts
             .iter()
             .map(|m| (m.target.as_str(), m))
