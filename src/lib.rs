@@ -555,6 +555,8 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                         }
                     }
                 }
+                paths.sort_unstable();
+                paths.dedup();
                 Some(paths)
             }
             _ => {

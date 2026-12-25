@@ -121,6 +121,52 @@ fn configured_mount_text_shows_paths_modes_and_absent_sources_safely() {
 }
 
 #[test]
+fn normalized_image_volume_aliases_emit_one_warning_per_target() {
+    let dir = Temp::new();
+    let compose = dir.0.join("compose.json");
+    let images = dir.0.join("images.json");
+    fs::write(&compose, br#"{"services":{"app":{"image":"fixture:1"}}}"#).unwrap();
+    for (volumes, targets) in [
+        (json!({"/data":{}}), json!(["/data"])),
+        (
+            json!({"/data":{}, "/data/":{}, "//data///":{}}),
+            json!(["/data"]),
+        ),
+        (
+            json!({"/data":{}, "/other":{}, "//other/":{}}),
+            json!(["/data", "/other"]),
+        ),
+    ] {
+        fs::write(
+            &images,
+            serde_json::to_vec(&json!([{
+                "Id":"sha256:fixture", "RepoTags":["fixture:1"],
+                "Config":{"Volumes":volumes}
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+        let audit = || {
+            let mut cmd = command();
+            cmd.arg("--compose")
+                .arg(&compose)
+                .arg("--images")
+                .arg(&images)
+                .arg("--json");
+            cmd
+        };
+        let output = audit().output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stderr.is_empty());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let warnings = targets.as_array().unwrap().len();
+        assert_eq!(report["complete"], true);
+        assert_eq!(report["services"][0]["image_volumes"], targets);
+        assert_eq!(report["findings"].as_array().unwrap().len(), warnings);
+    }
+}
+
+#[test]
 fn malformed_inputs_and_arguments_exit_two_without_echoing_values() {
     let dir = Temp::new();
     let invalid = dir.0.join("invalid.json");

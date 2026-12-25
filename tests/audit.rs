@@ -441,6 +441,36 @@ fn missing_image_build_only_and_inheritance_are_incomplete() {
 }
 
 #[test]
+fn image_volume_aliases_do_not_hide_invalid_declarations() {
+    let desired = serde_json::from_value(compose(json!([]))).unwrap();
+    let images: Vec<Image> = serde_json::from_value(json!([{
+        "Id":"sha256:fixture", "RepoTags":["audit-fixture:1"],
+        "Config":{"Volumes":{"/data":{}, "/data/":{}, "/data/../other":{}, "relative":{}}}
+    }]))
+    .unwrap();
+    let report = audit(&desired, &images, None);
+    assert_eq!(report.exit_code(), 2);
+    assert!(!report.complete);
+    assert_eq!(
+        report.services[0].image_volumes.as_deref(),
+        Some(&["/data".to_owned()][..])
+    );
+    for target in ["/data/../other", "relative"] {
+        assert!(report.findings.iter().any(|finding| {
+            finding.code == "CSA007" && finding.target.as_deref() == Some(target)
+        }));
+    }
+    assert_eq!(
+        report
+            .findings
+            .iter()
+            .filter(|f| f.code == "CSA001")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn ambiguous_paths_and_unsupported_mounts_are_incomplete() {
     for mount in [
         json!({"type":"bind","source":"/host","target":"/data/../data/db"}),
