@@ -59,7 +59,7 @@ fn current_audits_preserve_new_observed_evidence() {
         serde_json::from_str(include_str!("fixtures/shadowed-containers.json")).unwrap();
     let report = audit(&compose, &images, Some(&containers));
     assert!(report.validate_snapshot().is_ok());
-    assert_eq!(serde_json::to_value(&report).unwrap()["schema_version"], 3);
+    assert_eq!(serde_json::to_value(&report).unwrap()["schema_version"], 4);
     let container = &report.services[0].containers[0];
     assert_eq!(container.image.as_deref(), Some("sha256:fixture"));
     assert_eq!(container.mounts[0].read_only, Some(false));
@@ -198,7 +198,7 @@ fn duplicate_inventory_and_noncanonical_targets_are_rejected_privately() {
 #[test]
 fn unsupported_and_inconsistent_snapshot_fields_are_rejected() {
     for (field, replacement) in [
-        ("schema_version", json!(4)),
+        ("schema_version", json!(5)),
         ("actual_mounts_requested", json!(false)),
     ] {
         let mut value = snapshot();

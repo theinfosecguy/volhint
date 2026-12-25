@@ -57,7 +57,7 @@ fn offline_cli_json_and_human_reports_warn_without_environment_secrets() {
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["findings"][0]["code"], "CSA002");
     assert_eq!(json["complete"], true);
-    assert_eq!(json["schema_version"], 3);
+    assert_eq!(json["schema_version"], 4);
     assert_eq!(json["tool_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(json["project_name"], "fixture");
     assert!(json["daemon_id"].is_null());
@@ -437,6 +437,64 @@ fn comparison_text_describes_values_and_escapes_controls_without_changing_json_v
     assert_eq!(comparison["schema_version"], 1);
     assert_eq!(comparison["changes"][0]["before"]["source"], before_source);
     assert_eq!(comparison["changes"][0]["after"]["source"], after_source);
+}
+
+#[test]
+fn copied_file_human_reports_and_comparisons_describe_intent_without_values() {
+    let dir = Temp::new();
+    let compose = dir.0.join("compose.json");
+    let images = dir.0.join("images.json");
+    let left = dir.0.join("before.json");
+    let right = dir.0.join("after.json");
+    fs::write(
+        &compose,
+        serde_json::to_vec(&json!({"name":"fixture","services":{
+        "app":{"image":"fixture:1","configs":["entry"]}},
+        "configs":{"entry":{"content":"PRIVATE_COPIED_CONTENT"}}}))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &images,
+        br#"[{"Id":"sha256:fixture","RepoTags":["fixture:1"],"Config":{}}]"#,
+    )
+    .unwrap();
+    let output = command()
+        .arg("--compose")
+        .arg(&compose)
+        .arg("--images")
+        .arg(&images)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("copied config entry -> /entry (declaration only"));
+    assert!(text.contains("presence, contents and file mode are not checked"));
+    assert!(!text.contains("PRIVATE_"));
+    let output = command()
+        .arg("--compose")
+        .arg(&compose)
+        .arg("--images")
+        .arg(&images)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    fs::write(&left, &output.stdout).unwrap();
+    let mut report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    report["services"][0]["copied_files"][0]["declaration"]["source"] = json!("renamed");
+    fs::write(&right, serde_json::to_vec(&report).unwrap()).unwrap();
+    let output = command()
+        .arg("diff")
+        .arg(&left)
+        .arg(&right)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("changed copied file: app /entry"));
+    assert!(text.contains("before: copied config entry (declaration only)"));
+    assert!(text.contains("after: copied config renamed (declaration only)"));
 }
 
 #[test]

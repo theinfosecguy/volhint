@@ -468,6 +468,29 @@ pub fn compare(before: &Report, after: &Report) -> Result<Comparison, String> {
                 after,
             );
         }
+        let before_copied: BTreeMap<_, _> = before
+            .into_iter()
+            .flat_map(|service| &service.copied_files)
+            .map(|entry| (entry.target.as_str(), &entry.declaration))
+            .collect();
+        let after_copied: BTreeMap<_, _> = after
+            .into_iter()
+            .flat_map(|service| &service.copied_files)
+            .map(|entry| (entry.target.as_str(), &entry.declaration))
+            .collect();
+        for target in keys(&before_copied, &after_copied) {
+            if comparison.limited {
+                break;
+            }
+            comparison.change(
+                "copied_file",
+                service,
+                None,
+                Some(target),
+                before_copied.get(target).map(|entry| json!(entry)),
+                after_copied.get(target).map(|entry| json!(entry)),
+            );
+        }
         // A missing declaration list is unknown, rather than an empty list.
         if before.is_some_and(|service| service.image_volumes.is_none())
             || after.is_some_and(|service| service.image_volumes.is_none())

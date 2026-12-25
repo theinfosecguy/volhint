@@ -1,4 +1,6 @@
-use crate::{FileDeclaration, Report, ServiceReport, normalize_bind_source, normalize_path};
+use crate::{
+    CopiedFile, FileDeclaration, Report, ServiceReport, normalize_bind_source, normalize_path,
+};
 use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,6 +35,8 @@ struct ServiceContext {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     volumes_from: Vec<String>,
     configured_mounts: Vec<ConfiguredMount>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    copied_files: Vec<CopiedFile>,
     observed_containers: Vec<ContainerContext>,
 }
 
@@ -147,7 +151,7 @@ impl Baseline {
         }
         services.sort_by(|left, right| left.service.cmp(&right.service));
         let baseline = Self {
-            schema_version: 1,
+            schema_version: 2,
             actual_mounts_requested: report.actual_mounts_requested,
             project_name: report.project_name.clone(),
             daemon_id: report.daemon_id.clone(),
@@ -158,7 +162,7 @@ impl Baseline {
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.schema_version != 1 {
+        if !matches!(self.schema_version, 1 | 2) {
             return Err("Unsupported baseline schema version.");
         }
         if self.project_name.as_deref().is_some_and(|name| !text(name))
@@ -172,6 +176,9 @@ impl Baseline {
         let mut services = BTreeSet::new();
         let mut total = 0usize;
         for service in &self.services {
+            if self.schema_version < 2 && !service.context.copied_files.is_empty() {
+                return Err("Copied-file context requires baseline schema version 2.");
+            }
             if !compose_key(&service.service) || !services.insert(&service.service) {
                 return Err("Invalid or duplicate baseline service.");
             }
@@ -357,6 +364,7 @@ impl ServiceContext {
         // Review logical storage intent; diff separately retains physical identities.
         context.image_id = None;
         context.image_volumes.sort();
+        context.copied_files.sort();
         if !self.volumes_from.is_empty() && !self.observed_containers.is_empty() {
             let configured: BTreeMap<_, _> = self
                 .configured_mounts
@@ -527,6 +535,7 @@ impl ServiceContext {
             image_volumes,
             volumes_from: service.volumes_from.clone(),
             configured_mounts,
+            copied_files: service.copied_files.clone(),
             observed_containers,
         })
     }
@@ -554,6 +563,12 @@ impl ServiceContext {
 
     fn validate(&self, actual_mounts_requested: bool) -> Result<(), &'static str> {
         self.validate_identity(actual_mounts_requested)?;
+        let mut copied_targets = BTreeSet::new();
+        for entry in &self.copied_files {
+            if !entry.valid() || !copied_targets.insert(&entry.target) {
+                return Err("Invalid or duplicate baseline copied-file evidence.");
+            }
+        }
         for reference in &self.volumes_from {
             if !crate::inheritance::Reference::parse(reference, true)
                 .is_ok_and(|parsed| parsed.canonical() == *reference)

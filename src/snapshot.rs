@@ -13,7 +13,7 @@ impl Report {
     /// Checks saved-report structure, including incomplete reports. Raw malformed
     /// audit evidence may be reported, but is not suitable for a saved snapshot.
     pub fn validate_snapshot(&self) -> Result<(), String> {
-        if !matches!(self.schema_version, 1..=3) {
+        if !matches!(self.schema_version, 1..=4) {
             return Err("Unsupported report schema version.".to_owned());
         }
         if self.project_name.as_deref().is_some_and(|name| {
@@ -21,7 +21,7 @@ impl Report {
         }) {
             return Err("Snapshot contains an invalid Compose project name.".to_owned());
         }
-        if self.schema_version == 3 {
+        if self.schema_version >= 3 {
             if self.tool_version.as_deref().is_none_or(|version| {
                 version.is_empty()
                     || version.len() > 128
@@ -51,11 +51,22 @@ impl Report {
         let mut containers = BTreeSet::new();
         let mut container_references = BTreeSet::new();
         for service in &self.services {
+            if self.schema_version < 4 && !service.copied_files.is_empty() {
+                return Err("Copied-file evidence requires report schema version 4.".to_owned());
+            }
             if service.service.is_empty() || !services.insert(service.service.as_str()) {
                 return Err("Snapshot contains an empty or duplicate service name.".to_owned());
             }
             if self.complete && service.image_volumes.is_none() {
                 return Err("Complete snapshot is missing image volume evidence.".to_owned());
+            }
+            let mut copied_targets = BTreeSet::new();
+            for entry in &service.copied_files {
+                if !entry.valid() || !copied_targets.insert(&entry.target) {
+                    return Err(
+                        "Snapshot contains invalid or duplicate copied-file evidence.".to_owned(),
+                    );
+                }
             }
             for reference in &service.volumes_from {
                 if !crate::inheritance::Reference::parse(reference, true)

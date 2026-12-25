@@ -70,13 +70,39 @@ impl FileDeclaration {
     }
 }
 
+#[derive(Clone, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CopiedFile {
+    declaration: FileDeclaration,
+    target: String,
+}
+
+impl CopiedFile {
+    fn valid(&self) -> bool {
+        self.declaration.valid()
+            && normalize_path(&self.target).is_ok_and(|target| target == self.target)
+    }
+}
+
+impl std::fmt::Display for CopiedFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "copied {} {} -> {}",
+            self.declaration.kind.escape_debug(),
+            self.declaration.source.escape_debug(),
+            self.target.escape_debug()
+        )
+    }
+}
+
 #[derive(Deserialize)]
 struct FileDefinition {
     file: Option<String>,
     #[serde(default)]
     external: bool,
-    environment: Option<serde::de::IgnoredAny>,
-    content: Option<serde::de::IgnoredAny>,
+    environment: Option<String>,
+    content: Option<String>,
     driver: Option<serde::de::IgnoredAny>,
     template_driver: Option<serde::de::IgnoredAny>,
 }
@@ -231,6 +257,8 @@ pub struct ServiceReport {
     pub image_id: Option<String>,
     pub image_volumes: Option<Vec<String>>,
     pub configured_mounts: Vec<Mount>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copied_files: Vec<CopiedFile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes_from: Vec<String>,
     pub containers: Vec<ContainerReport>,
@@ -733,7 +761,14 @@ fn configured_mounts(
     name: &str,
     service: &Service,
     report: &mut Report,
-) -> (Vec<Mount>, BTreeSet<String>, BTreeSet<String>) {
+) -> (
+    Vec<Mount>,
+    Vec<CopiedFile>,
+    BTreeSet<String>,
+    BTreeSet<String>,
+) {
+    let mut copied_files = Vec::new();
+    let mut copied_targets = BTreeSet::new();
     let mut mounts: Vec<_> = service
         .volumes
         .iter()
@@ -773,20 +808,78 @@ fn configured_mounts(
                 FileReference::Short(source) => (source, None),
                 FileReference::Long { source, target } => (source, target.as_deref()),
             };
-            let file = definitions
-                .get(source)
+            let definition = definitions.get(source).filter(|definition| {
+                !definition.external
+                    && definition.driver.is_none()
+                    && definition.template_driver.is_none()
+                    && usize::from(definition.file.is_some())
+                        + usize::from(definition.environment.is_some())
+                        + usize::from(definition.content.is_some())
+                        == 1
+            });
+            if definition.is_some_and(|definition| {
+                definition
+                    .environment
+                    .as_ref()
+                    .is_some_and(|name| !name.is_empty())
+                    || kind == "config" && definition.content.is_some()
+            }) {
+                if copied_files.len() >= limits::MAX_FINDINGS {
+                    report.limit();
+                    break;
+                }
+                if !report.reserve(&(kind, source, target)) {
+                    break;
+                }
+                let target = target.filter(|target| !target.is_empty()).unwrap_or(source);
+                let target = if target.starts_with('/') {
+                    target.to_owned()
+                } else {
+                    format!("{base}{target}")
+                };
+                let entry = CopiedFile {
+                    declaration: FileDeclaration {
+                        kind: kind.to_owned(),
+                        source: source.clone(),
+                    },
+                    target: match normalize_path(&target) {
+                        Ok(target) => target,
+                        Err(reason) => {
+                            report.finding(
+                                "CSA007",
+                                "unknown",
+                                Some(name),
+                                None,
+                                Some(&target),
+                                reason,
+                            );
+                            continue;
+                        }
+                    },
+                };
+                if !entry.valid() || !copied_targets.insert(entry.target.clone()) {
+                    report.finding(
+                        "CSA007",
+                        "unknown",
+                        Some(name),
+                        None,
+                        Some(&entry.target),
+                        "Invalid or duplicate copied-file declaration identity or target.",
+                    );
+                } else if report.reserve(&entry) {
+                    copied_files.push(entry);
+                }
+                continue;
+            }
+            let file = definition
                 .filter(|definition| {
-                    !definition.external
-                        && definition.environment.is_none()
-                        && definition.content.is_none()
-                        && definition.driver.is_none()
-                        && definition.template_driver.is_none()
+                    definition.environment.is_none() && definition.content.is_none()
                 })
                 .and_then(|definition| definition.file.as_deref())
                 .filter(|file| !file.is_empty());
             let Some(file) = file else {
                 report.finding("CSA006", "unknown", Some(name), None, None,
-                    "A declared secret or config has no supported file source; its deployed mount could not be established.");
+                    "A declared secret or config has an unsupported or ambiguous source; its storage could not be established.");
                 continue;
             };
             // Charge shared file paths before copying them into every service's evidence.
@@ -881,12 +974,17 @@ fn configured_mounts(
         true
     });
     let direct_targets = seen.into_keys().collect();
-    (mounts, direct_targets, anonymous_warning_targets)
+    (
+        mounts,
+        copied_files,
+        direct_targets,
+        anonymous_warning_targets,
+    )
 }
 
 pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container]>) -> Report {
     let mut report = Report {
-        schema_version: 3,
+        schema_version: 4,
         tool_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         project_name: compose.name.clone().filter(|name| !name.is_empty()),
         daemon_id: None,
@@ -915,8 +1013,12 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
         if !report.reserve(&(name, &service.image)) {
             break;
         }
-        let (mut mounts, direct_targets, mut anonymous_warning_targets) =
+        let (mut mounts, copied_files, direct_targets, mut anonymous_warning_targets) =
             configured_mounts(compose, name, service, &mut report);
+        let copied_targets: BTreeSet<_> = copied_files
+            .iter()
+            .map(|entry| entry.target.as_str())
+            .collect();
         let (volumes_from, expected_links, inherited, inheritance_unknown) =
             match inheritance.desired(service.volumes_from.as_ref(), &mut report) {
                 Ok(desired) => (desired.references, desired.links, desired.mounts, false),
@@ -1023,6 +1125,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 image_id: None,
                 image_volumes: None,
                 configured_mounts: Vec::new(),
+                copied_files,
                 volumes_from: Vec::new(),
                 containers: Vec::new(),
             });
@@ -1375,7 +1478,13 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 {
                     report.finding("CSA003", "warning", Some(name), Some(container_name), Some(&target), "The supplied container uses an anonymous volume. A later down/up will not automatically reattach it.");
                 }
-                if configured.is_none() && !image_volume_targets.contains(target.as_str()) {
+                if configured.is_none()
+                    && actual.kind == "bind"
+                    && copied_targets.contains(target.as_str())
+                {
+                    report.finding("CSA006", "unknown", Some(name), Some(container_name), Some(&target),
+                        "A copied-file declaration does not establish this observed bind mount's source.");
+                } else if configured.is_none() && !image_volume_targets.contains(target.as_str()) {
                     report.finding("CSA006", "unknown", Some(name), Some(container_name), Some(&target), "Observed mount is absent from configured mounts and image volume declarations. It may come from an unsupported config, secret, or external setup; this check does not assess it.");
                 }
                 observed.push(ObservedMount {
@@ -1475,6 +1584,7 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 .filter(|id| !id.is_empty()),
             image_volumes,
             configured_mounts: mounts,
+            copied_files,
             volumes_from,
             containers: container_reports,
         });

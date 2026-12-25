@@ -226,8 +226,8 @@ fn covered_file_declarations_still_validate_definitions_and_identities() {
     for kind in ["secrets", "configs"] {
         for definition in [
             json!({"external":true}),
-            json!({"environment":"PRIVATE_ENV"}),
-            json!({"content":"PRIVATE_CONTENT"}),
+            json!({"file":"/host/entry","environment":"PRIVATE_ENV"}),
+            json!({"file":"/host/entry","content":"PRIVATE_CONTENT"}),
             json!({"file":"/host/entry","driver":"PRIVATE_DRIVER"}),
             json!({"file":"/host/entry","template_driver":"PRIVATE_TEMPLATE"}),
         ] {
@@ -311,8 +311,8 @@ fn unsupported_definitions_remain_unknown_without_exposing_values() {
         for definition in [
             json!({}),
             json!({"external":true}),
-            json!({"environment":"PRIVATE_ENV_NAME"}),
-            json!({"content":"PRIVATE_FILE_CONTENT"}),
+            json!({"environment":""}),
+            json!({"environment":"PRIVATE_ENV_NAME","content":"PRIVATE_FILE_CONTENT"}),
             json!({"file":"/host/entry","content":"PRIVATE_FILE_CONTENT"}),
             json!({"file":"/host/entry","driver":"PRIVATE_DRIVER"}),
             json!({"file":"/host/entry","template_driver":"PRIVATE_TEMPLATE"}),

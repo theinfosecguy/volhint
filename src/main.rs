@@ -501,6 +501,11 @@ fn display(report: &Report, baseline: Option<&BaselineSummary>) -> String {
         for mount in &service.configured_mounts {
             out.push_str(&format!("  configured {mount}\n"));
         }
+        for entry in &service.copied_files {
+            out.push_str(&format!(
+                "  {entry} (declaration only; presence, contents and file mode are not checked)\n"
+            ));
+        }
         if let Some(paths) = &service.image_volumes {
             for path in paths {
                 out.push_str(&format!("  image volume: {}\n", path.escape_debug()));
@@ -627,6 +632,11 @@ fn display_change_value(area: &str, value: &serde_json::Value) -> String {
             }
             description
         }
+        "copied_file" => format!(
+            "copied {} {} (declaration only)",
+            text("kind"),
+            text("source")
+        ),
         "configured_mount" | "observed_mount" => {
             let mode = match value["read_only"].as_bool() {
                 Some(true) => "read-only",
