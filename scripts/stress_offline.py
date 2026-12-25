@@ -99,12 +99,18 @@ def validate_report(report, supplied):
         container = actual[name]
         require(list(observed) == [container["Id"]], "container identity differs")
         require(observed[container["Id"]]["name"] == container["Name"], "container name differs")
+        require(observed[container["Id"]].get("image") == container["Image"],
+                "container image identity differs")
         expected_observed = {
             target: {"kind": "bind", "source": mount["source"], "target": target,
-                     "classification": "bind"} for target, mount in expected_mounts.items()
+                     "classification": "bind", "read_only": False}
+            for target, mount in expected_mounts.items()
         }
         require(unique_rows(observed[container["Id"]]["mounts"], "target") == expected_observed,
                 "observed mount inventory differs")
+        require(all(mount.get("read_only") is False
+                    for mount in observed[container["Id"]]["mounts"]),
+                "observed access mode is not a boolean false")
         mount_count += len(expected_mounts)
     return {"services_verified": len(services), "configured_mounts_verified": mount_count,
             "observed_mounts_verified": mount_count}

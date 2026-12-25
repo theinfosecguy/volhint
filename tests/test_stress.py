@@ -31,8 +31,10 @@ class StressTests(unittest.TestCase):
                           'configured_mounts': copy.deepcopy(self.inputs['compose']['services']['service-0']['volumes']),
                           'containers': [{'id': self.inputs['containers'][0]['Id'],
                                           'name': '/offline-stress-service-0-1',
+                                          'image': self.inputs['containers'][0]['Image'],
                                           'mounts': [{'kind': 'bind', 'source': '/host/service-0/p0',
-                                                      'target': '/data/p0', 'classification': 'bind'}]}]}],
+                                                      'target': '/data/p0', 'classification': 'bind',
+                                                      'read_only': False}]}]}],
         }
 
     def test_inventory_requires_all_supplied_evidence(self):
@@ -43,6 +45,9 @@ class StressTests(unittest.TestCase):
                        lambda r: r['services'][0]['configured_mounts'][0].update(source='/wrong'),
                        lambda r: r['services'][0]['configured_mounts'][0].update(read_only=0),
                        lambda r: r['services'][0]['containers'][0].update(id='wrong'),
+                       lambda r: r['services'][0]['containers'][0].update(image='wrong'),
+                       lambda r: r['services'][0]['containers'][0]['mounts'][0].update(read_only=0),
+                       lambda r: r['services'][0]['containers'][0]['mounts'][0].pop('read_only'),
                        lambda r: r['services'][0]['containers'][0]['mounts'].append(
                            r['services'][0]['containers'][0]['mounts'][0])]:
             invalid = copy.deepcopy(self.report)
