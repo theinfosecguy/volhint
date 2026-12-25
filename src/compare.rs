@@ -304,6 +304,28 @@ fn compare_containers(
 pub fn compare(before: &Report, after: &Report) -> Result<Comparison, String> {
     before.validate_snapshot()?;
     after.validate_snapshot()?;
+    if before.actual_mounts_requested
+        && after.actual_mounts_requested
+        && before
+            .daemon_id
+            .as_ref()
+            .zip(after.daemon_id.as_ref())
+            .is_some_and(|(before, after)| before != after)
+    {
+        return Err("Cannot compare deployed evidence across different Docker daemons.".to_owned());
+    }
+    if before.actual_mounts_requested
+        && after.actual_mounts_requested
+        && before
+            .project_name
+            .as_ref()
+            .zip(after.project_name.as_ref())
+            .is_some_and(|(before, after)| before != after)
+    {
+        return Err(
+            "Cannot compare deployed evidence across different Compose projects.".to_owned(),
+        );
+    }
     let mut comparison = Comparison {
         schema_version: 1,
         complete: true,
@@ -312,6 +334,16 @@ pub fn compare(before: &Report, after: &Report) -> Result<Comparison, String> {
         used_bytes: 1024,
         limited: false,
     };
+    if before.project_name.is_some() && after.project_name.is_some() {
+        comparison.change(
+            "project",
+            "",
+            None,
+            None,
+            before.project_name.as_ref().map(|name| json!(name)),
+            after.project_name.as_ref().map(|name| json!(name)),
+        );
+    }
     if !before.complete || !after.complete {
         comparison.uncertain("One or both reports contain incomplete audit evidence.");
     }
@@ -338,20 +370,21 @@ pub fn compare(before: &Report, after: &Report) -> Result<Comparison, String> {
         }
         let before = left.get(service).copied();
         let after = right.get(service).copied();
-        let mut before_state = before.map(|service| service_state(service, &mut comparison));
-        let mut after_state = after.map(|service| service_state(service, &mut comparison));
-        if let (Some(before), Some(after), Some(before_state), Some(after_state)) =
-            (before, after, &mut before_state, &mut after_state)
-            && (before
-                .image_id
-                .as_ref()
-                .is_none_or(|image| image.is_empty())
-                || after.image_id.as_ref().is_none_or(|image| image.is_empty()))
-        {
-            before_state["image_id"] = Value::Null;
-            after_state["image_id"] = Value::Null;
+        let before_state = before.map(|service| service_state(service, &mut comparison));
+        let after_state = after.map(|service| service_state(service, &mut comparison));
+        if before.zip(after).is_none_or(|(before, after)| {
+            before.image != after.image
+                || before
+                    .image_id
+                    .as_ref()
+                    .is_some_and(|image| !image.is_empty())
+                    && after
+                        .image_id
+                        .as_ref()
+                        .is_some_and(|image| !image.is_empty())
+        }) {
+            comparison.change("service", service, None, None, before_state, after_state);
         }
-        comparison.change("service", service, None, None, before_state, after_state);
         let before_mounts: BTreeMap<_, _> = before
             .into_iter()
             .flat_map(|service| &service.configured_mounts)

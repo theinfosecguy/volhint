@@ -17,6 +17,93 @@ fn container(mounts: Value, host: Value) -> Value {
 }
 
 #[test]
+fn proven_compose_oneoffs_are_excluded_from_normal_replicas() {
+    let desired = compose(json!([{"type":"volume","source":"db","target":"/data/db"}]));
+    let regular = container(
+        json!([{"Type":"volume","Name":"fixture_db","Destination":"/data/db","RW":true}]),
+        json!({}),
+    );
+    for oneoff in ["True", "true", "TRUE"] {
+        let mut task = container(
+            json!([{"Type":"bind","Source":"/task","Destination":"/scratch","RW":false}]),
+            json!({}),
+        )[0]
+        .clone();
+        task["Id"] = json!("task-1");
+        task["Image"] = json!("sha256:other");
+        task["Config"]["Labels"]["com.docker.compose.oneoff"] = json!(oneoff);
+        let report = inspect(
+            desired.clone(),
+            Some(json!([regular[0].clone(), task.clone()])),
+        );
+        assert_eq!(report.exit_code(), 0);
+        assert!(report.findings.is_empty());
+        assert_eq!(report.services[0].containers.len(), 1);
+        assert_eq!(report.services[0].containers[0].id, "aaaaaaaaaaaa");
+        let only_task = inspect(desired.clone(), Some(json!([task])));
+        assert_eq!(only_task.exit_code(), 0);
+        assert!(only_task.services[0].containers.is_empty());
+    }
+}
+
+#[test]
+fn missing_false_or_unrecognized_oneoff_labels_keep_container_evidence() {
+    let desired = compose(json!([{"type":"volume","source":"db","target":"/data/db"}]));
+    for oneoff in [
+        None,
+        Some("False"),
+        Some("false"),
+        Some("unknown"),
+        Some("1"),
+    ] {
+        let mut actual = container(
+            json!([{"Type":"bind","Source":"/task","Destination":"/scratch","RW":false}]),
+            json!({}),
+        );
+        if let Some(oneoff) = oneoff {
+            actual[0]["Config"]["Labels"]["com.docker.compose.oneoff"] = json!(oneoff);
+        }
+        let report = inspect(desired.clone(), Some(actual));
+        assert_eq!(report.exit_code(), 2, "{oneoff:?}");
+        assert_eq!(report.services[0].containers.len(), 1);
+        assert!(report.findings.iter().any(
+            |finding| finding.code == "CSA006" && finding.target.as_deref() == Some("/scratch")
+        ));
+    }
+}
+
+#[test]
+fn oneoff_labels_cannot_bypass_offline_project_association() {
+    let desired = compose(json!([{"type":"volume","source":"db","target":"/data/db"}]));
+    for (field, replacement) in [
+        ("com.docker.compose.project", json!("foreign")),
+        ("com.docker.compose.service", json!("foreign")),
+        ("com.docker.compose.project", Value::Null),
+        ("com.docker.compose.service", Value::Null),
+    ] {
+        let mut actual = container(json!([]), json!({}));
+        actual[0]["Config"]["Labels"]["com.docker.compose.oneoff"] = json!("True");
+        if replacement.is_null() {
+            actual[0]["Config"]["Labels"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+        } else {
+            actual[0]["Config"]["Labels"][field] = replacement;
+        }
+        let report = inspect(desired.clone(), Some(actual));
+        assert_eq!(report.exit_code(), 2);
+        assert!(report.services[0].containers.is_empty());
+        assert_eq!(report.findings.len(), 1);
+        assert!(
+            report.findings[0]
+                .message
+                .contains("could not be associated")
+        );
+    }
+}
+
+#[test]
 fn shadowed_parent_fixture_reports_the_implicit_child() {
     let compose: Compose =
         serde_json::from_str(include_str!("fixtures/shadowed-compose.json")).unwrap();
@@ -880,6 +967,40 @@ fn foreign_or_unlabelled_container_is_not_misassociated() {
     let report = inspect(compose(json!([])), Some(actual));
     assert_eq!(report.exit_code(), 2);
     assert!(report.services[0].containers.is_empty());
+    let finding = report
+        .findings
+        .iter()
+        .find(|finding| finding.code == "CSA006")
+        .unwrap();
+    assert!(finding.message.contains("/fixture-db-1"));
+    assert!(finding.message.contains("aaaaaaaaaaaa"));
+}
+
+#[test]
+fn unassociated_container_diagnostics_escape_and_bound_identities() {
+    let mut actual = container(json!([]), json!({}));
+    actual[0]["Config"]["Labels"]["com.docker.compose.project"] = json!("other");
+    actual[0]["Name"] = json!(format!(
+        "/foreign\n{}private-name-tail",
+        "資料".repeat(4000)
+    ));
+    actual[0]["Id"] = json!(format!("foreign\u{1b}{}private-id-tail", "y".repeat(4000)));
+    let report = inspect(compose(json!([])), Some(actual));
+    assert_eq!(report.exit_code(), 2);
+    let message = &report
+        .findings
+        .iter()
+        .find(|finding| finding.code == "CSA006")
+        .unwrap()
+        .message;
+    assert!(message.contains(r"/foreign\n"));
+    assert!(message.contains(r"foreign\u{1b}"));
+    assert!(message.contains("..."));
+    assert!(!message.contains('\n'));
+    assert!(!message.contains('\u{1b}'));
+    assert!(!message.contains("private-name-tail"));
+    assert!(!message.contains("private-id-tail"));
+    assert!(message.len() < 4000);
 }
 
 #[test]

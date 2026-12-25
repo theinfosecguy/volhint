@@ -23,6 +23,11 @@ def write_json(path, value):
     path.write_text(json.dumps(value, indent=2) + '\n')
 
 
+def observed_type(mount):
+    assert ('type' in mount) != ('kind' in mount), 'Ambiguous or missing observed mount type'
+    return mount.get('type', mount.get('kind'))
+
+
 def canonical_report(report):
     value = json.loads(json.dumps(report))
     for finding in value['findings']:
@@ -30,7 +35,7 @@ def canonical_report(report):
     for service in value['services']:
         service['containers'].sort(key=lambda c: c['id'])
         for container in service['containers']:
-            container['mounts'].sort(key=lambda m: (m['target'], m['kind'], m.get('source') or ''))
+            container['mounts'].sort(key=lambda m: (m['target'], observed_type(m), m.get('source') or ''))
     return value
 
 
@@ -40,7 +45,7 @@ def service_storage(service):
         for m in service['configured_mounts']))
     observed = tuple(sorted({
         (c['image'], tuple(sorted(
-            (m['target'], m['kind'], m.get('source') or None, m['classification'], m['read_only'])
+            (m['target'], observed_type(m), m.get('source') or None, m['classification'], m['read_only'])
             for m in c['mounts']))) for c in service['containers']}))
     return (service['image'], service['image_id'], tuple(sorted(service['image_volumes'])),
             configured, observed)
@@ -57,21 +62,21 @@ def review_context(service, code, target):
             if mount['target'] not in relevant:
                 continue
             desired = configured.get(mount['target'])
-            anonymous = mount['kind'] == 'volume' and mount['classification'] in (
+            anonymous = observed_type(mount) == 'volume' and mount['classification'] in (
                 'anonymous_volume', 'explicit_or_reused_volume')
             if desired:
-                same = desired['type'] == mount['kind'] and desired['read_only'] == mount['read_only']
-                if mount['kind'] == 'bind':
+                same = desired['type'] == observed_type(mount) and desired['read_only'] == mount['read_only']
+                if observed_type(mount) == 'bind':
                     same &= desired.get('source') == mount.get('source')
-                elif mount['kind'] == 'volume' and desired.get('source'):
+                elif observed_type(mount) == 'volume' and desired.get('source'):
                     same &= desired.get('resolved_source') == mount.get('source') and mount['classification'] == 'named_volume'
-                elif mount['kind'] == 'volume':
+                elif observed_type(mount) == 'volume':
                     same &= anonymous
             else:
                 same = anonymous and mount['target'] in service['image_volumes'] and not mount['read_only']
             if not same:
-                source = None if mount['kind'] == 'volume' and mount['classification'] == 'anonymous_volume' else mount.get('source') or None
-                drift.add((mount['target'], mount['kind'], source, mount['classification'], mount['read_only']))
+                source = None if observed_type(mount) == 'volume' and mount['classification'] == 'anonymous_volume' else mount.get('source') or None
+                drift.add((mount['target'], observed_type(mount), source, mount['classification'], mount['read_only']))
     return (service['image'], target in service['image_volumes'],
             tuple(m for m in service_storage(service)[3] if m[0] == parent), tuple(sorted(drift)))
 
@@ -87,7 +92,9 @@ def expected_baseline_summary(before, after):
         for key, count in present.items():
             name, code, target = key
             if (name not in left or name not in right
-                    or before.get('project_name') is not None and before['project_name'] != after.get('project_name')):
+                    or before.get('project_name') is not None and before['project_name'] != after.get('project_name')
+                    or before['actual_mounts_requested'] and after['actual_mounts_requested']
+                    and before.get('daemon_id') is not None and before['daemon_id'] != after.get('daemon_id')):
                 continue
             uncertain = [f for f in after['findings'] if f['level'] == 'unknown'
                          and f.get('service') in (None, name)]
@@ -118,7 +125,7 @@ def expected_comparison(before, after):
         old, new = previous['containers'][0], current['containers'][0]
         assert old['image'] == new['image'], name
         mounts = lambda container: {m['target']: {
-            'type': m['kind'], 'source': m.get('source') or None,
+            'type': observed_type(m), 'source': m.get('source') or None,
             'classification': m['classification'], 'read_only': m['read_only']}
             for m in container['mounts']}
         old_mounts, new_mounts = mounts(old), mounts(new)
@@ -232,6 +239,9 @@ class Experiment:
         self.image_id = image['Id']
         self.result['image_id'] = self.image_id
         self.result['docker_version'] = json.loads(self.docker('version', '--format', '{{json .}}').stdout)
+        self.result['daemon_id'] = self.docker('info', '--format', '{{.ID}}').stdout.strip()
+        assert self.result['daemon_id'] and not any(c.isspace() for c in self.result['daemon_id'])
+        self.result['tool_version'] = self.call([str(self.audit), '--version']).stdout.strip().split()[-1]
         self.result['compose_version'] = self.docker('compose', 'version', '--short').stdout.strip()
         code = ("from pathlib import Path; import time,uuid; p=Path('/data/db/token'); "
                 "p.write_text(p.read_text() if p.exists() else str(uuid.uuid4())); time.sleep(600)")
@@ -336,13 +346,18 @@ class Experiment:
             assert f'stress-sentinel-{self.run_id}' not in result.stdout + result.stderr
             assert result.returncode == 1, f'{stage} {mode}: expected warning status, got {result.returncode}'
             report = json.loads(result.stdout)
+            assert report['schema_version'] == 3 and type(report['schema_version']) is int
+            assert report['tool_version'] == self.result['tool_version']
+            assert report['project_name'] == self.project
+            assert report['daemon_id'] == (self.result['daemon_id'] if mode == 'live' else None)
             assert report['complete'] is True
             assert {(f['service'], f['code'], f['level']) for f in report['findings']} == {
                 ('shadow', 'CSA002', 'warning'), ('anonymous', 'CSA003', 'warning'),
                 ('tmpfs', 'CSA100', 'info'),
             }, f'{stage} {mode}: unexpected/missing finding'
             audits[mode] = report
-        assert canonical_report(audits['offline']) == canonical_report(audits['live']), f'{stage}: live/offline disagreement beyond mount order'
+        offline_evidence = dict(audits['offline'], daemon_id=audits['live']['daemon_id'])
+        assert canonical_report(offline_evidence) == canonical_report(audits['live']), f'{stage}: live/offline disagreement beyond mount order'
         workflows = self.workflows(directory, audits['live'])
         mounts = {}
         for container in containers:

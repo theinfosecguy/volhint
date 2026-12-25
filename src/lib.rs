@@ -19,6 +19,7 @@ pub struct Compose {
 #[derive(Deserialize)]
 pub struct Service {
     pub image: Option<String>,
+    pub build: Option<Value>,
     #[serde(default)]
     volumes: Vec<Mount>,
     #[serde(default)]
@@ -150,8 +151,12 @@ struct ActualMount {
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Report {
     schema_version: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    pub tool_version: Option<String>,
+    #[serde(default)]
     pub project_name: Option<String>,
+    #[serde(default)]
+    pub daemon_id: Option<String>,
     pub complete: bool,
     pub actual_mounts_requested: bool,
     pub services: Vec<ServiceReport>,
@@ -184,6 +189,7 @@ pub struct ContainerReport {
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct ObservedMount {
+    #[serde(rename = "type", alias = "kind")]
     pub kind: String,
     pub source: Option<String>,
     pub target: String,
@@ -395,10 +401,25 @@ fn tmpfs_read_only(options: &str) -> bool {
         })
 }
 
+fn diagnostic_identity(value: &str) -> String {
+    let mut characters = value.chars();
+    let prefix: String = characters.by_ref().take(256).collect();
+    format!(
+        "{prefix:?}{}",
+        if characters.next().is_some() {
+            "..."
+        } else {
+            ""
+        }
+    )
+}
+
 pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container]>) -> Report {
     let mut report = Report {
-        schema_version: 2,
+        schema_version: 3,
+        tool_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         project_name: compose.name.clone().filter(|name| !name.is_empty()),
+        daemon_id: None,
         complete: true,
         actual_mounts_requested: containers.is_some(),
         services: Vec::new(),
@@ -446,8 +467,16 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
         {
             report.finding(
                 "CSA006", "unknown", None, None,
-                "A supplied container could not be associated with this Compose project; its mounts were not audited.",
+                format!(
+                    "Supplied container {} (ID {}) could not be associated with this Compose project; its mounts were not audited.",
+                    diagnostic_identity(&container.name), diagnostic_identity(&container.id)
+                ),
             );
+        } else if labels
+            .and_then(|labels| labels.get("com.docker.compose.oneoff"))
+            .is_some_and(|oneoff| oneoff.eq_ignore_ascii_case("true"))
+        {
+            continue;
         } else if let Some(service) = service {
             by_service.entry(service).or_default().push(container);
         }
@@ -585,7 +614,11 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
                 Some(paths)
             }
             _ => {
-                report.finding("CSA004", "unknown", Some(name), None, "Image metadata is missing. Supply a locally available image inspection; custom builds without an image reference cannot be checked.");
+                let message = match service.image.as_deref() {
+                    Some(reference) => format!("Image metadata for {} is unavailable. Supply a locally available image inspection.", reference.escape_debug()),
+                    None => "Image metadata is missing. Supply an explicit image reference and its locally available image inspection.".to_owned(),
+                };
+                report.finding("CSA004", "unknown", Some(name), None, message);
                 None
             }
         };

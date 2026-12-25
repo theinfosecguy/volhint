@@ -5,14 +5,19 @@ mod input;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
 use volhint::baseline::{Baseline, BaselineSummary};
 use volhint::compare::{Comparison, compare};
 use volhint::{Compose, Container, Image, Report, audit};
+
+static STDIN_READ: AtomicBool = AtomicBool::new(false);
 
 const HELP: &str = concat!(
     env!("CARGO_PKG_NAME"),
@@ -25,7 +30,8 @@ Read-only checks of image-declared volumes, resolved Compose mounts and optional
 Offline:
   volhint --compose resolved.json --images images.json [--containers containers.json] [--json]
 Live (local images only, never pulls or starts containers):
-  volhint --live -f compose.yaml [-f override.yaml] [--timeout SECONDS] [--json]
+  volhint --live [-f compose.yaml] [-f override.yaml] [COMPOSE OPTIONS] [--docker PATH] [--timeout SECONDS] [--json]
+  Compose options: -p/--project-name NAME, --profile NAME, --env-file FILE, --project-directory DIR
 Compare saved reports:
   volhint diff before.json after.json [--json]
 Review existing warnings for CI:
@@ -34,11 +40,14 @@ Review existing warnings for CI:
 
 Inputs are standard Docker JSON: compose config --format json, image inspect, container inspect.
 Exit 0: no warning observed in supported checks; 1: warning(s); 2: incomplete evidence or an error.
+Add --distinct-exit-codes to audit or diff: emitted incomplete reports exit 3; errors stay 2.
 Diff exits 1 for changes. With --baseline, only new warnings cause exit 1; all findings remain visible.
 This does not establish application persistence, backup coverage or upgrade safety.
 Live collection defaults to a 30-second total deadline (1..3600 seconds).
-Each JSON file and Docker output is limited to 64 MiB. Inputs must be regular files.
+Each JSON file and Docker output is limited to 64 MiB. Use - for one stdin input; Unix pipes are accepted with a bounded read deadline.
 Reports are limited to 64 MiB and 100,000 findings or comparison changes; hitting a resource limit exits 2.
+Use --version for the installed version. Bare invocation prints this usage and exits 0.
+Long value options accept --option=value; Compose file selection uses -f FILE.
 "
 );
 
@@ -48,23 +57,86 @@ struct Args {
     images: Option<PathBuf>,
     containers: Option<PathBuf>,
     baseline: Option<PathBuf>,
+    docker: Option<PathBuf>,
     files: Vec<PathBuf>,
+    compose_options: Vec<OsString>,
     live: bool,
     json: bool,
     timeout: Option<Duration>,
+    version: bool,
+    distinct_exit_codes: bool,
+}
+
+fn option_parts(value: &OsStr) -> (&OsStr, Option<&OsStr>) {
+    let bytes = value.as_encoded_bytes();
+    if !bytes.starts_with(b"--") {
+        return (value, None);
+    }
+    let Some(index) = bytes.iter().position(|byte| *byte == b'=') else {
+        return (value, None);
+    };
+    // ASCII '=' is a valid boundary in the platform's encoded OS string.
+    unsafe {
+        (
+            OsStr::from_encoded_bytes_unchecked(&bytes[..index]),
+            Some(OsStr::from_encoded_bytes_unchecked(&bytes[index + 1..])),
+        )
+    }
+}
+
+fn is_option(value: &OsStr) -> bool {
+    matches!(
+        option_parts(value).0.to_str(),
+        Some(
+            "--help"
+                | "-h"
+                | "--version"
+                | "--live"
+                | "--json"
+                | "--distinct-exit-codes"
+                | "--timeout"
+                | "--compose"
+                | "--images"
+                | "--containers"
+                | "--baseline"
+                | "--docker"
+                | "-f"
+                | "-p"
+                | "--project-name"
+                | "--profile"
+                | "--env-file"
+                | "--project-directory"
+        )
+    )
 }
 
 fn arguments() -> Result<Option<Args>, String> {
     let mut args = Args::default();
-    let mut input = env::args_os().skip(1);
+    let mut input = env::args_os().skip(1).peekable();
+    if input.peek().is_none() {
+        return Ok(None);
+    }
+    let mut project_name = false;
+    let mut project_directory = false;
     while let Some(arg) = input.next() {
-        match arg.to_str() {
-            Some("--help" | "-h") => return Ok(None),
-            Some("--live") => args.live = true,
-            Some("--json") => args.json = true,
+        let (option, attached) = option_parts(&arg);
+        match option.to_str() {
+            Some("--help" | "-h") if attached.is_none() => return Ok(None),
+            Some("--version") if attached.is_none() => {
+                args.version = true;
+                return Ok(Some(args));
+            }
+            Some("--live") if attached.is_none() => args.live = true,
+            Some("--json") if attached.is_none() => args.json = true,
+            Some("--distinct-exit-codes") if attached.is_none() => {
+                if std::mem::replace(&mut args.distinct_exit_codes, true) {
+                    return Err("--distinct-exit-codes can only be supplied once.".into());
+                }
+            }
             Some("--timeout") => {
-                let seconds = input
-                    .next()
+                let seconds = attached
+                    .map(OsStr::to_os_string)
+                    .or_else(|| input.next())
                     .and_then(|s| s.to_str().and_then(|s| s.parse::<u64>().ok()))
                     .filter(|s| (1..=3600).contains(s))
                     .ok_or("--timeout requires an integer from 1 to 3600 seconds.")?;
@@ -72,26 +144,14 @@ fn arguments() -> Result<Option<Args>, String> {
                     return Err("--timeout can only be supplied once.".into());
                 }
             }
-            Some(option @ ("--compose" | "--images" | "--containers" | "--baseline" | "-f")) => {
-                let path = input
-                    .next()
-                    .filter(|value| {
-                        !matches!(
-                            value.to_str(),
-                            Some(
-                                "--help"
-                                    | "-h"
-                                    | "--live"
-                                    | "--json"
-                                    | "--timeout"
-                                    | "--compose"
-                                    | "--images"
-                                    | "--containers"
-                                    | "--baseline"
-                                    | "-f"
-                            )
-                        )
-                    })
+            Some(
+                option @ ("--compose" | "--images" | "--containers" | "--baseline" | "--docker"
+                | "-f"),
+            ) => {
+                let path = attached
+                    .map(OsStr::to_os_string)
+                    .or_else(|| input.next())
+                    .filter(|value| !value.is_empty() && (attached.is_some() || !is_option(value)))
                     .ok_or_else(|| format!("{option} requires a file path."))?;
                 match option {
                     "--compose" => {
@@ -114,27 +174,59 @@ fn arguments() -> Result<Option<Args>, String> {
                             return Err("--baseline can only be supplied once.".into());
                         }
                     }
-                    _ => args.files.push(path.into()),
+                    "--docker" => {
+                        if args.docker.replace(path.into()).is_some() {
+                            return Err("--docker can only be supplied once.".into());
+                        }
+                    }
+                    _ => {
+                        args.files.push(path.clone().into());
+                        args.compose_options.extend([option.into(), path]);
+                    }
                 }
             }
-            _ => return Err("Unknown option. Use --help for usage.".into()),
+            Some(
+                option @ ("-p"
+                | "--project-name"
+                | "--profile"
+                | "--env-file"
+                | "--project-directory"),
+            ) => {
+                let value = attached
+                    .map(OsStr::to_os_string)
+                    .or_else(|| input.next())
+                    .filter(|value| !value.is_empty() && (attached.is_some() || !is_option(value)))
+                    .ok_or_else(|| format!("{option} requires a value."))?;
+                let seen = match option {
+                    "-p" | "--project-name" => Some(&mut project_name),
+                    "--project-directory" => Some(&mut project_directory),
+                    _ => None,
+                };
+                if let Some(seen) = seen
+                    && std::mem::replace(seen, true)
+                {
+                    return Err(format!("{option} can only be supplied once."));
+                }
+                if attached.is_some() {
+                    args.compose_options.push(arg.clone());
+                } else {
+                    args.compose_options.extend([option.into(), value]);
+                }
+            }
+            _ => return Err(format!("Unknown option {option:?}. Use --help for usage.")),
         }
     }
     if args.live {
-        if args.files.is_empty()
-            || args.compose.is_some()
-            || args.images.is_some()
-            || args.containers.is_some()
-        {
-            return Err("Live mode requires -f and does not accept offline JSON inputs.".into());
+        if args.compose.is_some() || args.images.is_some() || args.containers.is_some() {
+            return Err("Live mode does not accept offline JSON inputs.".into());
         }
     } else if args.compose.is_none()
         || args.images.is_none()
-        || !args.files.is_empty()
-        || args.timeout.is_some()
+        || !args.compose_options.is_empty()
+        || args.docker.is_some()
     {
         return Err(
-            "Offline mode requires --compose and --images; -f and --timeout require --live.".into(),
+            "Offline mode requires --compose and --images; Compose options and --docker require --live.".into(),
         );
     }
     Ok(Some(args))
@@ -149,7 +241,14 @@ fn parse<T: DeserializeOwned>(bytes: &[u8], label: &str) -> Result<T, String> {
     })
 }
 
-fn read<T: DeserializeOwned>(path: &PathBuf, label: &str) -> Result<T, String> {
+fn read<T: DeserializeOwned>(path: &PathBuf, label: &str, timeout: Duration) -> Result<T, String> {
+    if path.as_os_str() == "-" {
+        if STDIN_READ.swap(true, Ordering::Relaxed) {
+            return Err("Standard input can only supply one JSON input per invocation.".into());
+        }
+        let bytes = stream(std::io::stdin(), label, timeout)?;
+        return parse(&bytes, label);
+    }
     let mut options = File::options();
     options.read(true);
     #[cfg(unix)]
@@ -164,9 +263,26 @@ fn read<T: DeserializeOwned>(path: &PathBuf, label: &str) -> Result<T, String> {
     let metadata = file
         .metadata()
         .map_err(|_| format!("Could not inspect {label} JSON file."))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if metadata.file_type().is_fifo() {
+            return parse(
+                &stream(
+                    PipeReader {
+                        file,
+                        received_data: false,
+                    },
+                    label,
+                    timeout,
+                )?,
+                label,
+            );
+        }
+    }
     if !metadata.is_file() {
         return Err(format!(
-            "The {label} JSON input must be a readable regular file."
+            "The {label} JSON input must be a readable regular file or pipe."
         ));
     }
     if metadata.len() > input::MAX_BYTES {
@@ -182,43 +298,166 @@ fn read<T: DeserializeOwned>(path: &PathBuf, label: &str) -> Result<T, String> {
     parse(&bytes, label)
 }
 
-fn live(args: &Args) -> Result<Report, String> {
-    let docker = docker::Docker::new(args.timeout.unwrap_or(Duration::from_secs(30)))?;
-    let mut compose_args = vec!["compose".to_owned()];
-    for file in &args.files {
-        let file = file.to_str().ok_or("Compose file path is not UTF-8.")?;
-        compose_args.extend(["-f".to_owned(), file.to_owned()]);
+#[cfg(unix)]
+struct PipeReader {
+    file: File,
+    received_data: bool,
+}
+
+#[cfg(unix)]
+impl io::Read for PipeReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if docker::interrupted() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            match io::Read::read(&mut self.file, buffer) {
+                Ok(0) if !self.received_data => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                result => {
+                    self.received_data = true;
+                    return result;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
-    let mut config_args = compose_args.clone();
-    config_args.extend([
-        "config".to_owned(),
-        "--format".to_owned(),
-        "json".to_owned(),
-    ]);
-    let compose: Compose = parse(
-        &docker.checked(&config_args, "Compose configuration")?,
-        "Compose",
+}
+
+fn stream(
+    reader: impl io::Read + Send + 'static,
+    label: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    input::read_timed(reader, timeout).map_err(|error| match error.kind() {
+        io::ErrorKind::TimedOut => format!("Timed out reading {label} JSON input."),
+        io::ErrorKind::Interrupted => format!("Interrupted reading {label} JSON input."),
+        io::ErrorKind::InvalidData => format!("The {label} JSON input exceeds the 64 MiB limit."),
+        _ => format!("Could not read {label} JSON input."),
+    })
+}
+
+fn daemon_id(docker: &docker::Docker) -> Result<String, String> {
+    let bytes = docker.checked(
+        &["info", "--format", "{{.ID}}"].map(str::to_owned),
+        "Docker daemon access",
     )?;
+    let id = std::str::from_utf8(&bytes)
+        .map_err(|_| "Invalid Docker daemon identity output.")?
+        .trim();
+    if id.is_empty() {
+        return Err("Docker daemon access failed: no daemon identity returned; check the Docker context, connection environment and socket access.".to_owned());
+    }
+    if !volhint::snapshot::valid_daemon_id(id) {
+        return Err("Invalid Docker daemon identity output.".to_owned());
+    }
+    Ok(id.to_owned())
+}
+
+fn check_daemon(docker: &docker::Docker, expected: &str) -> Result<(), String> {
+    if daemon_id(docker)? != expected {
+        return Err(
+            "Docker daemon identity changed during collection; evidence was discarded.".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn live(args: &Args) -> Result<Report, String> {
+    let docker = docker::Docker::new(
+        args.docker
+            .as_deref()
+            .unwrap_or(std::path::Path::new("docker")),
+        args.timeout.unwrap_or(Duration::from_secs(30)),
+    )?;
+    let mut compose_args = vec![OsString::from("compose")];
+    compose_args.extend(args.compose_options.iter().cloned());
+    let mut config_args = compose_args.clone();
+    config_args.extend(["config", "--format", "json"].map(OsString::from));
+    let (status, bytes) = docker.output(&config_args, "Compose configuration")?;
+    if !status.success() {
+        if let Some(context) = env::var_os("DOCKER_CONTEXT").filter(|context| !context.is_empty()) {
+            docker.checked(
+                &[
+                    OsStr::new("context"),
+                    OsStr::new("inspect"),
+                    OsStr::new("--format"),
+                    OsStr::new("{{.Name}}"),
+                    OsStr::new("--"),
+                    context.as_os_str(),
+                ],
+                "Docker context validation (check DOCKER_CONTEXT and Docker configuration)",
+            )?;
+        }
+        let selection = if args.files.is_empty() {
+            "Check file discovery, COMPOSE_FILE and project options.".to_owned()
+        } else {
+            format!(
+                "Could not load Compose files {:?}; check -f paths, syntax and project options.",
+                args.files
+            )
+        };
+        return Err(format!(
+            "Docker failed during Compose configuration ({status}). {selection} Its stderr was omitted because it may contain expanded configuration values."
+        ));
+    }
+    let mut compose: Compose = parse(&bytes, "Compose")?;
+    let daemon_id = daemon_id(&docker)?;
+    let mut image_bytes_remaining = input::MAX_BYTES;
+    for (name, service) in &mut compose.services {
+        if service.image.as_ref().is_none_or(String::is_empty)
+            && service.build.as_ref().is_some_and(|build| !build.is_null())
+        {
+            let mut resolve = compose_args.clone();
+            resolve.extend(["config", "--images", "--", name].map(OsString::from));
+            let bytes = docker.checked(&resolve, "Compose build image resolution")?;
+            image_bytes_remaining = image_bytes_remaining
+                .checked_sub(bytes.len() as u64)
+                .ok_or("Combined image inspection output exceeds the 64 MiB limit.")?;
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|_| "Invalid Compose image reference output.")?;
+            let mut references = text.split_whitespace();
+            let reference = references
+                .next()
+                .ok_or("Expected one image reference from Compose.")?;
+            if references.next().is_some() {
+                return Err("Expected one image reference from Compose.".into());
+            }
+            service.image = Some(reference.to_owned());
+        }
+    }
     let references: std::collections::BTreeSet<_> = compose
         .services
         .values()
         .filter_map(|s| s.image.clone())
         .collect();
-    let images: Vec<Image> = if references.is_empty() {
-        Vec::new()
-    } else {
-        let mut inspect = vec!["image".to_owned(), "inspect".to_owned(), "--".to_owned()];
-        inspect.extend(references);
-        parse(
-            &docker.checked(
-                &inspect,
-                "local image inspection; images must already exist",
-            )?,
-            "image inspection",
-        )?
-    };
+    let mut images = Vec::new();
+    for reference in references {
+        let inspect = ["image", "inspect", "--", &reference].map(str::to_owned);
+        let (status, bytes) = docker.output(&inspect, "local image inspection")?;
+        image_bytes_remaining = image_bytes_remaining
+            .checked_sub(bytes.len() as u64)
+            .ok_or("Combined image inspection output exceeds the 64 MiB limit.")?;
+        if status.success() {
+            let mut inspected: Vec<Image> = parse(&bytes, "image inspection")?;
+            if inspected.len() != 1 {
+                return Err("Expected one image from a successful image inspection.".into());
+            }
+            images.append(&mut inspected);
+        } else if status.code() == Some(1) {
+            // Failed inspect stdout may contain partial evidence and is never parsed.
+            check_daemon(&docker, &daemon_id)?;
+        } else {
+            return Err(format!(
+                "Docker failed during local image inspection ({status}). Its stderr was omitted because it may contain expanded configuration values."
+            ));
+        }
+    }
     let mut ps = compose_args;
-    ps.extend(["ps".to_owned(), "--all".to_owned(), "--quiet".to_owned()]);
+    ps.extend(["ps", "--all", "--quiet"].map(OsString::from));
     let ids = docker.checked(&ps, "Compose container listing")?;
     let ids = std::str::from_utf8(&ids).map_err(|_| "Invalid container listing output.")?;
     let ids: Vec<_> = ids.split_whitespace().collect();
@@ -242,13 +481,18 @@ fn live(args: &Args) -> Result<Report, String> {
             "container inspection",
         )?
     };
-    let report = audit(&compose, &images, Some(&containers));
+    check_daemon(&docker, &daemon_id)?;
+    let mut report = audit(&compose, &images, Some(&containers));
+    report.daemon_id = Some(daemon_id);
     docker.check("storage analysis")?;
     Ok(report)
 }
 
 fn display(report: &Report, baseline: Option<&BaselineSummary>) -> String {
     let mut out = String::from("Volhint storage audit\n");
+    if let Some(project) = &report.project_name {
+        out.push_str(&format!("Compose project: {}\n", project.escape_debug()));
+    }
     for service in &report.services {
         out.push_str(&format!("\n{}\n", service.service.escape_debug()));
         for mount in &service.configured_mounts {
@@ -272,7 +516,7 @@ fn display(report: &Report, baseline: Option<&BaselineSummary>) -> String {
             }
         }
         if report.actual_mounts_requested && service.containers.is_empty() {
-            out.push_str("  no deployed container supplied; actual mounts were not compared\n");
+            out.push_str("  no deployed container matched this service; actual mounts were not compared. For live inspection, check the selected project, profiles and Docker context.\n");
         }
     }
     for (index, finding) in report.findings.iter().enumerate() {
@@ -416,9 +660,17 @@ fn display_comparison(comparison: &Comparison) -> String {
     out
 }
 
+fn version() -> Result<i32, String> {
+    io::stdout()
+        .write_all(concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"), "\n").as_bytes())
+        .map_err(|_| "Could not write version.")?;
+    Ok(0)
+}
+
 fn saved_command(command: &str) -> Result<i32, String> {
     let mut paths = Vec::new();
     let mut json = false;
+    let mut distinct_exit_codes = false;
     for arg in env::args_os().skip(2) {
         match arg.to_str() {
             Some("--help" | "-h") => {
@@ -427,9 +679,16 @@ fn saved_command(command: &str) -> Result<i32, String> {
                     .map_err(|_| "Could not write help.")?;
                 return Ok(0);
             }
+            Some("--version") => return version(),
             Some("--json") if command == "diff" && !json => json = true,
-            Some(value) if value.starts_with('-') => {
-                return Err("Unknown option for saved reports. Use --help for usage.".into());
+            Some("--distinct-exit-codes") if command == "diff" && !distinct_exit_codes => {
+                distinct_exit_codes = true;
+            }
+            _ if arg != "-" && arg.as_encoded_bytes().starts_with(b"-") => {
+                return Err(format!(
+                    "Unknown option {:?} for saved reports. Use --help for usage.",
+                    option_parts(&arg).0
+                ));
             }
             _ => paths.push(PathBuf::from(arg)),
         }
@@ -443,21 +702,25 @@ fn saved_command(command: &str) -> Result<i32, String> {
         }
         .into());
     }
-    let report: Report = read(&paths[0], "saved audit report")?;
+    let report: Report = read(&paths[0], "saved audit report", Duration::from_secs(30))?;
     let mut stdout = io::stdout().lock();
     if command == "baseline" {
         let baseline = Baseline::from_report(&report).map_err(str::to_owned)?;
         write_json(&baseline, &mut stdout)?;
         return Ok(0);
     }
-    let after: Report = read(&paths[1], "saved audit report")?;
+    let after: Report = read(&paths[1], "saved audit report", Duration::from_secs(30))?;
     let comparison = compare(&report, &after)?;
     if json {
         write_json(&comparison, &mut stdout)?;
     } else {
         write_text(&display_comparison(&comparison), &mut stdout)?;
     }
-    Ok(comparison.exit_code())
+    Ok(if distinct_exit_codes && !comparison.complete {
+        3
+    } else {
+        comparison.exit_code()
+    })
 }
 
 #[derive(Serialize)]
@@ -478,21 +741,27 @@ fn run() -> Result<i32, String> {
             .map_err(|_| "Could not write help.")?;
         return Ok(0);
     };
+    if args.version {
+        return version();
+    }
+    let timeout = args.timeout.unwrap_or(Duration::from_secs(30));
     let mut report = if args.live {
         live(&args)?
     } else {
         let compose: Compose = read(
             args.compose.as_ref().expect("validated arguments"),
             "Compose",
+            timeout,
         )?;
         let images: Vec<Image> = read(
             args.images.as_ref().expect("validated arguments"),
             "image inspection",
+            timeout,
         )?;
         let containers: Option<Vec<Container>> = args
             .containers
             .as_ref()
-            .map(|p| read(p, "container inspection"))
+            .map(|p| read(p, "container inspection", timeout))
             .transpose()?;
         audit(&compose, &images, containers.as_deref())
     };
@@ -500,7 +769,7 @@ fn run() -> Result<i32, String> {
         .baseline
         .as_ref()
         .map(|path| {
-            let baseline: Baseline = read(path, "reviewed baseline")?;
+            let baseline: Baseline = read(path, "reviewed baseline", timeout)?;
             baseline.apply(&report).map_err(str::to_owned)
         })
         .transpose()?;
@@ -539,9 +808,13 @@ fn run() -> Result<i32, String> {
         }
         write_text(&text, &mut stdout)?;
     }
-    Ok(assessment
-        .as_ref()
-        .map_or_else(|| report.exit_code(), |summary| summary.exit_code(&report)))
+    Ok(if args.distinct_exit_codes && !report.complete {
+        3
+    } else {
+        assessment
+            .as_ref()
+            .map_or_else(|| report.exit_code(), |summary| summary.exit_code(&report))
+    })
 }
 
 fn main() -> ExitCode {

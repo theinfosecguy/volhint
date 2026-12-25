@@ -10,6 +10,18 @@ fn snapshot() -> Value {
         "findings":[]})
 }
 
+fn canonical(mut value: Value) -> Value {
+    value["tool_version"] = Value::Null;
+    value["project_name"] = Value::Null;
+    value["daemon_id"] = Value::Null;
+    let mount = value["services"][0]["containers"][0]["mounts"][0]
+        .as_object_mut()
+        .unwrap();
+    let kind = mount.remove("kind").unwrap();
+    mount.insert("type".into(), kind);
+    value
+}
+
 fn validate(value: Value) -> Result<(), String> {
     serde_json::from_value::<Report>(value)
         .unwrap()
@@ -18,16 +30,24 @@ fn validate(value: Value) -> Result<(), String> {
 
 #[test]
 fn owned_snapshots_round_trip_and_accept_older_optional_evidence() {
-    let value = snapshot();
-    let report: Report = serde_json::from_value(value.clone()).unwrap();
-    assert!(report.validate_snapshot().is_ok());
-    assert_eq!(serde_json::to_value(report.clone()).unwrap(), value);
-    assert!(report.services[0].containers[0].image.is_none());
-    assert!(
-        report.services[0].containers[0].mounts[0]
-            .read_only
-            .is_none()
-    );
+    for schema in [1, 2] {
+        let mut value = snapshot();
+        value["schema_version"] = json!(schema);
+        let report: Report = serde_json::from_value(value.clone()).unwrap();
+        assert!(report.validate_snapshot().is_ok());
+        assert_eq!(
+            serde_json::to_value(report.clone()).unwrap(),
+            canonical(value)
+        );
+        assert!(report.project_name.is_none());
+        assert!(report.daemon_id.is_none());
+        assert!(report.services[0].containers[0].image.is_none());
+        assert!(
+            report.services[0].containers[0].mounts[0]
+                .read_only
+                .is_none()
+        );
+    }
 }
 
 #[test]
@@ -39,7 +59,7 @@ fn current_audits_preserve_new_observed_evidence() {
         serde_json::from_str(include_str!("fixtures/shadowed-containers.json")).unwrap();
     let report = audit(&compose, &images, Some(&containers));
     assert!(report.validate_snapshot().is_ok());
-    assert_eq!(serde_json::to_value(&report).unwrap()["schema_version"], 2);
+    assert_eq!(serde_json::to_value(&report).unwrap()["schema_version"], 3);
     let container = &report.services[0].containers[0];
     assert_eq!(container.image.as_deref(), Some("sha256:fixture"));
     assert_eq!(container.mounts[0].read_only, Some(false));
@@ -53,7 +73,7 @@ fn saved_mount_access_modes_are_preserved_and_legacy_missing_modes_stay_unknown(
         let mut value = snapshot();
         value["services"][0]["configured_mounts"][0]["read_only"] = mode;
         let loaded: Report = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(serde_json::to_value(loaded).unwrap(), value);
+        assert_eq!(serde_json::to_value(loaded).unwrap(), canonical(value));
     }
     for mode in [None, Some(Value::Null)] {
         let mut value = snapshot();
@@ -135,7 +155,7 @@ fn duplicate_inventory_and_noncanonical_targets_are_rejected_privately() {
 #[test]
 fn unsupported_and_inconsistent_snapshot_fields_are_rejected() {
     for (field, replacement) in [
-        ("schema_version", json!(3)),
+        ("schema_version", json!(4)),
         ("actual_mounts_requested", json!(false)),
     ] {
         let mut value = snapshot();
@@ -189,5 +209,49 @@ fn owned_incomplete_audits_preserve_rejected_targets_and_duplicate_observations(
         let diff = volhint::compare::compare(&saved, &saved).unwrap();
         assert_eq!(diff.exit_code(), 2);
         assert!(diff.changes.is_empty());
+    }
+}
+
+#[test]
+fn schema_three_metadata_and_observed_alias_are_validated() {
+    let mut value = canonical(snapshot());
+    value["schema_version"] = json!(3);
+    value["tool_version"] = json!(env!("CARGO_PKG_VERSION"));
+    value["project_name"] = json!("fixture");
+    value["daemon_id"] = json!("fixture-daemon");
+    let report: Report = serde_json::from_value(value.clone()).unwrap();
+    report.validate_snapshot().unwrap();
+    assert_eq!(serde_json::to_value(report).unwrap(), value);
+    for (field, replacement) in [
+        ("tool_version", Value::Null),
+        ("tool_version", json!("")),
+        ("tool_version", json!("private canary")),
+        ("project_name", json!("")),
+        ("project_name", Value::Null),
+        ("daemon_id", json!("private\ncanary")),
+    ] {
+        let mut invalid = value.clone();
+        invalid[field] = replacement;
+        let error = validate(invalid).unwrap_err();
+        assert!(!error.contains("private"));
+        assert!(!error.contains("canary"));
+    }
+    value["daemon_id"] = Value::Null;
+    validate(value.clone()).unwrap();
+    value["services"][0]["containers"][0]["mounts"][0]["kind"] = json!("volume");
+    assert!(serde_json::from_value::<Report>(value).is_err());
+}
+
+#[test]
+fn offline_unknown_project_and_incomplete_unassociated_evidence_remain_valid() {
+    let compose: Compose =
+        serde_json::from_value(json!({"services":{"db":{"image":"fixture"}}})).unwrap();
+    let images: Vec<Image> =
+        serde_json::from_value(json!([{"Id":"fixture", "Config":{"Volumes":{}}}])).unwrap();
+    for containers in [None, Some(&[][..])] {
+        let report = audit(&compose, &images, containers);
+        assert!(report.project_name.is_none());
+        assert!(report.daemon_id.is_none());
+        report.validate_snapshot().unwrap();
     }
 }

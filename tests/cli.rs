@@ -57,11 +57,46 @@ fn offline_cli_json_and_human_reports_warn_without_environment_secrets() {
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["findings"][0]["code"], "CSA002");
     assert_eq!(json["complete"], true);
+    assert_eq!(json["schema_version"], 3);
+    assert_eq!(json["tool_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(json["project_name"], "fixture");
+    assert!(json["daemon_id"].is_null());
+    assert!(
+        json["services"][0]["containers"][0]["mounts"][0]
+            .get("type")
+            .is_some()
+    );
+    assert!(
+        json["services"][0]["containers"][0]["mounts"][0]
+            .get("kind")
+            .is_none()
+    );
     let output = offline().output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("anonymous_volume"));
+    assert!(text.contains("Compose project: fixture"));
     assert!(!text.contains("never-print-this"));
+}
+
+#[test]
+fn human_report_names_the_selected_project_and_explains_unmatched_services() {
+    let dir = Temp::new();
+    let containers = dir.0.join("containers.json");
+    fs::write(&containers, "[]").unwrap();
+    let output = command()
+        .arg("--compose")
+        .arg(fixture("shadowed-compose.json"))
+        .arg("--images")
+        .arg(fixture("images.json"))
+        .arg("--containers")
+        .arg(containers)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Compose project: fixture"));
+    assert!(text.contains("no deployed container matched this service"));
+    assert!(text.contains("selected project, profiles and Docker context"));
 }
 
 #[test]
@@ -69,7 +104,7 @@ fn configured_mount_text_shows_paths_modes_and_absent_sources_safely() {
     let dir = Temp::new();
     let path = dir.0.join("compose.json");
     let control = "\u{202e}\u{2066}\u{2069}\x1b[31m\r\n\t\u{85}";
-    let compose = json!({"services":{"db":{
+    let compose = json!({"name":format!("selected{control}"),"services":{"db":{
         "image":"audit-fixture:1",
         "environment":{"PASSWORD":"never-print-this"},
         "volumes":[
@@ -95,6 +130,10 @@ fn configured_mount_text_shows_paths_modes_and_absent_sources_safely() {
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stderr.is_empty());
     let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains(&format!(
+        "Compose project: selected{}",
+        control.escape_debug()
+    )));
     for expected in [
         "configured bind: /h/data -> /data (rw)",
         "configured bind: /h/資料-é -> /資料-é (ro)",
@@ -231,8 +270,7 @@ fn malformed_inputs_and_arguments_exit_two_without_echoing_values() {
     assert_eq!(output.status.code(), Some(2));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("secret-value"));
     for args in [
-        vec![],
-        vec!["--live"],
+        vec!["--live", "--compose", "resolved.json"],
         vec!["--unexpected"],
         vec!["--compose"],
     ] {
@@ -249,13 +287,22 @@ fn malformed_inputs_and_arguments_exit_two_without_echoing_values() {
 
 #[test]
 fn file_options_require_a_path_before_the_next_option() {
-    for option in ["--compose", "--images", "--containers", "-f"] {
+    for option in ["--compose", "--images", "--containers", "--docker", "-f"] {
         for next in [
             Some("--json"),
             Some("--help"),
             Some("-h"),
             Some("--live"),
             Some("--timeout"),
+            Some("-p"),
+            Some("--project-name"),
+            Some("--profile"),
+            Some("--env-file"),
+            Some("--project-directory"),
+            Some("--docker"),
+            Some("--docker=selected"),
+            Some("--profile=jobs"),
+            Some("--version"),
             Some("--compose"),
             Some("--images"),
             Some("--containers"),
@@ -263,7 +310,7 @@ fn file_options_require_a_path_before_the_next_option() {
             None,
         ] {
             let mut cmd = command();
-            if option == "-f" {
+            if matches!(option, "-f" | "--docker") {
                 cmd.arg("--live");
             } else {
                 if option != "--compose" {
@@ -302,6 +349,7 @@ fn offline_file_options_accept_unusual_filenames() {
     ];
     let names = [
         std::ffi::OsString::from("file with spaces.json"),
+        "file=with=equals.json".into(),
         "non-ascii-é.json".into(),
         "-input.json".into(),
         "./--json".into(),
@@ -314,22 +362,191 @@ fn offline_file_options_accept_unusual_filenames() {
     for (selected, source) in &inputs {
         for name in &names {
             fs::copy(source, dir.0.join(name)).unwrap();
-            let mut cmd = command();
-            cmd.current_dir(&dir.0).arg("--json");
-            for (option, source) in &inputs {
-                cmd.arg(option).arg(if option == selected {
-                    Path::new(name)
-                } else {
-                    source
-                });
+            for equals in [false, true] {
+                let mut cmd = command();
+                cmd.current_dir(&dir.0).arg("--json");
+                for (option, source) in &inputs {
+                    let path = if option == selected {
+                        Path::new(name)
+                    } else {
+                        source
+                    };
+                    if equals {
+                        let mut argument = std::ffi::OsString::from(format!("{option}="));
+                        argument.push(path);
+                        cmd.arg(argument);
+                    } else {
+                        cmd.arg(option).arg(path);
+                    }
+                }
+                let output = cmd.output().unwrap();
+                assert_eq!(
+                    output.status.code(),
+                    Some(1),
+                    "{selected} {name:?} {equals}"
+                );
+                let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(report["findings"][0]["code"], "CSA002");
+                assert!(output.stderr.is_empty());
             }
-            let output = cmd.output().unwrap();
-            assert_eq!(output.status.code(), Some(1), "{selected} {name:?}");
-            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(report["findings"][0]["code"], "CSA002");
-            assert!(output.stderr.is_empty());
         }
     }
+}
+
+#[test]
+fn version_and_bare_invocation_exit_successfully() {
+    let expected = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"), "\n");
+    for prefix in [vec![], vec!["diff"], vec!["baseline"]] {
+        let output = command().args(prefix).arg("--version").output().unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(output.stdout, expected.as_bytes());
+        assert!(output.stderr.is_empty());
+    }
+    let bare = command().output().unwrap();
+    let help = command().arg("--help").output().unwrap();
+    assert_eq!(bare.status.code(), Some(0));
+    assert_eq!(bare.stdout, help.stdout);
+    assert!(bare.stderr.is_empty());
+}
+
+#[test]
+fn unknown_option_names_are_escaped_and_omit_attached_values() {
+    for prefix in [vec![], vec!["diff"], vec!["baseline"]] {
+        let output = command()
+            .args(prefix)
+            .arg("--unknown\n\u{1b}[31m\u{202e}=private-value")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains(r"--unknown\n\u{1b}[31m\u{202e}"));
+        assert!(!error.contains("private-value"));
+        assert!(!error.contains('\u{1b}'));
+        assert!(!error.contains('\u{202e}'));
+        assert_eq!(error.lines().count(), 1);
+    }
+}
+
+#[test]
+fn equals_options_preserve_validation_and_baseline_behavior() {
+    for option in [
+        "--compose",
+        "--images",
+        "--containers",
+        "--baseline",
+        "--timeout",
+        "--project-name",
+        "--profile",
+        "--env-file",
+        "--project-directory",
+        "--docker",
+    ] {
+        let output = command().arg(format!("{option}=")).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{option}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("requires"));
+    }
+    for option in ["--help", "--version", "--live", "--json"] {
+        let output = command().arg(format!("{option}=true")).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{option}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains(&format!("Unknown option \"{option}\""))
+        );
+    }
+    for repeated in [
+        vec!["--timeout=1", "--timeout", "2"],
+        vec!["--project-name=one", "-p", "two"],
+        vec!["--project-directory=one", "--project-directory", "two"],
+        vec!["--docker=one", "--docker", "two"],
+    ] {
+        let output = command().arg("--live").args(repeated).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("can only be supplied once"));
+    }
+    let dir = Temp::new();
+    let report_path = dir.0.join("report.json");
+    let baseline_path = dir.0.join("reviewed=warnings.json");
+    let report = offline().arg("--json").output().unwrap();
+    assert_eq!(report.status.code(), Some(1));
+    fs::write(&report_path, &report.stdout).unwrap();
+    let baseline = command()
+        .arg("baseline")
+        .arg(&report_path)
+        .output()
+        .unwrap();
+    assert_eq!(baseline.status.code(), Some(0));
+    fs::write(&baseline_path, baseline.stdout).unwrap();
+    let mut argument = std::ffi::OsString::from("--baseline=");
+    argument.push(baseline_path);
+    let reviewed = offline()
+        .arg(argument)
+        .arg("--timeout=1")
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(reviewed.status.code(), Some(0));
+    let report: Value = serde_json::from_slice(&reviewed.stdout).unwrap();
+    assert_eq!(report["baseline_summary"]["new_warnings"], 0);
+    assert!(!report["findings"].as_array().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn live_equals_options_are_forwarded_literally() {
+    let values = [
+        "--project-name=custom-project",
+        "--profile=a=b",
+        "--env-file=--json",
+        "--project-directory=dir with spaces",
+    ];
+    let (output, log) = fake_docker(
+        "#!/bin/sh\nprintf '[%s]\\n' \"$@\" >> \"$AUDIT_TEST_LOG\"\nexit 3\n",
+        |command, _| {
+            command
+                .arg("--live")
+                .args(values)
+                .arg("--timeout=2")
+                .output()
+                .unwrap()
+        },
+    );
+    assert_eq!(output.status.code(), Some(2));
+    let mut expected = String::from("[compose]\n");
+    for value in values {
+        expected.push_str(&format!("[{value}]\n"));
+    }
+    expected.push_str("[config]\n[--format]\n[json]\n");
+    assert_eq!(log, expected);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_equals_file_values_preserve_non_utf8_bytes() {
+    use std::os::unix::ffi::OsStringExt;
+    let mut raw = Vec::new();
+    let (output, _) = fake_docker(
+        "#!/bin/sh\nprintf '%s\\0' \"$@\" > \"$AUDIT_TEST_RAW_LOG\"\nexit 3\n",
+        |command, compose| {
+            let path = compose.with_extension("raw-log");
+            let output = command
+                .env("AUDIT_TEST_RAW_LOG", &path)
+                .arg("--live")
+                .arg(std::ffi::OsString::from_vec(
+                    b"--env-file=non-utf8-\xff=env".to_vec(),
+                ))
+                .output()
+                .unwrap();
+            raw = fs::read(path).unwrap();
+            output
+        },
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        raw,
+        b"compose\0--env-file=non-utf8-\xff=env\0config\0--format\0json\0"
+    );
 }
 
 #[cfg(unix)]
@@ -375,6 +592,7 @@ fn fake_docker(script: &str, test: impl FnOnce(&mut Command, &Path) -> Output) -
     command
         .env("PATH", format!("{}:/usr/bin:/bin", dir.0.display()))
         .env("AUDIT_TEST_LOG", &log)
+        .env_remove("DOCKER_CONTEXT")
         .env("AUDIT_TEST_COMPOSE", fixture("shadowed-compose.json"))
         .env("AUDIT_TEST_IMAGES", fixture("images.json"))
         .env("AUDIT_TEST_CONTAINERS", fixture("shadowed-containers.json"));
@@ -406,6 +624,470 @@ fn live_file_option_accepts_unusual_filenames() {
             format!("[compose]\n[-f]\n[{name}]\n[config]\n[--format]\n[json]\n")
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn live_compose_context_is_shared_by_config_image_resolution_and_ps() {
+    let script = r#"#!/usr/bin/python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+with open(os.environ['AUDIT_TEST_LOG'], 'a') as log:
+    log.write(json.dumps({'args': args, 'cwd': os.getcwd(), 'pwd': os.environ['PWD']}) + '\n')
+if args[0] == 'compose':
+    if 'config' in args:
+        if '--images' in args:
+            print('custom-project-app')
+        else:
+            print(pathlib.Path(os.environ['AUDIT_TEST_COMPOSE']).read_text())
+    elif 'ps' in args:
+        print('aaaaaaaaaaaa')
+    else:
+        sys.exit(99)
+elif args[:2] == ['info', '--format']:
+    print('fixture-daemon')
+elif args[:2] == ['image', 'inspect']:
+    print('[{"Id":"sha256:build","RepoTags":["custom-project-app"],"Config":{"Volumes":{}}}]')
+elif args[:2] == ['container', 'inspect']:
+    print(pathlib.Path(os.environ['AUDIT_TEST_CONTAINERS']).read_text())
+else:
+    sys.exit(99)
+"#;
+    for project_option in ["-p", "--project-name"] {
+        for case in ["selected", "foreign-project", "empty-profile"] {
+            let mut expected = Vec::new();
+            let mut cwd = PathBuf::new();
+            let mut canonical_cwd = PathBuf::new();
+            let (output, log) = fake_docker(script, |command, compose| {
+                cwd = compose.parent().unwrap().to_owned();
+                canonical_cwd = cwd.canonicalize().unwrap();
+                let config = cwd.join("resolved.json");
+                fs::write(&config, serde_json::to_vec(&json!({
+                    "name":"custom-project",
+                    "services": if case == "empty-profile" { json!({}) } else { json!({"app":{"build":{}}}) }
+                })).unwrap()).unwrap();
+                let containers = cwd.join("containers.json");
+                fs::write(&containers, serde_json::to_vec(&json!([{
+                    "Id":"aaaaaaaaaaaa", "Name":"/custom-project-app-1", "Image":"sha256:build",
+                    "Config":{"Labels":{"com.docker.compose.project": if case == "foreign-project" { "other" } else { "custom-project" }, "com.docker.compose.service":"app"},"Volumes":{}},
+                    "HostConfig":{"Mounts":[]}, "Mounts":[]
+                }])).unwrap()).unwrap();
+                if project_option == "--project-name" {
+                    let executable = cwd.join("selected docker");
+                    fs::rename(cwd.join("docker"), &executable).unwrap();
+                    command.arg("--docker").arg(executable);
+                }
+                expected = [
+                    "compose",
+                    "--env-file",
+                    "first env",
+                    "-f",
+                    "compose.yaml",
+                    project_option,
+                    "custom-project",
+                    "--profile",
+                    "database",
+                    "--env-file",
+                    "second env",
+                    "--project-directory",
+                    "project dir",
+                    "--profile",
+                    "jobs",
+                ]
+                .map(str::to_owned)
+                .to_vec();
+                command
+                    .current_dir(&cwd)
+                    .env("PWD", &cwd)
+                    .env("AUDIT_TEST_COMPOSE", config)
+                    .env("AUDIT_TEST_CONTAINERS", containers)
+                    .arg("--live")
+                    .args(&expected[1..])
+                    .arg("--json")
+                    .output()
+                    .unwrap()
+            });
+            assert_eq!(
+                output.status.code(),
+                Some(if case == "selected" { 0 } else { 2 }),
+                "{project_option} {case}"
+            );
+            assert!(output.stderr.is_empty());
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["complete"], case == "selected");
+            if case == "selected" {
+                assert_eq!(
+                    report["services"][0]["containers"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            } else {
+                assert!(
+                    report["findings"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|finding| finding["code"] == "CSA006")
+                );
+            }
+            let calls: Vec<Value> = log
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            for call in &calls {
+                assert_eq!(call["cwd"], canonical_cwd.to_str().unwrap());
+                assert_eq!(call["pwd"], cwd.to_str().unwrap());
+            }
+            let compose_calls: Vec<_> = calls
+                .iter()
+                .filter(|call| call["args"][0] == "compose")
+                .collect();
+            let mut suffixes = vec![vec!["config", "--format", "json"]];
+            if case != "empty-profile" {
+                suffixes.push(vec!["config", "--images", "--", "app"]);
+            }
+            suffixes.push(vec!["ps", "--all", "--quiet"]);
+            assert_eq!(compose_calls.len(), suffixes.len());
+            for (call, suffix) in compose_calls.iter().zip(suffixes) {
+                let mut full = expected.clone();
+                full.extend(suffix.into_iter().map(str::to_owned));
+                assert_eq!(call["args"], json!(full));
+            }
+        }
+    }
+}
+
+#[test]
+fn compose_context_options_validate_values_and_live_mode() {
+    for option in [
+        "-p",
+        "--project-name",
+        "--profile",
+        "--env-file",
+        "--project-directory",
+    ] {
+        for next in [
+            None,
+            Some("--json"),
+            Some("--profile"),
+            Some("--profile=jobs"),
+            Some(""),
+        ] {
+            let mut cmd = command();
+            cmd.args(["--live", "-f", "compose.yaml", option]);
+            if let Some(next) = next {
+                cmd.arg(next);
+            }
+            let output = cmd.output().unwrap();
+            assert_eq!(output.status.code(), Some(2));
+            assert!(output.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains(&format!("{option} requires a value."))
+            );
+        }
+        let output = offline().args([option, "private-value"]).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("private-value"));
+    }
+    for args in [
+        vec!["-p", "one", "--project-name", "two"],
+        vec!["--project-directory", "one", "--project-directory", "two"],
+    ] {
+        let output = command()
+            .args(["--live", "-f", "compose.yaml"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("can only be supplied once"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn live_without_file_options_delegates_discovery_to_compose() {
+    let script = r#"#!/usr/bin/python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+with open(os.environ['AUDIT_TEST_LOG'], 'a') as log:
+    log.write(json.dumps({'args': args, 'compose_file': os.environ.get('COMPOSE_FILE')}) + '\n')
+if args[0] == 'compose':
+    if 'config' in args:
+        print(pathlib.Path(os.environ['AUDIT_TEST_COMPOSE']).read_text())
+    elif 'ps' not in args:
+        sys.exit(99)
+elif args[:2] == ['info', '--format']:
+    print('fixture-daemon')
+elif args[:2] == ['image', 'inspect']:
+    print(pathlib.Path(os.environ['AUDIT_TEST_IMAGES']).read_text())
+else:
+    sys.exit(99)
+"#;
+    for selection in ["default", "environment", "explicit"] {
+        let (output, log) = fake_docker(script, |command, compose| {
+            command
+                .current_dir(compose.parent().unwrap())
+                .env_remove("COMPOSE_FILE")
+                .arg("--live");
+            if selection != "default" {
+                command.env("COMPOSE_FILE", "env-first.yaml:env-second.yaml");
+            }
+            if selection == "explicit" {
+                command.args(["-f", "compose.yaml"]);
+            }
+            command.arg("--json").output().unwrap()
+        });
+        assert_eq!(output.status.code(), Some(1), "{selection}");
+        assert!(output.stderr.is_empty());
+        let calls: Vec<Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let prefix = if selection == "explicit" {
+            vec!["compose", "-f", "compose.yaml"]
+        } else {
+            vec!["compose"]
+        };
+        for (call, suffix) in [
+            (calls.first().unwrap(), vec!["config", "--format", "json"]),
+            (&calls[calls.len() - 2], vec!["ps", "--all", "--quiet"]),
+        ] {
+            let mut expected = prefix.clone();
+            expected.extend(suffix);
+            assert_eq!(call["args"], json!(expected));
+            assert_eq!(
+                call["compose_file"],
+                if selection == "default" {
+                    Value::Null
+                } else {
+                    json!("env-first.yaml:env-second.yaml")
+                }
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_explicit_compose_files_are_named_after_compose_runs() {
+    let (output, log) = fake_docker(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$AUDIT_TEST_LOG\"\nprintf 'expanded-secret-value' >&2\nexit 3\n",
+        |command, compose| {
+            command
+                .current_dir(compose.parent().unwrap())
+                .args([
+                    "--live",
+                    "-f",
+                    "missing\n\u{1b}[31m\u{202e}.yaml",
+                    "-f",
+                    "override.yaml",
+                ])
+                .output()
+                .unwrap()
+        },
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        log,
+        "compose -f missing\n\u{1b}[31m\u{202e}.yaml -f override.yaml config --format json\n"
+    );
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("Could not load Compose files"));
+    assert!(error.contains("override.yaml"));
+    assert!(error.contains("check -f paths, syntax and project options"));
+    assert!(!error.contains("does not exist"));
+    assert!(!error.contains("expanded-secret-value"));
+    assert!(error.contains(r"missing\n\u{1b}[31m\u{202e}.yaml"));
+    assert!(!error.contains('\u{1b}'));
+    assert!(!error.contains('\u{202e}'));
+}
+
+#[cfg(unix)]
+#[test]
+fn discovery_failures_suggest_compose_selection_without_echoing_stderr() {
+    let (output, log) = fake_docker(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$AUDIT_TEST_LOG\"\nprintf 'expanded-secret-value' >&2\nexit 3\n",
+        |command, compose| {
+            command
+                .current_dir(compose.parent().unwrap())
+                .arg("--live")
+                .output()
+                .unwrap()
+        },
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert_eq!(log, "compose config --format json\n");
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("file discovery, COMPOSE_FILE and project options"));
+    assert!(!error.contains("expanded-secret-value"));
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_compose_configuration_checks_a_selected_context_without_exposing_it() {
+    let script = r#"#!/usr/bin/python3
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ['AUDIT_TEST_LOG'], 'a') as log:
+    log.write(json.dumps(args) + '\n')
+print('private-output-canary')
+print('private-stderr-canary', file=sys.stderr)
+if args[0] == 'compose':
+    sys.exit(3)
+if args[:2] == ['context', 'inspect']:
+    sys.exit(0 if os.environ['AUDIT_TEST_VALID_CONTEXT'] == 'yes' else 1)
+sys.exit(99)
+"#;
+    for (context, valid) in [
+        ("", false),
+        ("--private-context\n\u{1b}[31m", false),
+        ("default", true),
+    ] {
+        let (output, log) = fake_docker(script, |command, compose| {
+            command
+                .env("DOCKER_CONTEXT", context)
+                .env("AUDIT_TEST_VALID_CONTEXT", if valid { "yes" } else { "no" })
+                .args(["--live", "-f"])
+                .arg(compose)
+                .arg("--json")
+                .output()
+                .unwrap()
+        });
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr).unwrap();
+        for private in [
+            "--private-context",
+            "private-output-canary",
+            "private-stderr-canary",
+        ] {
+            assert!(!error.contains(private));
+        }
+        assert!(!error.contains('\u{1b}'));
+        let calls: Vec<Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(calls.len(), if context.is_empty() { 1 } else { 2 });
+        assert_eq!(calls[0][0], "compose");
+        if !context.is_empty() {
+            assert_eq!(
+                calls[1],
+                json!(["context", "inspect", "--format", "{{.Name}}", "--", context])
+            );
+        }
+        if valid || context.is_empty() {
+            assert!(error.contains("Could not load Compose files"));
+            assert!(error.contains("check -f paths, syntax and project options"));
+        } else {
+            assert!(error.contains("Docker context validation"));
+            assert!(error.contains("check DOCKER_CONTEXT and Docker configuration"));
+            assert!(!error.contains("Could not load Compose files"));
+            assert!(!error.contains("syntax"));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn docker_override_is_one_executable_for_all_read_only_commands() {
+    let script = r#"#!/bin/sh
+if read -r value; then exit 98; fi
+printf '%s\n' "$*" >> "$AUDIT_TEST_LOG"
+case "$1 $2" in
+  'compose -f')
+    case "$4" in
+      config) cat "$AUDIT_TEST_COMPOSE" ;;
+      ps) printf 'aaaaaaaaaaaa\n' ;;
+      *) exit 99 ;;
+    esac ;;
+  'info --format') printf 'fixture-daemon\n' ;;
+  'image inspect') cat "$AUDIT_TEST_IMAGES" ;;
+  'container inspect') cat "$AUDIT_TEST_CONTAINERS" ;;
+  *) exit 99 ;;
+esac
+"#;
+    let names = [
+        std::ffi::OsString::from("docker tools;literal"),
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(b"docker-\xff".to_vec())
+        },
+    ];
+    for name in names {
+        let (output, log) = fake_docker(script, |command, compose| {
+            let dir = compose.parent().unwrap();
+            let selected = dir.join(&name);
+            fs::rename(dir.join("docker"), &selected).unwrap();
+            let stdin = dir.join("stdin");
+            fs::write(&stdin, "parent-input-must-not-reach-docker\n").unwrap();
+            command
+                .stdin(fs::File::open(stdin).unwrap())
+                .args(["--live", "-f"])
+                .arg(compose)
+                .arg("--docker")
+                .arg(selected)
+                .arg("--json")
+                .output()
+                .unwrap()
+        });
+        assert_eq!(output.status.code(), Some(1), "{name:?}");
+        assert!(output.stderr.is_empty());
+        let calls: Vec<_> = log.lines().collect();
+        assert_eq!(calls.len(), 6);
+        assert!(calls[0].ends_with("config --format json"));
+        assert_eq!(calls[1], "info --format {{.ID}}");
+        assert_eq!(calls[2], "image inspect -- audit-fixture:1");
+        assert!(calls[3].ends_with("ps --all --quiet"));
+        assert_eq!(calls[4], "container inspect -- aaaaaaaaaaaa");
+        assert_eq!(calls[5], "info --format {{.ID}}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_docker_override_is_redacted_and_never_interpreted_as_shell_text() {
+    let (output, log) = fake_docker(
+        "#!/bin/sh\nprintf 'unexpected default' >> \"$AUDIT_TEST_LOG\"\nexit 99\n",
+        |command, compose| {
+            let selected = compose
+                .parent()
+                .unwrap()
+                .join("missing executable; touch unexpected-marker");
+            let mut argument = std::ffi::OsString::from("--docker=");
+            argument.push(selected);
+            let output = command
+                .current_dir(compose.parent().unwrap())
+                .arg("--live")
+                .arg(argument)
+                .output()
+                .unwrap();
+            assert!(!compose.parent().unwrap().join("unexpected-marker").exists());
+            output
+        },
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(log.is_empty());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("check --docker or PATH"));
+    assert!(!error.contains("missing executable"));
+    assert!(!error.contains("Could not load Compose files"));
+    assert!(!error.contains("syntax"));
+    assert!(!error.contains("file discovery"));
+    let offline = offline()
+        .args(["--docker", "private-executable"])
+        .output()
+        .unwrap();
+    assert_eq!(offline.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&offline.stderr).contains("private-executable"));
 }
 
 #[cfg(unix)]
@@ -546,6 +1228,7 @@ case "$1 $2" in
       ps) printf 'aaaaaaaaaaaa\n' ;;
       *) exit 99 ;;
     esac ;;
+  'info --format') printf 'fixture-daemon\n' ;;
   'image inspect') cat "$AUDIT_TEST_IMAGES" ;;
   'container inspect') cat "$AUDIT_TEST_CONTAINERS" ;;
   *) exit 99 ;;
@@ -563,12 +1246,50 @@ esac
     assert_eq!(output.status.code(), Some(1));
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["findings"][0]["code"], "CSA002");
+    assert_eq!(json["daemon_id"], "fixture-daemon");
+    assert_eq!(json["project_name"], "fixture");
+    assert_eq!(json["tool_version"], env!("CARGO_PKG_VERSION"));
     let calls: Vec<_> = log.lines().collect();
-    assert_eq!(calls.len(), 4);
+    assert_eq!(calls.len(), 6);
     assert!(calls[0].ends_with("config --format json"));
-    assert_eq!(calls[1], "image inspect -- audit-fixture:1");
-    assert!(calls[2].ends_with("ps --all --quiet"));
-    assert_eq!(calls[3], "container inspect -- aaaaaaaaaaaa");
+    assert_eq!(calls[1], "info --format {{.ID}}");
+    assert_eq!(calls[2], "image inspect -- audit-fixture:1");
+    assert!(calls[3].ends_with("ps --all --quiet"));
+    assert_eq!(calls[4], "container inspect -- aaaaaaaaaaaa");
+    assert_eq!(calls[5], "info --format {{.ID}}");
+}
+
+#[cfg(unix)]
+#[test]
+fn live_daemon_failure_is_distinct_from_missing_images_and_redacted() {
+    let script = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$AUDIT_TEST_LOG"
+case "$1 $2" in
+  'compose -f') cat "$AUDIT_TEST_COMPOSE" ;;
+  'info --format')
+    printf 'untrusted-partial-output\n'
+    printf 'expanded-secret-value\n' >&2
+    exit 1 ;;
+  *) exit 99 ;;
+esac
+"#;
+    let (output, log) = fake_docker(script, |command, compose| {
+        command
+            .args(["--live", "-f"])
+            .arg(compose)
+            .output()
+            .unwrap()
+    });
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("Docker daemon access"));
+    assert!(!error.contains("images must already exist"));
+    assert!(!error.contains("untrusted-partial-output"));
+    assert!(!error.contains("expanded-secret-value"));
+    let calls: Vec<_> = log.lines().collect();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1], "info --format {{.ID}}");
 }
 
 #[cfg(unix)]
@@ -602,6 +1323,7 @@ case "$1 $2" in
       ps) printf 'aaaaaaaaaaaa\n' ;;
       *) exit 99 ;;
     esac ;;
+  'info --format') printf 'fixture-daemon\n' ;;
   'image inspect') cat "$AUDIT_TEST_IMAGES" ;;
   'container inspect') cat "$AUDIT_TEST_CONTAINERS" ;;
   *) exit 99 ;;
@@ -643,13 +1365,13 @@ esac
             assert_eq!(output.status.code(), Some(1), "{logical_cwd} {case}");
             assert!(output.stderr.is_empty());
             let calls: Vec<_> = log.lines().collect();
-            assert_eq!(calls.len(), 4);
+            assert_eq!(calls.len(), 6);
             assert_eq!(
                 calls[0],
                 format!("compose -f {} config --format json", expected.display())
             );
             assert_eq!(
-                calls[2],
+                calls[3],
                 format!("compose -f {} ps --all --quiet", expected.display())
             );
         }
@@ -658,24 +1380,519 @@ esac
 
 #[cfg(unix)]
 #[test]
+fn live_parent_relative_paths_are_resolved_by_compose_from_logical_pwd() {
+    use std::os::unix::fs::symlink;
+    let script = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$AUDIT_TEST_LOG"
+case "$1 $2" in
+  'compose -f')
+    test "$PWD" = "$AUDIT_TEST_LOGICAL_CWD" || exit 98
+    case "$4" in
+      config) cat "$AUDIT_TEST_COMPOSE" ;;
+      ps) ;;
+      *) exit 99 ;;
+    esac ;;
+  'info --format') printf '28.0.0\n' ;;
+  'image inspect') cat "$AUDIT_TEST_IMAGES" ;;
+  *) exit 99 ;;
+esac
+"#;
+    let (output, log) = fake_docker(script, |command, compose| {
+        let dir = compose.parent().unwrap();
+        let physical = dir.join("physical/deep");
+        fs::create_dir_all(&physical).unwrap();
+        let logical_parent = dir.join("logical");
+        fs::create_dir(&logical_parent).unwrap();
+        fs::copy(compose, logical_parent.join("compose.yaml")).unwrap();
+        let logical_cwd = logical_parent.join("link");
+        symlink(&physical, &logical_cwd).unwrap();
+        assert!(!physical.parent().unwrap().join("compose.yaml").exists());
+        assert!(logical_parent.join("compose.yaml").is_file());
+        command
+            .current_dir(&logical_cwd)
+            .env("PWD", &logical_cwd)
+            .env("AUDIT_TEST_LOGICAL_CWD", &logical_cwd)
+            .args(["--live", "-f", "../compose.yaml", "--json"])
+            .output()
+            .unwrap()
+    });
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    let calls: Vec<_> = log.lines().collect();
+    assert_eq!(calls[0], "compose -f ../compose.yaml config --format json");
+    assert_eq!(calls[3], "compose -f ../compose.yaml ps --all --quiet");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["complete"], true);
+}
+
+#[cfg(unix)]
+#[test]
+fn live_build_only_images_use_compose_resolved_references() {
+    let script = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$AUDIT_TEST_LOG"
+case "$1 $2" in
+  'compose -f')
+    case "$4 $5" in
+      'config --format') cat "$AUDIT_TEST_COMPOSE" ;;
+      'config --images')
+        test "$6" = -- && test "$7" = app && test "$#" = 7 || exit 99
+        printf '%s\n' "$AUDIT_TEST_REFERENCE" ;;
+      'ps --all') if test "$AUDIT_TEST_STALE" = yes; then printf 'aaaaaaaaaaaa\n'; fi ;;
+      *) exit 99 ;;
+    esac ;;
+  'info --format') printf 'fixture-daemon\n' ;;
+  'image inspect')
+    test "$3" = -- && test "$4" = "$AUDIT_TEST_REFERENCE" && test "$#" = 4 || exit 99
+    if test "$AUDIT_TEST_MISSING" = yes; then printf 'untrusted-partial-output\n'; exit 1; fi
+    printf '[{"Id":"sha256:built","RepoTags":["%s"],"Os":"linux","Config":{"Volumes":{"/built":{}}}}]' "$4" ;;
+  'container inspect')
+    printf '[{"Id":"aaaaaaaaaaaa","Name":"/fixture-app-1","Image":"sha256:old-build","Config":{"Labels":{"com.docker.compose.project":"fixture","com.docker.compose.service":"app"},"Volumes":{}},"HostConfig":{"Mounts":[]},"Mounts":[]}]' ;;
+  *) exit 99 ;;
+esac
+"#;
+    for (case, project, reference) in [
+        ("default", "fixture", "fixture-app"),
+        ("custom", "custom-project", "custom-project-app"),
+        ("compatibility", "fixture", "fixture_app"),
+        ("explicit", "fixture", "explicit:1"),
+        ("missing", "fixture", "fixture-app"),
+        ("stale", "fixture", "fixture-app"),
+    ] {
+        let (output, log) = fake_docker(script, |command, compose| {
+            let config = compose.with_extension("json");
+            let mut service = json!({"build":{"context":"expanded-build-secret"}});
+            if case == "explicit" {
+                service["image"] = json!(reference);
+            }
+            fs::write(
+                &config,
+                serde_json::to_vec(&json!({"name":project,"services":{"app":service}})).unwrap(),
+            )
+            .unwrap();
+            command
+                .env("AUDIT_TEST_COMPOSE", config)
+                .env("AUDIT_TEST_REFERENCE", reference)
+                .env(
+                    "AUDIT_TEST_STALE",
+                    if case == "stale" { "yes" } else { "no" },
+                )
+                .env(
+                    "AUDIT_TEST_MISSING",
+                    if case == "missing" { "yes" } else { "no" },
+                )
+                .env(
+                    "COMPOSE_COMPATIBILITY",
+                    if case == "compatibility" {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                )
+                .args(["--live", "-f"])
+                .arg(compose)
+                .arg("--json")
+                .output()
+                .unwrap()
+        });
+        assert_eq!(
+            output.status.code(),
+            Some(if case == "missing" { 2 } else { 1 }),
+            "{case}"
+        );
+        assert!(output.stderr.is_empty(), "{case}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["services"][0]["image"], reference, "{case}");
+        if case == "missing" {
+            assert_eq!(report["complete"], false);
+            assert!(report["services"][0]["image_id"].is_null());
+            assert_eq!(report["findings"][0]["code"], "CSA004");
+            assert!(
+                report["findings"][0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(reference)
+            );
+        } else {
+            assert_eq!(report["complete"], true);
+            assert_eq!(report["services"][0]["image_id"], "sha256:built");
+            assert_eq!(report["services"][0]["image_volumes"], json!(["/built"]));
+            assert_eq!(report["findings"][0]["code"], "CSA001");
+        }
+        if case == "stale" {
+            assert_eq!(
+                report["services"][0]["containers"][0]["image"],
+                "sha256:old-build"
+            );
+            assert!(report["findings"].as_array().unwrap().iter().any(|f| {
+                f["code"] == "CSA005"
+                    && f["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("different image ID")
+            }));
+        }
+        assert_eq!(
+            log.lines()
+                .filter(|line| line.ends_with("config --images -- app"))
+                .count(),
+            usize::from(case != "explicit")
+        );
+        assert!(
+            log.lines()
+                .any(|line| line == format!("image inspect -- {reference}"))
+        );
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("expanded-build-secret"));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("untrusted-partial-output"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn live_build_image_resolution_requires_unambiguous_successful_output() {
+    let script = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$AUDIT_TEST_LOG"
+case "$1 $2" in
+  'compose -f')
+    case "$4 $5" in
+      'config --format') cat "$AUDIT_TEST_COMPOSE" ;;
+      'config --images') printf '%s' "$AUDIT_TEST_REPLY"; exit "$AUDIT_TEST_EXIT" ;;
+      *) exit 99 ;;
+    esac ;;
+  'info --format') printf 'fixture-daemon\n' ;;
+  *) exit 99 ;;
+esac
+"#;
+    for (reply, status) in [
+        ("", "0"),
+        ("expanded-secret-value another", "0"),
+        ("expanded-secret-value\nanother\n", "0"),
+        ("expanded-secret-value", "1"),
+    ] {
+        let (output, log) = fake_docker(script, |command, compose| {
+            let config = compose.with_extension("json");
+            fs::write(
+                &config,
+                br#"{"name":"fixture","services":{"app":{"build":{"context":"."}}}}"#,
+            )
+            .unwrap();
+            command
+                .env("AUDIT_TEST_COMPOSE", config)
+                .env("AUDIT_TEST_REPLY", reply)
+                .env("AUDIT_TEST_EXIT", status)
+                .args(["--live", "-f"])
+                .arg(compose)
+                .arg("--json")
+                .output()
+                .unwrap()
+        });
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("expanded-secret-value"));
+        assert!(!log.contains("image inspect"));
+    }
+}
+
+#[test]
+fn offline_build_only_image_names_are_not_inferred() {
+    let dir = Temp::new();
+    let compose = dir.0.join("compose.json");
+    let images = dir.0.join("images.json");
+    fs::write(
+        &compose,
+        br#"{"name":"fixture","services":{"app":{"build":{"context":"."}}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        &images,
+        br#"[{"Id":"sha256:built","RepoTags":["fixture-app"],"Config":{"Volumes":{"/built":{}}}}]"#,
+    )
+    .unwrap();
+    let output = command()
+        .arg("--compose")
+        .arg(compose)
+        .arg("--images")
+        .arg(images)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report["services"][0]["image"].is_null());
+    assert!(report["services"][0]["image_id"].is_null());
+    assert!(report["services"][0]["image_volumes"].is_null());
+    assert_eq!(report["findings"][0]["code"], "CSA004");
+}
+
+#[cfg(unix)]
+#[test]
+fn live_missing_image_keeps_available_image_evidence() {
+    let script = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$AUDIT_TEST_LOG"
+case "$1 $2" in
+  'compose -f')
+    case "$4" in
+      config) cat "$AUDIT_TEST_COMPOSE" ;;
+      ps) exit 0 ;;
+      *) exit 99 ;;
+    esac ;;
+  'info --format') printf 'fixture-daemon\n' ;;
+  'image inspect')
+    case "$4" in
+      audit-fixture:1) cat "$AUDIT_TEST_IMAGES" ;;
+      *) printf 'untrusted-partial-output\n'; printf 'expanded-secret-value\n' >&2; exit 1 ;;
+    esac ;;
+  *) exit 99 ;;
+esac
+"#;
+    for missing_reference in [
+        None,
+        Some("missing-local-image:1"),
+        Some("missing\n\u{1b}[31m\u{202e}:1"),
+    ] {
+        let missing = missing_reference.is_some();
+        let reference = missing_reference.unwrap_or("audit-fixture:1");
+        let (output, log) = fake_docker(script, |command, compose| {
+            let config = compose.with_extension("json");
+            fs::write(
+                &config,
+                serde_json::to_vec(&json!({"name":"fixture", "services":{
+                    "db":{"image":"audit-fixture:1"}, "other":{"image":reference}
+                }}))
+                .unwrap(),
+            )
+            .unwrap();
+            command
+                .env("AUDIT_TEST_COMPOSE", config)
+                .args(["--live", "-f"])
+                .arg(compose)
+                .arg("--json")
+                .output()
+                .unwrap()
+        });
+        assert_eq!(output.status.code(), Some(if missing { 2 } else { 1 }));
+        assert!(output.stderr.is_empty());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["complete"], !missing);
+        assert_eq!(report["services"][0]["image_id"], "sha256:fixture");
+        assert_eq!(report["services"][0]["image_volumes"], json!(["/data/db"]));
+        assert!(
+            report["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "CSA001" && f["service"] == "db")
+        );
+        let unknowns: Vec<_> = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["code"] == "CSA004")
+            .collect();
+        assert_eq!(unknowns.len(), usize::from(missing));
+        if missing {
+            assert_eq!(unknowns[0]["service"], "other");
+            assert!(
+                unknowns[0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&reference.escape_debug().to_string())
+            );
+            assert!(report["services"][1]["image_volumes"].is_null());
+        }
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("untrusted-partial-output"));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("expanded-secret-value"));
+        assert_eq!(
+            log.lines()
+                .filter(|line| *line == "image inspect -- audit-fixture:1")
+                .count(),
+            1
+        );
+        assert_eq!(
+            log.lines()
+                .filter(|line| line.starts_with("image inspect -- "))
+                .count(),
+            if missing { 2 } else { 1 }
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn failed_image_inspection_is_not_accepted_even_with_valid_partial_json() {
     let script = r#"#!/bin/sh
 case "$1 $2" in
-  'compose -f') cat "$AUDIT_TEST_COMPOSE" ;;
+  'compose -f')
+    case "$4" in
+      config) cat "$AUDIT_TEST_COMPOSE" ;;
+      ps) exit 0 ;;
+      *) exit 99 ;;
+    esac ;;
+  'info --format') printf 'fixture-daemon\n' ;;
   'image inspect') cat "$AUDIT_TEST_IMAGES"; exit 1 ;;
   *) exit 99 ;;
 esac
 "#;
     let (output, _) = fake_docker(script, |command, compose| {
         command
-            .arg("--live")
-            .arg("-f")
+            .args(["--live", "-f"])
             .arg(compose)
+            .arg("--json")
+            .output()
+            .unwrap()
+    });
+    assert_eq!(output.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["complete"], false);
+    assert!(report["services"][0]["image_id"].is_null());
+    assert!(report["services"][0]["image_volumes"].is_null());
+    assert_eq!(report["findings"][0]["code"], "CSA004");
+    assert!(
+        !report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["level"] == "warning")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn live_daemon_loss_during_image_collection_stays_an_error() {
+    let script = r#"#!/bin/sh
+case "$1 $2" in
+  'compose -f') cat "$AUDIT_TEST_COMPOSE" ;;
+  'info --format')
+    if test -e "$AUDIT_TEST_LOG"; then printf 'expanded-secret-value\n' >&2; exit 1; fi
+    touch "$AUDIT_TEST_LOG"
+    printf 'fixture-daemon\n' ;;
+  'image inspect') cat "$AUDIT_TEST_IMAGES"; exit 1 ;;
+  *) exit 99 ;;
+esac
+"#;
+    let (output, _) = fake_docker(script, |command, compose| {
+        command
+            .args(["--live", "-f"])
+            .arg(compose)
+            .arg("--json")
             .output()
             .unwrap()
     });
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("Docker daemon access"));
+    assert!(!error.contains("expanded-secret-value"));
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_image_collection_stays_an_error() {
+    let script = r#"#!/bin/sh
+case "$1 $2" in
+  'compose -f') cat "$AUDIT_TEST_COMPOSE" ;;
+  'info --format') printf 'fixture-daemon\n' ;;
+  'image inspect') printf '%s' "$AUDIT_TEST_REPLY"; exit "$AUDIT_TEST_EXIT" ;;
+  *) exit 99 ;;
+esac
+"#;
+    for (reply, status) in [
+        ("not-json-expanded-secret-value", "0"),
+        ("[]", "0"),
+        ("[{},{}]", "0"),
+        ("untrusted-partial-output", "7"),
+    ] {
+        let (output, _) = fake_docker(script, |command, compose| {
+            command
+                .env("AUDIT_TEST_REPLY", reply)
+                .env("AUDIT_TEST_EXIT", status)
+                .args(["--live", "-f"])
+                .arg(compose)
+                .arg("--json")
+                .output()
+                .unwrap()
+        });
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("expanded-secret-value"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn live_image_fanout_keeps_the_shared_deadline() {
+    let script = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$AUDIT_TEST_LOG"
+case "$1 $2" in
+  'compose -f') cat "$AUDIT_TEST_COMPOSE" ;;
+  'info --format') printf 'fixture-daemon\n' ;;
+  'image inspect') sleep 0.4; cat "$AUDIT_TEST_IMAGES" ;;
+  *) exit 99 ;;
+esac
+"#;
+    let start = Instant::now();
+    let (output, log) = fake_docker(script, |command, compose| {
+        let config = compose.with_extension("json");
+        fs::write(
+            &config,
+            br#"{"services":{"a":{"image":"a"},"b":{"image":"b"},"c":{"image":"c"}}}"#,
+        )
+        .unwrap();
+        command
+            .env("AUDIT_TEST_COMPOSE", config)
+            .args(["--live", "-f"])
+            .arg(compose)
+            .args(["--json", "--timeout", "1"])
+            .output()
+            .unwrap()
+    });
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("timed out"));
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(
+        log.lines()
+            .filter(|line| line.starts_with("image inspect -- "))
+            .count()
+            >= 2
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn combined_image_output_is_bounded() {
+    let script = r#"#!/bin/sh
+case "$1 $2" in
+  'compose -f') cat "$AUDIT_TEST_COMPOSE" ;;
+  'info --format') printf 'fixture-daemon\n' ;;
+  'image inspect')
+    printf '[ '
+    head -c 33554432 /dev/zero | tr '\000' ' '
+    printf '{"Config":{}}]'
+    ;;
+  *) exit 99 ;;
+esac
+"#;
+    let (output, _) = fake_docker(script, |command, compose| {
+        let config = compose.with_extension("json");
+        fs::write(
+            &config,
+            br#"{"services":{"a":{"image":"a"},"b":{"image":"b"}}}"#,
+        )
+        .unwrap();
+        command
+            .env("AUDIT_TEST_COMPOSE", config)
+            .args(["--live", "-f"])
+            .arg(compose)
+            .arg("--json")
+            .output()
+            .unwrap()
+    });
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("Combined image inspection output exceeds the 64 MiB limit")
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -711,7 +1928,11 @@ fn live_timeout_covers_stalled_processes_and_inherited_output_pipes() {
     ] {
         let start = std::time::Instant::now();
         let (output, _) = fake_docker(script, |command, compose| {
+            let executable = compose.with_file_name("docker with spaces");
+            fs::rename(compose.with_file_name("docker"), &executable).unwrap();
             command
+                .arg("--docker")
+                .arg(executable)
                 .args(["--live", "-f"])
                 .arg(compose)
                 .args(["--timeout", "1"])
@@ -720,7 +1941,11 @@ fn live_timeout_covers_stalled_processes_and_inherited_output_pipes() {
         });
         assert_eq!(output.status.code(), Some(2));
         assert!(output.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("timed out"));
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("timed out during Compose configuration"));
+        assert!(!error.contains("Could not load Compose files"));
+        assert!(!error.contains("syntax"));
+        assert!(!error.contains("file discovery"));
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 }
@@ -741,6 +1966,7 @@ case "$1 $2" in
       config) cat "$AUDIT_TEST_COMPOSE" ;;
       ps) printf 'aaaaaaaaaaaa\n' ;;
     esac ;;
+  'info --format') printf 'fixture-daemon\n' ;;
   'image inspect') cat "$AUDIT_TEST_IMAGES" ;;
   'container inspect') cat "$AUDIT_TEST_CONTAINERS" ;;
 esac
@@ -772,6 +1998,7 @@ case "$1 $2" in
       config) cat "$AUDIT_TEST_COMPOSE" ;;
       ps) printf 'aaaaaaaaaaaa\n' ;;
     esac ;;
+  'info --format') printf 'fixture-daemon\n' ;;
   'image inspect') cat "$AUDIT_TEST_IMAGES" ;;
   'container inspect') cat "$AUDIT_TEST_CONTAINERS" ;;
 esac
@@ -817,6 +2044,11 @@ wait
         let output = process.output();
         assert_eq!(output.status.code(), Some(130));
         assert!(output.stdout.is_empty());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("Interrupted during Compose configuration"));
+        assert!(!error.contains("Could not load Compose files"));
+        assert!(!error.contains("syntax"));
+        assert!(!error.contains("file discovery"));
         wait_until(|| {
             process.pids().iter().all(
                 |pid| match fs::read_to_string(format!("/proc/{pid}/stat")) {
@@ -887,13 +2119,13 @@ fn oversized_json_files_and_invalid_timeouts_are_rejected() {
             .unwrap()
             .status
             .code(),
-        Some(2)
+        Some(1)
     );
 }
 
 #[cfg(unix)]
 #[test]
-fn named_pipe_inputs_are_rejected_without_waiting_for_a_writer() {
+fn pipes_without_a_writer_wait_until_the_read_deadline() {
     let dir = Temp::new();
     let fifo = dir.0.join("input.json");
     assert!(
@@ -907,6 +2139,7 @@ fn named_pipe_inputs_are_rejected_without_waiting_for_a_writer() {
         command()
             .arg("--compose")
             .arg(fifo)
+            .args(["--timeout", "1"])
             .arg("--images")
             .arg(fixture("images.json")),
         None,
@@ -914,7 +2147,76 @@ fn named_pipe_inputs_are_rejected_without_waiting_for_a_writer() {
     .output();
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("regular file"));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Timed out reading Compose JSON input")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn named_pipe_inputs_accept_a_delayed_writer_and_bound_an_empty_writer() {
+    use std::os::unix::fs::OpenOptionsExt;
+    for empty in [false, true] {
+        let dir = Temp::new();
+        let fifo = dir.0.join("input.json");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut process = TestProcess::spawn(
+            command()
+                .arg("--compose")
+                .arg(&fifo)
+                .arg("--images")
+                .arg(fixture("images.json"))
+                .args(["--json", "--timeout", "3"]),
+            None,
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        let writer_deadline = Instant::now() + Duration::from_secs(3);
+        let mut writer = loop {
+            assert!(
+                Instant::now() < writer_deadline,
+                "test pipe consumer did not open"
+            );
+            match fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo)
+            {
+                Ok(writer) => break writer,
+                Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("Could not open test pipe writer: {error}"),
+            }
+        };
+        if !empty {
+            std::io::Write::write_all(
+                &mut writer,
+                &fs::read(fixture("shadowed-compose.json")).unwrap(),
+            )
+            .unwrap();
+        }
+        drop(writer);
+        let output = process.output();
+        assert_eq!(output.status.code(), Some(if empty { 2 } else { 1 }));
+        if empty {
+            assert!(output.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("Timed out reading Compose JSON input")
+            );
+        } else {
+            assert!(output.stderr.is_empty());
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["complete"], true);
+            assert_eq!(report["project_name"], "fixture");
+        }
+    }
 }
 
 fn baseline_scope_inputs() -> (Value, Value) {
@@ -1340,6 +2642,238 @@ fn baseline_json_partial_mount_evidence_keeps_disjoint_reviews_and_incomplete_ex
         assert_eq!(
             report["baseline_summary"]["stale_warnings"],
             usize::from(index != 1)
+        );
+        baseline_warning_statuses(&report);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_live_streamed_baseline_responds_to_sigterm_before_its_read_deadline() {
+    let script = r#"#!/bin/sh
+case "$1 $2" in
+  'compose -f') case "$4" in
+    config) cat "$AUDIT_TEST_COMPOSE" ;;
+    ps) printf 'aaaaaaaaaaaa\n' ;;
+    *) exit 99 ;;
+    esac ;;
+  'info --format') printf 'daemon-test\n' ;;
+  'image inspect') cat "$AUDIT_TEST_IMAGES" ;;
+  'container inspect') cat "$AUDIT_TEST_CONTAINERS"; touch "$AUDIT_TEST_READY" ;;
+  *) exit 99 ;;
+esac
+"#;
+    let (output, _) = fake_docker(script, |command, compose| {
+        let ready = compose.with_file_name("stream-ready");
+        command
+            .args(["--live", "-f"])
+            .arg(compose)
+            .args(["--baseline", "-", "--timeout", "60"])
+            .env("AUDIT_TEST_READY", &ready)
+            .stdin(Stdio::piped());
+        let mut process = TestProcess::spawn(command, None);
+        wait_until(|| ready.exists());
+        std::thread::sleep(Duration::from_millis(100));
+        let child = process.child.as_mut().unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        let started = Instant::now();
+        // This unreaped child still owns its PID until the guard waits for it.
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+        let output = process.output();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        output
+    });
+    assert_eq!(output.status.code(), Some(130));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Interrupted"));
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_identity_is_bounded_single_line_and_private() {
+    let script = r#"#!/usr/bin/python3
+import os, pathlib, sys
+args = sys.argv[1:]
+if args[:1] == ['compose']:
+    print(pathlib.Path(os.environ['AUDIT_TEST_COMPOSE']).read_text())
+elif args[:2] == ['info', '--format']:
+    sys.stdout.write(os.environ['AUDIT_TEST_ID'])
+else:
+    sys.exit(99)
+"#;
+    for id in [
+        "",
+        "  \n",
+        "private-canary\nsecond",
+        "private canary",
+        &"x".repeat(257),
+    ] {
+        let (output, _) = fake_docker(script, |command, compose| {
+            command
+                .env("AUDIT_TEST_ID", id)
+                .args(["--live", "-f"])
+                .arg(compose)
+                .arg("--json")
+                .output()
+                .unwrap()
+        });
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains(if id.trim().is_empty() {
+            "Docker daemon access failed"
+        } else {
+            "Invalid Docker daemon identity"
+        }));
+        assert!(!error.contains("private"));
+        assert!(!error.contains("canary"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_changes_during_image_recheck_or_final_collection_discard_evidence() {
+    let script = r#"#!/usr/bin/python3
+import os, pathlib, sys
+args = sys.argv[1:]
+if args[:2] == ['info', '--format']:
+    marker = pathlib.Path(os.environ['AUDIT_TEST_LOG'])
+    print('private-canary-daemon' if marker.exists() else 'fixture-daemon')
+    marker.touch()
+elif args[:2] == ['compose', '-f']:
+    if args[3] == 'config':
+        print(pathlib.Path(os.environ['AUDIT_TEST_COMPOSE']).read_text())
+    elif args[3] == 'ps':
+        print('aaaaaaaaaaaa')
+    else:
+        sys.exit(99)
+elif args[:2] == ['image', 'inspect']:
+    print(pathlib.Path(os.environ['AUDIT_TEST_IMAGES']).read_text())
+    sys.exit(int(os.environ['AUDIT_TEST_INSPECT_EXIT']))
+elif args[:2] == ['container', 'inspect']:
+    print(pathlib.Path(os.environ['AUDIT_TEST_CONTAINERS']).read_text())
+else:
+    sys.exit(99)
+"#;
+    for exit in ["0", "1"] {
+        let (output, _) = fake_docker(script, |command, compose| {
+            command
+                .env("AUDIT_TEST_INSPECT_EXIT", exit)
+                .args(["--live", "-f"])
+                .arg(compose)
+                .arg("--json")
+                .output()
+                .unwrap()
+        });
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains("Docker daemon identity changed"));
+        assert!(!error.contains("private-canary"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn timeout_stops_a_ready_descendant_from_writing_after_return() {
+    for (ending, timeout) in [("wait", 5), ("wait", 1), ("exit 0", 1)] {
+        let script = format!(
+            "#!/bin/sh\n(printf ready > \"$AUDIT_TEST_READY\"; sleep 2; printf survived > \"$AUDIT_TEST_LATE\") &\n{ending}\n"
+        );
+        fake_docker(&script, |command, compose| {
+            let ready = compose.with_file_name("child-ready");
+            let late = compose.with_file_name("child-late");
+            let output = command
+                .env("AUDIT_TEST_READY", &ready)
+                .env("AUDIT_TEST_LATE", &late)
+                .args(["--live", "-f"])
+                .arg(compose)
+                .args(["--timeout", &timeout.to_string()])
+                .output()
+                .unwrap();
+            assert!(
+                ready.is_file(),
+                "the owned child must start before cleanup can be assessed"
+            );
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(2));
+            assert!(output.stdout.is_empty());
+            if timeout == 1 {
+                assert!(error.contains("timed out"), "{error}");
+                // The child is bounded even if process-group cleanup regresses.
+                std::thread::sleep(Duration::from_millis(2200));
+                assert!(!late.exists(), "a timed-out descendant remained alive");
+            } else {
+                assert!(!error.contains("timed out"), "{error}");
+                assert_eq!(fs::read_to_string(late).unwrap(), "survived");
+            }
+            output
+        });
+    }
+}
+
+#[test]
+fn baseline_incomplete_distinct_exit_keeps_per_warning_markers() {
+    let directory = Temp::new();
+    let (compose, images) = baseline_scope_inputs();
+    let original = baseline_cli_result(
+        &mut baseline_cli_audit(&directory, &compose, &images, None, None),
+        1,
+    );
+    let baseline = baseline_cli_file(&directory, &original);
+    let mut partial_images = json!([images[0].clone()]);
+    partial_images[0]["Config"]["Volumes"]["/extra"] = json!({});
+    let report = baseline_cli_result(
+        baseline_cli_audit(&directory, &compose, &partial_images, None, Some(&baseline))
+            .arg("--distinct-exit-codes"),
+        3,
+    );
+    assert_eq!(report["complete"], false);
+    assert_eq!(
+        report["baseline_summary"],
+        json!({"existing_warnings":1,"new_warnings":1,"stale_warnings":0})
+    );
+    let statuses = baseline_warning_statuses(&report);
+    assert!(statuses.contains(&("CSA002", "reviewed")));
+    assert!(statuses.contains(&("CSA001", "new")));
+}
+
+#[test]
+fn baseline_json_partial_mount_distinct_exit_keeps_scoped_markers() {
+    let directory = Temp::new();
+    let (compose, images, containers) = baseline_partial_mount_inputs();
+    let original = baseline_cli_result(
+        &mut baseline_cli_audit(&directory, &compose, &images, Some(&containers), None),
+        1,
+    );
+    let baseline = baseline_cli_file(&directory, &original);
+    for index in [1, 0, 2] {
+        let mut partial = containers.clone();
+        partial[0]["Mounts"][index]
+            .as_object_mut()
+            .unwrap()
+            .remove("RW");
+        let report = baseline_cli_result(
+            baseline_cli_audit(
+                &directory,
+                &compose,
+                &images,
+                Some(&partial),
+                Some(&baseline),
+            )
+            .arg("--distinct-exit-codes"),
+            3,
+        );
+        assert_eq!(report["complete"], false);
+        let warning = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|finding| finding["code"] == "CSA002")
+            .unwrap();
+        assert_eq!(
+            warning["baseline_status"],
+            if index == 1 { "reviewed" } else { "new" }
         );
         baseline_warning_statuses(&report);
     }

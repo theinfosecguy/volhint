@@ -311,6 +311,41 @@ fn missing_expected_metadata_is_uncertainty_instead_of_an_upgrade_change() {
 }
 
 #[test]
+fn changed_image_references_preserve_the_available_inspected_identity() {
+    let current = offline_audit("sha256:known", "known_data");
+    for missing in [Value::Null, json!("")] {
+        let mut older = serde_json::to_value(&current).unwrap();
+        older["services"][0]["image_id"] = missing.clone();
+        let older_report = report(older.clone());
+        for (before, after) in [(&older_report, &current), (&current, &older_report)] {
+            let result = compare(before, after).unwrap();
+            assert_eq!(result.exit_code(), 2);
+            assert!(result.changes.is_empty());
+        }
+        older["services"][0]["image"] = json!("fixture:2");
+        let changed = report(older);
+        for (before, after, known_side, unknown_side) in [
+            (&current, &changed, "before", "after"),
+            (&changed, &current, "after", "before"),
+        ] {
+            let result = compare(before, after).unwrap();
+            assert_eq!(result.exit_code(), 2);
+            assert_eq!(result.changes.len(), 1);
+            assert_eq!(result.changes[0].area, "service");
+            let change = serde_json::to_value(&result.changes[0]).unwrap();
+            assert_eq!(change[known_side]["image_id"], "sha256:known");
+            assert_eq!(change[unknown_side]["image_id"], missing);
+            assert!(
+                result
+                    .uncertainties
+                    .iter()
+                    .any(|reason| reason.contains("image identity"))
+            );
+        }
+    }
+}
+
+#[test]
 fn duplicate_inputs_fail_without_exposing_names_and_escaped_values_round_trip() {
     let before = report(snapshot());
     let mut after = snapshot();
@@ -424,21 +459,24 @@ fn comparison_count_limit_preserves_changes_and_marks_the_result_incomplete() {
 #[test]
 fn legacy_configured_modes_remain_unknown_without_invented_upgrade_changes() {
     let current = report(snapshot());
-    let mut legacy = snapshot();
-    legacy["services"][0]["configured_mounts"][0]
-        .as_object_mut()
-        .unwrap()
-        .remove("read_only");
-    let legacy = report(legacy);
-    for (before, after) in [(&legacy, &current), (&current, &legacy), (&legacy, &legacy)] {
-        let diff = compare(before, after).unwrap();
-        assert_eq!(diff.exit_code(), 2);
-        assert!(diff.changes.is_empty());
-        assert!(
-            diff.uncertainties
-                .iter()
-                .any(|r| r.contains("configured mount read-only"))
-        );
+    for schema in [1, 2] {
+        let mut legacy = snapshot();
+        legacy["schema_version"] = json!(schema);
+        legacy["services"][0]["configured_mounts"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("read_only");
+        let legacy = report(legacy);
+        for (before, after) in [(&legacy, &current), (&current, &legacy), (&legacy, &legacy)] {
+            let diff = compare(before, after).unwrap();
+            assert_eq!(diff.exit_code(), 2);
+            assert!(diff.changes.is_empty());
+            assert!(
+                diff.uncertainties
+                    .iter()
+                    .any(|r| r.contains("configured mount read-only"))
+            );
+        }
     }
 }
 
@@ -459,4 +497,78 @@ fn incomplete_duplicate_observations_do_not_hide_known_configuration_changes() {
     assert_eq!(diff.exit_code(), 2);
     assert_eq!(diff.changes.len(), 1);
     assert_eq!(diff.changes[0].area, "configured_mount");
+}
+
+#[test]
+fn serialization_upgrade_and_metadata_changes_do_not_invent_storage_changes() {
+    let before = snapshot();
+    let mut after = before.clone();
+    after["schema_version"] = json!(3);
+    after["tool_version"] = json!(env!("CARGO_PKG_VERSION"));
+    after["project_name"] = json!("fixture");
+    after["daemon_id"] = json!("fixture-daemon");
+    let mount = after["services"][0]["containers"][0]["mounts"][0]
+        .as_object_mut()
+        .unwrap();
+    let kind = mount.remove("kind").unwrap();
+    mount.insert("type".into(), kind);
+    assert_eq!(
+        compare(&report(before), &report(after.clone()))
+            .unwrap()
+            .exit_code(),
+        0
+    );
+    let before = report(after.clone());
+    after["tool_version"] = json!("99.0.0");
+    assert_eq!(
+        compare(&before, &report(after.clone()))
+            .unwrap()
+            .exit_code(),
+        0
+    );
+    for field in ["daemon_id", "project_name"] {
+        let mut different = after.clone();
+        different[field] = json!("private-canary");
+        let error = compare(&before, &report(different)).err().unwrap();
+        assert!(!error.contains("private-canary"));
+    }
+}
+
+#[test]
+fn preflight_comparisons_report_project_changes_without_requiring_the_same_daemon() {
+    let mut before = snapshot();
+    before["actual_mounts_requested"] = json!(false);
+    before["services"][0]["containers"] = json!([]);
+    before["project_name"] = json!("first-project");
+    before["daemon_id"] = json!("first-daemon");
+    let mut after = before.clone();
+    after["project_name"] = json!("second-project");
+    after["daemon_id"] = json!("second-daemon");
+    let comparison = compare(&report(before.clone()), &report(after.clone())).unwrap();
+    assert_eq!(comparison.exit_code(), 1);
+    assert_eq!(comparison.changes.len(), 1);
+    assert_eq!(comparison.changes[0].area, "project");
+    assert!(comparison.changes[0].service.is_empty());
+    assert_eq!(
+        comparison.changes[0].before.as_ref().unwrap(),
+        "first-project"
+    );
+    assert_eq!(
+        comparison.changes[0].after.as_ref().unwrap(),
+        "second-project"
+    );
+    after["project_name"] = before["project_name"].clone();
+    assert_eq!(
+        compare(&report(before.clone()), &report(after.clone()))
+            .unwrap()
+            .exit_code(),
+        0
+    );
+    after["actual_mounts_requested"] = json!(true);
+    assert_eq!(
+        compare(&report(before), &report(after))
+            .unwrap()
+            .exit_code(),
+        2
+    );
 }

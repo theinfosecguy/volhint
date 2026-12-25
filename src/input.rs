@@ -13,3 +13,42 @@ pub fn read_limited(reader: impl Read) -> io::Result<Vec<u8>> {
     }
     Ok(bytes)
 }
+
+pub fn read_timed(
+    reader: impl Read + Send + 'static,
+    timeout: std::time::Duration,
+) -> io::Result<Vec<u8>> {
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    let thread = std::thread::Builder::new()
+        .name("json-input".into())
+        .spawn(move || {
+            let _ = send.send(read_limited(reader));
+        })?;
+    let deadline = std::time::Instant::now() + timeout;
+    let result = loop {
+        if crate::docker::interrupted() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "input interrupted",
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "input deadline exceeded",
+            ));
+        }
+        match receive.recv_timeout(remaining.min(std::time::Duration::from_millis(20))) {
+            Ok(result) => break result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("input reader stopped"));
+            }
+        }
+    };
+    thread
+        .join()
+        .map_err(|_| io::Error::other("input reader stopped"))?;
+    result
+}

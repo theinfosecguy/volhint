@@ -5,27 +5,76 @@
 ## Live inspection
 
 ```sh
+volhint --live --json
+volhint --live --docker "/opt/docker tools/docker" --json
 volhint --live -f compose.yaml --json
 volhint --live -f compose.yaml -f override.yaml --timeout 60 --json
+volhint --live -p production --profile database --env-file .env.prod --project-directory ./app -f compose.yaml
 ```
 
+Without `-f`, Compose performs its normal default-file discovery and applies
+`COMPOSE_FILE`. Explicit files retain Compose's own precedence rules; Volhint does
+not search for or reinterpret project files. Compose resolves all paths with the
+inherited working directory and `PWD`, including parent-relative paths under a
+symlinked directory. If configuration fails, Volhint names the explicit `-f`
+arguments safely and suggests checking paths, syntax and project options; it
+does not inspect the files itself or print Compose stderr.
+
 `-f` paths are passed unchanged to `docker compose` and can be repeated in the
-same order. Omit `--json` for a readable inventory. `--help` or `-h` prints usage
-and the installed version.
+same order. `-p`/`--project-name`, `--profile`, `--env-file`, and
+`--project-directory` are also passed unchanged to every Compose command,
+including build-only image resolution. Repeat `--profile` and `--env-file` in
+Compose order; project name and directory accept one value each. All commands
+inherit the same working directory and `PWD`. These options require `--live`.
+Omit `--json` for a readable inventory that names the resolved Compose project.
+If no deployed container matches a service, check the selected project, profiles
+and Docker context. `--help` or `-h` prints usage
+and the installed version. `--version` prints only the installed version.
+Invoking `volhint` without arguments prints usage and exits 0. Long options that
+accept values also accept `--option=value`, including paths with spaces and `=`.
+An empty value is rejected. `-f` and `-p` use separate values; use `./--json` for a
+separate filename that is also an option name, or `--compose=--json` for an
+explicit long-option value.
 Live inspection requires local images, Docker daemon access, and the Compose
-plugin. Volhint uses Docker's normal connection environment and invokes only
+plugin. `--docker PATH` selects one executable for every Docker command; it also
+accepts `--docker=PATH`. The value is passed directly to the process API, so spaces
+remain part of the path and shell expressions or extra arguments are never
+interpreted. The default executable is `docker` on `PATH`. The override requires
+`--live` and does not establish Podman, nerdctl, or other engine compatibility;
+those engines' Compose and inspect behavior have not been verified.
+Volhint uses Docker's normal connection environment and invokes only
 these read operations:
 
 ```text
-docker compose -f FILE [...] config --format json
-docker image inspect -- IMAGE [...]
-docker compose -f FILE [...] ps --all --quiet
+docker compose [COMPOSE OPTIONS] config --format json
+docker context inspect --format '{{.Name}}' -- CONTEXT
+docker info --format '{{.ID}}'
+docker compose [COMPOSE OPTIONS] config --images -- SERVICE
+docker image inspect -- IMAGE
+docker compose [COMPOSE OPTIONS] ps --all --quiet
 docker container inspect -- ID [...]
 ```
+
+Context metadata is checked only if Compose configuration fails with a nonempty
+`DOCKER_CONTEXT`. An invalid selected context receives context guidance before
+Compose file advice. This check does not establish daemon reachability.
 
 It never pulls, builds, creates, starts, stops, removes, or modifies containers
 or volumes. Compose normalization can read environment variables and files
 referenced by the configuration, just as `docker compose config` does.
+For build-only services, Compose resolves the image reference through
+`config --images -- SERVICE`, including project-name and compatibility settings.
+Only that already-local image is inspected; Volhint never builds or pulls it.
+The resulting report records the resolved reference and inspected image ID.
+This does not establish that the local image matches the current build context.
+
+Each distinct local image is inspected separately. Unavailable image metadata
+produces a service-level `CSA004` naming the image; other services are still
+audited, and the report exits 2. Failed inspection output is discarded and daemon
+identity is checked again and must match. Collection ends with another matching
+identity check, so switching Docker daemons discards the collected evidence. Malformed output, collection failures, and timeouts
+abort collection. Image-reference and inspection outputs share a 64 MiB total budget, and all
+commands share the live deadline.
 
 ## Offline inspection
 
@@ -45,15 +94,20 @@ volhint --compose resolved.json --images images.json \
 the Compose input must use resolved long mount syntax. Container association
 requires the Compose `name` and matching `com.docker.compose.service` and
 `com.docker.compose.project` labels. Without a project name, supplied containers
-remain unassociated and the report is incomplete. Image references match inspect IDs, tags,
+remain unassociated and the report is incomplete. Association findings name each
+unmatched container and ID, escaping control characters and limiting each
+identity to its first 256 characters. Image references match inspect IDs, tags,
 or repository digests, including common Docker Hub spelling differences.
 SHA-256 IDs also accept bare full hashes and lowercase hexadecimal abbreviations
 of at least four characters, matching modern Docker/containerd. Shorter legacy
 store abbreviations are unsupported. Tags take precedence over abbreviated IDs;
 prefixes shared by distinct IDs in the supplied inspections remain incomplete.
+Offline build-only captures need an explicit `image` reference in the supplied
+Compose JSON to associate the supplied image inspection. Offline inspection does
+not infer default image names from project and service names.
 
 With `--compose` and `--images` only, the report compares configuration and image
-declarations without checking deployed mounts. File options require a path;
+declarations without checking deployed mounts. File options accept a path or `-` for standard input;
 use an explicit relative path such as `./--json` for a filename that is also an
 option name.
 
@@ -80,17 +134,37 @@ Text reports show configured mount paths and `ro`/`rw` modes, with
 `<anonymous>`, `<memory>`, or `<missing>` for absent sources. Terminal control
 characters in text reports and comparisons are escaped.
 
-The JSON schema has `schema_version: 2`, optional `project_name`, `complete`,
+The JSON schema has `schema_version: 3`, `tool_version`, `project_name`, `daemon_id`, `complete`,
 `actual_mounts_requested`, `services`, and `findings`. `complete` describes this
 check's evidence, not overall persistence safety. No deployed containers is a
 valid preflight state, and appears as an empty `containers` list. Without
 `--containers`, only the image/configuration comparison runs.
+Containers with a case-insensitive `com.docker.compose.oneoff=true` label are
+excluded from normal service replicas after their project and service labels
+are checked. Missing, false or unrecognized one-off labels retain normal auditing.
 
-Schema 2 carries inspected `services[].image_id`, configured `resolved_source`
-for named engine volumes, deployed `containers[].image`, and configured/observed
-`mounts[].read_only`. Schema 1 reports still load. Missing image identities or
-mount modes remain unknown evidence: comparisons exit 2 and baselines cannot
-approve them. Omitted modes in Compose input retain Compose's read-write default.
+`tool_version` records the installed package version; `project_name` records the
+normalized Compose name and can be null when unknown offline. Live reports record
+the Docker daemon ID; offline reports have a null `daemon_id`. Observed mounts use
+`type`, matching configured mounts. Legacy schema 1 and 2 reports still load
+without provenance metadata and accept observed `kind`; supplying both names is
+rejected. Schema 3 validates provenance metadata. Known different daemon or
+project identities cannot be compared when both reports requested deployed
+evidence. Preflight-only reports can compare configuration across daemons; a
+known project name change is reported as a `project` change with an empty service
+field.
+
+New baselines retain known project and daemon context. A known project change
+requires reviewing warnings again. A known daemon change also requires review
+when both collections requested deployed evidence. Preflight and deployed reports
+can share reviewed logical warnings when their storage intent matches. Legacy
+baselines without provenance fields retain their earlier matching behavior.
+
+Schema 2 added inspected `services[].image_id`, configured `resolved_source` for
+named engine volumes, deployed `containers[].image`, and configured/observed
+`mounts[].read_only`. Missing image identities or mount modes remain unknown
+evidence: comparisons exit 2 and baselines cannot approve them. Omitted modes in
+Compose input retain Compose's read-write default.
 
 `volhint diff BEFORE.json AFTER.json [--json]` compares saved reports. Exit 1
 means changes and exit 2 means invalid or incomparable evidence.
@@ -108,9 +182,9 @@ retaining all findings. Incomplete evidence still exits 2. See the
 - Linux container paths only. Path comparison uses components (`/data` is not
   `/database`); repeated separators and trailing slashes are normalized. `.` and
   `..` components are reported as unknown rather than guessed across symlinks.
-- Only bind, volume, and tmpfs mounts are assessed. Volume subpaths, `volumes_from`, missing
-  image configurations, and build-only services without a referenced local
-  image produce incomplete reports.
+- Only bind, volume, and tmpfs mounts are assessed. Volume subpaths, `volumes_from`,
+  missing image configurations, and services without an available referenced
+  local image produce incomplete reports.
 - Missing `RW` evidence makes the report incomplete rather than assuming that
   access modes match. For tmpfs, mode evidence can also come from Docker's
   `HostConfig.Tmpfs` options or long mount `ReadOnly` field; conflicting evidence
@@ -137,9 +211,9 @@ retaining all findings. Incomplete evidence still exits 2. See the
   Cleanup cannot cover a process deliberately escaping that group, or SIGKILL
   sent to the inspector itself.
 - Each offline JSON input and each Docker command's stdout is limited to 64 MiB.
-  Offline inputs must be regular files. Docker receives closed stdin, and its
-  stderr is discarded without buffering. These bounds do not limit the Docker
-  daemon's own resource consumption.
+  Offline inputs may be regular files, stdin (`-`), or named pipes. Docker
+  receives closed stdin, and its stderr is discarded without buffering. These
+  bounds do not limit the Docker daemon's own resource consumption.
 - The report does not serialize environment variables or their values. Raw
   Docker stderr is omitted because interpolation errors may include expanded
   values. Reports still expose service names, image names, paths, and volume
@@ -147,18 +221,61 @@ retaining all findings. Incomplete evidence still exits 2. See the
 
 ## Troubleshooting
 
-- **Docker could not run:** check that `docker` is on `PATH` and that your Docker
-  connection has daemon access. Use the same environment as a working direct
+- **Compose configuration failed:** check the selected project/profile,
+  default-file discovery, `COMPOSE_FILE`, and explicit `-f` paths using the same
+  working directory and environment. A project with no deployed containers is
+  preflight evidence only; it does not establish that the intended deployment
+  was selected.
+- **Docker could not run:** check the `--docker` executable or that `docker` is
+  on `PATH`, and that your Docker connection has daemon access. Use the same environment as a working direct
   Docker command.
-- **Local image inspection failed:** check `docker image inspect IMAGE` for each
-  referenced image. Images must already exist locally; build-only services
-  without an image reference cannot be assessed.
+- **Docker context validation failed:** check `DOCKER_CONTEXT` and local Docker
+  configuration. The selected context metadata could not be loaded. Its name and
+  Docker stderr are omitted; an invalid context takes precedence if Compose files
+  also failed to load.
+- **Docker daemon access failed:** the read-only daemon-identity check could not
+  reach the daemon. Check the Docker context, connection environment, and socket
+  permissions before checking whether images exist locally.
+- **Image metadata unavailable (`CSA004`):** check `docker image inspect IMAGE`
+  for the named image. Images must already exist locally. A successful daemon
+  check does not prove that each image can be inspected with your permissions.
 - **Exit 2 with a JSON report:** read the `unknown` findings and `complete` field.
   Missing evidence takes precedence over warnings. Exit 2 without a report
-  means collection or input validation failed; read stderr for the stage.
+  means input, collection, or output failed; read stderr for the stage. An
+  oversized rendered report is refused before any report is written.
 - **Docker error details are omitted:** raw stderr can contain expanded secret
   values. Run the corresponding read-only Docker command locally to investigate,
   and redact its output before sharing it.
 
 For checks, stress workloads, and the isolated state-changing Docker lifecycle
 test, see [CONTRIBUTING.md](../CONTRIBUTING.md).
+
+
+## Pipe resolved input without saving captures
+
+```sh
+docker compose config --format json | volhint --compose - --images images.json
+volhint --compose <(docker compose config --format json) \
+  --images <(docker image inspect your-image:tag) --json
+```
+
+The second form uses Bash process substitution on Unix. Each stream retains the
+64 MiB input cap and defaults to a 30-second read deadline (`--timeout SECONDS`).
+Use `-` for only one input per invocation. A producer that stays open after
+writing JSON must close its output before the deadline. A named pipe waits for
+initial data within that same deadline; no writer or an entirely empty stream
+produces a timeout diagnostic.
+Docker JSON and reports can contain local names and paths; pipe only trusted producers.
+
+### Distinguishing incomplete reports
+
+Audit and `diff` accept `--distinct-exit-codes`. With this opt-in flag, a valid
+emitted report with `complete: false` exits **3**. Invalid input, collection,
+validation and output failures still exit **2**; interruption still exits **130**.
+Clean reports exit 0 and warnings or comparison changes exit 1. Applying an
+existing baseline preserves reviewed warnings whose relevant evidence still
+matches, even when other evidence is incomplete. Existing scripts keep the
+default 0/1/2 contract unless they select this flag. Creating a baseline still
+requires complete evidence. Applying one to incomplete evidence retains the
+report and exits 2, or 3 with this flag; changed or uncertain warnings remain new.
+Malformed baseline files still cause a validation error (2) without a report.

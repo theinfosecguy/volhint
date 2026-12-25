@@ -49,7 +49,8 @@ volhint --live -f compose.yaml
 
 Ensure Cargo's bin directory is on `PATH`. Live inspection needs Docker with
 the Compose plugin and images already present locally. Add `--json` for machine
-output, or repeat `-f` to include overrides. Volhint never pulls images or starts
+output, or repeat `-f` to include overrides. Omit `-f` to use Compose discovery
+and `COMPOSE_FILE`; pass the same project/profile options used for deployment. Volhint never pulls images or starts
 containers.
 
 ## Review storage changes
@@ -85,6 +86,9 @@ the clean control; explicit tmpfs is reported as intentionally transient.
 | `0` | No warning found within the supported checks. |
 | `1` | At least one warning. |
 | `2` | Invalid input, command failure, or incomplete evidence. |
+
+Use `--distinct-exit-codes` with audit or `diff` to give emitted incomplete reports
+exit **3**, keeping errors at **2**. Findings remain visible.
 | `130` | Live inspection interrupted. |
 
 Checks cover Linux bind, volume, and tmpfs mounts. They cannot prove where an
