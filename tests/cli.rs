@@ -3975,6 +3975,12 @@ fn explain_accepts_public_and_legacy_codes_without_docker_or_inputs() {
         vec!["--explain", "VH001", "--live"],
         vec!["--explain", "VH001", "--sarif"],
         vec!["--explain", "VH001", "--distinct-exit-codes"],
+        vec![
+            "--explain",
+            "VH001",
+            "--daemon-info",
+            "private-metadata.json",
+        ],
     ] {
         let output = command().args(args).env("PATH", &dir.0).output().unwrap();
         assert_eq!(output.status.code(), Some(2));

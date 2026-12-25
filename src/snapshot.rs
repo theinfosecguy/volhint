@@ -51,9 +51,7 @@ impl Report {
             .findings
             .iter()
             .filter(|finding| {
-                finding.code == "VH007"
-                    && finding.level == "unknown"
-                    && finding.container.is_none()
+                finding.code == "VH007" && finding.level == "unknown" && finding.container.is_none()
             })
             .filter_map(|finding| Some((finding.service.as_deref()?, finding.target.as_deref()?)))
             .collect();
