@@ -548,9 +548,34 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
             if mounts_by_target.contains_key(path.as_str()) {
                 continue;
             }
-            let parent = path.rmatch_indices('/').find_map(|(index, _)| {
-                mounts_by_target.get(if index == 0 { "/" } else { &path[..index] })
-            });
+            let mut upper = path.as_str();
+            let parent = loop {
+                let Some((target, mount)) = mounts_by_target.range(..=upper).next_back() else {
+                    break None;
+                };
+                if *target == "/"
+                    || path
+                        .strip_prefix(*target)
+                        .is_some_and(|rest| rest.starts_with('/'))
+                {
+                    break Some(mount);
+                }
+                // Skip sibling subtrees instead of looking up every path component.
+                let common = path
+                    .bytes()
+                    .zip(target.bytes())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let boundary = path.as_bytes()[..=common]
+                    .iter()
+                    .rposition(|&b| b == b'/')
+                    .unwrap();
+                upper = if boundary == 0 {
+                    "/"
+                } else {
+                    &path[..boundary]
+                };
+            };
             if let Some(parent) = parent {
                 report.finding("CSA002", "warning", Some(name), Some(path), format!("The image declares a volume here, inside the {} mount at {}. Docker creates a separate anonymous child volume, hiding this part of the parent mount; writes here do not reach the parent source.", parent.kind, parent.target));
             } else {
