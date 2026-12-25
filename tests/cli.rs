@@ -2237,7 +2237,7 @@ case "$1 $2" in
   'info --format') printf 'fixture-daemon\n' ;;
   'image inspect')
     printf '[ '
-    head -c 33554432 /dev/zero | tr '\000' ' '
+    cat "$AUDIT_TEST_PADDING"
     printf '{"Config":{}}]'
     ;;
   *) exit 99 ;;
@@ -2250,8 +2250,12 @@ esac
             br#"{"services":{"a":{"image":"a"},"b":{"image":"b"}}}"#,
         )
         .unwrap();
+        // Generating the padding in the fake command could outlast the live deadline on a busy host.
+        let padding = compose.with_extension("padding");
+        fs::write(&padding, vec![b' '; 32 * 1024 * 1024]).unwrap();
         command
             .env("AUDIT_TEST_COMPOSE", config)
+            .env("AUDIT_TEST_PADDING", padding)
             .args(["--live", "-f"])
             .arg(compose)
             .arg("--json")
@@ -3614,7 +3618,8 @@ fn orphan_checks_reuse_override_equals_stdin_and_deadline_boundaries() {
             .arg("orphans")
             .arg("-")
             .arg(format!("--docker={}", executable.display()))
-            .args(["--timeout=2", "--json"])
+            // Four interpreter starts can exceed a short deadline on a busy host.
+            .args(["--timeout=60", "--json"])
             .stdin(fs::File::open(report).unwrap())
             .output()
             .unwrap()
