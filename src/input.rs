@@ -24,12 +24,29 @@ pub fn read_timed(
         .spawn(move || {
             let _ = send.send(read_limited(reader));
         })?;
-    let result = receive.recv_timeout(timeout).map_err(|error| match error {
-        std::sync::mpsc::RecvTimeoutError::Timeout => {
-            io::Error::new(io::ErrorKind::TimedOut, "input deadline exceeded")
+    let deadline = std::time::Instant::now() + timeout;
+    let result = loop {
+        if crate::docker::interrupted() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "input interrupted",
+            ));
         }
-        std::sync::mpsc::RecvTimeoutError::Disconnected => io::Error::other("input reader stopped"),
-    })?;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "input deadline exceeded",
+            ));
+        }
+        match receive.recv_timeout(remaining.min(std::time::Duration::from_millis(20))) {
+            Ok(result) => break result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("input reader stopped"));
+            }
+        }
+    };
     thread
         .join()
         .map_err(|_| io::Error::other("input reader stopped"))?;

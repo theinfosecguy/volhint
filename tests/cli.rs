@@ -2451,3 +2451,44 @@ fn baseline_json_partial_mount_evidence_keeps_disjoint_reviews_and_incomplete_ex
         baseline_warning_statuses(&report);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_live_streamed_baseline_responds_to_sigterm_before_its_read_deadline() {
+    let script = r#"#!/bin/sh
+case "$1 $2" in
+  'compose -f') case "$4" in
+    config) cat "$AUDIT_TEST_COMPOSE" ;;
+    ps) printf 'aaaaaaaaaaaa\n' ;;
+    *) exit 99 ;;
+    esac ;;
+  'version --format'|'info --format') printf 'daemon-test\n' ;;
+  'image inspect') cat "$AUDIT_TEST_IMAGES" ;;
+  'container inspect') cat "$AUDIT_TEST_CONTAINERS"; touch "$AUDIT_TEST_READY" ;;
+  *) exit 99 ;;
+esac
+"#;
+    let (output, _) = fake_docker(script, |command, compose| {
+        let ready = compose.with_file_name("stream-ready");
+        command
+            .args(["--live", "-f"])
+            .arg(compose)
+            .args(["--baseline", "-", "--timeout", "60"])
+            .env("AUDIT_TEST_READY", &ready)
+            .stdin(Stdio::piped());
+        let mut process = TestProcess::spawn(command, None);
+        wait_until(|| ready.exists());
+        std::thread::sleep(Duration::from_millis(100));
+        let child = process.child.as_mut().unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        let started = Instant::now();
+        // This unreaped child still owns its PID until the guard waits for it.
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+        let output = process.output();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        output
+    });
+    assert_eq!(output.status.code(), Some(130));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Interrupted"));
+}

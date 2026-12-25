@@ -294,6 +294,7 @@ fn stream(
 ) -> Result<Vec<u8>, String> {
     input::read_timed(reader, timeout).map_err(|error| match error.kind() {
         io::ErrorKind::TimedOut => format!("Timed out reading {label} JSON input."),
+        io::ErrorKind::Interrupted => format!("Interrupted reading {label} JSON input."),
         io::ErrorKind::InvalidData => format!("The {label} JSON input exceeds the 64 MiB limit."),
         _ => format!("Could not read {label} JSON input."),
     })
