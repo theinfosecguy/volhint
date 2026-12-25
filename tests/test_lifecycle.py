@@ -1,5 +1,7 @@
 """Daemon-free regressions for the manual lifecycle test runner."""
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -276,6 +278,9 @@ def fake_docker(mode, args):
     if args[:2] == ['volume', 'rm']:
         return 1
     if args[:2] in (['volume', 'inspect'], ['image', 'inspect']):
+        if args[2] == 'missing-base':
+            print('Error response from daemon: No such image: missing-base', file=sys.stderr)
+            return 1
         if args[2] == 'fixture-base':
             print(json.dumps([{'Id': 'sha256:base'}]))
             return 0
@@ -450,6 +455,24 @@ class LifecycleTests(unittest.TestCase):
                     self.assertTrue(cleanup['errors'])
                 if mode == 'volume-present':
                     self.assertFalse(cleanup['captured_volumes_removed']['fixture-volume'])
+
+    def test_unavailable_base_image_fails_clearly_without_cleanup_debt(self):
+        fake = [sys.executable, str(Path(__file__).resolve()), '--fake-docker', 'confirmed-absent']
+        for image, reason in [('missing-base', 'not available locally'),
+                              ('denied-base', 'check Docker daemon access')]:
+            with self.subTest(image=image):
+                experiment = runner.Experiment(Path(sys.executable), self.directory, image)
+                output = io.StringIO()
+                with patch.object(runner, 'DOCKER', fake), contextlib.redirect_stdout(output):
+                    status = experiment.run()
+                summary = json.loads(output.getvalue())
+                self.assertEqual((status, summary['status'], summary['stages_completed']),
+                                 (1, 'failed', 0))
+                self.assertIn(image, summary['error'])
+                self.assertIn(reason, summary['error'])
+                self.assertTrue(summary['cleanup_complete'])
+                cleanup = json.loads((experiment.art / 'cleanup.json').read_text())
+                self.assertEqual((cleanup['errors'], cleanup['base_image_retained']), ([], None))
 
     def test_interrupt_during_cleanup_writes_failed_result(self):
         process = subprocess.Popen(
