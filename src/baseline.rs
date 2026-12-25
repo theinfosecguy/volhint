@@ -290,7 +290,7 @@ impl ServiceContext {
         if !text(&self.image) || self.image_id.as_deref().is_some_and(|id| !text(id)) {
             return Err("Invalid baseline image reference or identity.");
         }
-        if !self.observed_containers.is_empty() && self.image_id.is_none() {
+        if self.image_id.is_none() {
             return Err("Expected image identity is missing.");
         }
         unique_paths(self.image_volumes.iter().map(String::as_str))?;

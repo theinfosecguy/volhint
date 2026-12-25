@@ -11,6 +11,17 @@ fn report() -> Report {
     audit(&compose, &images, Some(&containers))
 }
 
+#[test]
+fn offline_baselines_also_require_the_resolved_image_identity() {
+    let mut report = report();
+    report.actual_mounts_requested = false;
+    report.services[0].containers.clear();
+    let baseline = Baseline::from_report(&report).unwrap();
+    report.services[0].image_id = None;
+    assert!(Baseline::from_report(&report).is_err());
+    assert!(baseline.apply(&report).is_err());
+}
+
 fn baseline_value(report: &Report) -> Value {
     serde_json::to_value(Baseline::from_report(report).unwrap()).unwrap()
 }
