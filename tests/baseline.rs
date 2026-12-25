@@ -732,6 +732,7 @@ fn unrelated_service_and_mount_changes_preserve_established_review() {
         service: Some("db".into()),
         target: Some("/new/layout".into()),
         message: "New image volume.".into(),
+        container: None,
         baseline_status: None,
     });
     let summary = baseline.apply(&changed).unwrap();
@@ -938,6 +939,7 @@ fn unknown_target_evidence_blocks_only_affected_warning_reviews() {
             service: service.map(str::to_owned),
             target: target.map(str::to_owned),
             message: "Ambiguous evidence.".into(),
+            container: None,
             baseline_status: None,
         });
         let summary = baseline.apply(&changed).unwrap();
@@ -968,6 +970,7 @@ fn unknown_target_evidence_blocks_only_affected_warning_reviews() {
             service: Some("db".into()),
             target: Some(target.into()),
             message: "Unconfigured bind.".into(),
+            container: None,
             baseline_status: None,
         });
         let summary = baseline.apply(&changed).unwrap();
