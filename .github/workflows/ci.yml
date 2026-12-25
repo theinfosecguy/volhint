@@ -7,26 +7,90 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
-      - run: cargo fmt --check
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - if: runner.os == 'Linux'
+        run: cargo fmt --check
       - run: cargo test --locked
-      - run: python3 -B -m unittest discover -s tests -p 'test_*.py'
-      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: python -B -m unittest discover -s tests -p 'test_*.py'
+      - name: Validate JSON and SARIF output schemas
+        if: runner.os == 'Linux'
+        env:
+          VOLHINT_BINARY: ${{ github.workspace }}/target/debug/volhint
+          SARIF_SCHEMA_PATH: ${{ runner.temp }}/sarif-schema-2.1.0.json
+        run: |
+          python -m pip install 'jsonschema==4.26.0'
+          python -c 'from jsonschema import Draft202012Validator, Draft7Validator'
+          curl --fail --silent --show-error --location --max-time 30 \
+            'https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/schemas/sarif-schema-2.1.0.json' \
+            --output "$SARIF_SCHEMA_PATH"
+          printf '%s  %s\n' 'ad6db49878699b091f3eeb765b6e29e92a34bad4da88664d000c923b549c3a25' "$SARIF_SCHEMA_PATH" | sha256sum --check
+          python -B -m unittest discover -s tests -p 'test_schema.py'
+      - if: runner.os == 'Linux'
+        run: cargo clippy --locked --all-targets -- -D warnings
 
   msrv:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.88.0
       - run: cargo test --locked
+
+  live-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - run: docker version
+      - run: docker compose version
+      - name: Prepare the lifecycle fixture base image
+        run: docker pull python:3.12-slim
+      - run: cargo build --release --locked
+      - run: python -B scripts/test_live.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: docker-live-linux
+          path: artifacts/integration/
+          if-no-files-found: ignore
+
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - run: cargo install cargo-audit --locked --version 0.23.0
+      - run: cargo audit --file Cargo.lock
