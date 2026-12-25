@@ -967,6 +967,40 @@ fn foreign_or_unlabelled_container_is_not_misassociated() {
     let report = inspect(compose(json!([])), Some(actual));
     assert_eq!(report.exit_code(), 2);
     assert!(report.services[0].containers.is_empty());
+    let finding = report
+        .findings
+        .iter()
+        .find(|finding| finding.code == "CSA006")
+        .unwrap();
+    assert!(finding.message.contains("/fixture-db-1"));
+    assert!(finding.message.contains("aaaaaaaaaaaa"));
+}
+
+#[test]
+fn unassociated_container_diagnostics_escape_and_bound_identities() {
+    let mut actual = container(json!([]), json!({}));
+    actual[0]["Config"]["Labels"]["com.docker.compose.project"] = json!("other");
+    actual[0]["Name"] = json!(format!(
+        "/foreign\n{}private-name-tail",
+        "資料".repeat(4000)
+    ));
+    actual[0]["Id"] = json!(format!("foreign\u{1b}{}private-id-tail", "y".repeat(4000)));
+    let report = inspect(compose(json!([])), Some(actual));
+    assert_eq!(report.exit_code(), 2);
+    let message = &report
+        .findings
+        .iter()
+        .find(|finding| finding.code == "CSA006")
+        .unwrap()
+        .message;
+    assert!(message.contains(r"/foreign\n"));
+    assert!(message.contains(r"foreign\u{1b}"));
+    assert!(message.contains("..."));
+    assert!(!message.contains('\n'));
+    assert!(!message.contains('\u{1b}'));
+    assert!(!message.contains("private-name-tail"));
+    assert!(!message.contains("private-id-tail"));
+    assert!(message.len() < 4000);
 }
 
 #[test]

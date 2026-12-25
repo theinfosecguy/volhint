@@ -265,16 +265,9 @@ fn read<T: DeserializeOwned>(path: &PathBuf, label: &str, timeout: Duration) -> 
         .map_err(|_| format!("Could not inspect {label} JSON file."))?;
     #[cfg(unix)]
     {
-        use std::os::fd::AsRawFd;
         use std::os::unix::fs::FileTypeExt;
         if metadata.file_type().is_fifo() {
-            let fd = file.as_raw_fd();
-            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0
-            {
-                return Err(format!("Could not open {label} JSON stream."));
-            }
-            return parse(&stream(file, label, timeout)?, label);
+            return parse(&stream(PipeReader(file), label, timeout)?, label);
         }
     }
     if !metadata.is_file() {
@@ -293,6 +286,31 @@ fn read<T: DeserializeOwned>(path: &PathBuf, label: &str, timeout: Duration) -> 
         }
     })?;
     parse(&bytes, label)
+}
+
+#[cfg(unix)]
+struct PipeReader(File);
+
+#[cfg(unix)]
+impl io::Read for PipeReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        let mut poll = libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            match unsafe { libc::poll(&mut poll, 1, 20) } {
+                -1 => return Err(io::Error::last_os_error()),
+                0 => continue,
+                _ => match io::Read::read(&mut self.0, buffer) {
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                    result => return result,
+                },
+            }
+        }
+    }
 }
 
 fn stream(
@@ -316,6 +334,9 @@ fn daemon_id(docker: &docker::Docker) -> Result<String, String> {
     let id = std::str::from_utf8(&bytes)
         .map_err(|_| "Invalid Docker daemon identity output.")?
         .trim();
+    if id.is_empty() {
+        return Err("Docker daemon access failed: no daemon identity returned; check the Docker context, connection environment and socket access.".to_owned());
+    }
     if !volhint::snapshot::valid_daemon_id(id) {
         return Err("Invalid Docker daemon identity output.".to_owned());
     }
@@ -342,23 +363,21 @@ fn live(args: &Args) -> Result<Report, String> {
     compose_args.extend(args.compose_options.iter().cloned());
     let mut config_args = compose_args.clone();
     config_args.extend(["config", "--format", "json"].map(OsString::from));
-    let mut compose: Compose = parse(
-        &docker.checked(
-            &config_args,
-            "Compose configuration (check file discovery, COMPOSE_FILE and project options)",
-        )
-        .map_err(|error| {
-            if args.files.is_empty() {
-                error
-            } else {
-                format!(
-                    "Could not load Compose files {:?}; check -f paths, syntax and project options. {error}",
-                    args.files
-                )
-            }
-        })?,
-        "Compose",
-    )?;
+    let (status, bytes) = docker.output(&config_args, "Compose configuration")?;
+    if !status.success() {
+        let selection = if args.files.is_empty() {
+            "Check file discovery, COMPOSE_FILE and project options.".to_owned()
+        } else {
+            format!(
+                "Could not load Compose files {:?}; check -f paths, syntax and project options.",
+                args.files
+            )
+        };
+        return Err(format!(
+            "Docker failed during Compose configuration ({status}). {selection} Its stderr was omitted because it may contain expanded configuration values."
+        ));
+    }
+    let mut compose: Compose = parse(&bytes, "Compose")?;
     let daemon_id = daemon_id(&docker)?;
     let mut image_bytes_remaining = input::MAX_BYTES;
     for (name, service) in &mut compose.services {
@@ -444,6 +463,9 @@ fn live(args: &Args) -> Result<Report, String> {
 
 fn display(report: &Report, baseline: Option<&BaselineSummary>) -> String {
     let mut out = String::from("Volhint storage audit\n");
+    if let Some(project) = &report.project_name {
+        out.push_str(&format!("Compose project: {}\n", project.escape_debug()));
+    }
     for service in &report.services {
         out.push_str(&format!("\n{}\n", service.service.escape_debug()));
         for mount in &service.configured_mounts {
@@ -467,7 +489,7 @@ fn display(report: &Report, baseline: Option<&BaselineSummary>) -> String {
             }
         }
         if report.actual_mounts_requested && service.containers.is_empty() {
-            out.push_str("  no deployed container supplied; actual mounts were not compared\n");
+            out.push_str("  no deployed container matched this service; actual mounts were not compared. For live inspection, check the selected project, profiles and Docker context.\n");
         }
     }
     for (index, finding) in report.findings.iter().enumerate() {

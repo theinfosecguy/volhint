@@ -495,3 +495,42 @@ fn serialization_upgrade_and_metadata_changes_do_not_invent_storage_changes() {
         assert!(!error.contains("private-canary"));
     }
 }
+
+#[test]
+fn preflight_comparisons_report_project_changes_without_requiring_the_same_daemon() {
+    let mut before = snapshot();
+    before["actual_mounts_requested"] = json!(false);
+    before["services"][0]["containers"] = json!([]);
+    before["project_name"] = json!("first-project");
+    before["daemon_id"] = json!("first-daemon");
+    let mut after = before.clone();
+    after["project_name"] = json!("second-project");
+    after["daemon_id"] = json!("second-daemon");
+    let comparison = compare(&report(before.clone()), &report(after.clone())).unwrap();
+    assert_eq!(comparison.exit_code(), 1);
+    assert_eq!(comparison.changes.len(), 1);
+    assert_eq!(comparison.changes[0].area, "project");
+    assert!(comparison.changes[0].service.is_empty());
+    assert_eq!(
+        comparison.changes[0].before.as_ref().unwrap(),
+        "first-project"
+    );
+    assert_eq!(
+        comparison.changes[0].after.as_ref().unwrap(),
+        "second-project"
+    );
+    after["project_name"] = before["project_name"].clone();
+    assert_eq!(
+        compare(&report(before.clone()), &report(after.clone()))
+            .unwrap()
+            .exit_code(),
+        0
+    );
+    after["actual_mounts_requested"] = json!(true);
+    assert_eq!(
+        compare(&report(before), &report(after))
+            .unwrap()
+            .exit_code(),
+        2
+    );
+}

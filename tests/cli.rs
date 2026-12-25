@@ -75,7 +75,28 @@ fn offline_cli_json_and_human_reports_warn_without_environment_secrets() {
     assert_eq!(output.status.code(), Some(1));
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("anonymous_volume"));
+    assert!(text.contains("Compose project: fixture"));
     assert!(!text.contains("never-print-this"));
+}
+
+#[test]
+fn human_report_names_the_selected_project_and_explains_unmatched_services() {
+    let dir = Temp::new();
+    let containers = dir.0.join("containers.json");
+    fs::write(&containers, "[]").unwrap();
+    let output = command()
+        .arg("--compose")
+        .arg(fixture("shadowed-compose.json"))
+        .arg("--images")
+        .arg(fixture("images.json"))
+        .arg("--containers")
+        .arg(containers)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Compose project: fixture"));
+    assert!(text.contains("no deployed container matched this service"));
+    assert!(text.contains("selected project, profiles and Docker context"));
 }
 
 #[test]
@@ -83,7 +104,7 @@ fn configured_mount_text_shows_paths_modes_and_absent_sources_safely() {
     let dir = Temp::new();
     let path = dir.0.join("compose.json");
     let control = "\u{202e}\u{2066}\u{2069}\x1b[31m\r\n\t\u{85}";
-    let compose = json!({"services":{"db":{
+    let compose = json!({"name":format!("selected{control}"),"services":{"db":{
         "image":"audit-fixture:1",
         "environment":{"PASSWORD":"never-print-this"},
         "volumes":[
@@ -109,6 +130,10 @@ fn configured_mount_text_shows_paths_modes_and_absent_sources_safely() {
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stderr.is_empty());
     let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains(&format!(
+        "Compose project: selected{}",
+        control.escape_debug()
+    )));
     for expected in [
         "configured bind: /h/data -> /data (rw)",
         "configured bind: /h/資料-é -> /資料-é (ro)",
@@ -631,8 +656,10 @@ else:
         for case in ["selected", "foreign-project", "empty-profile"] {
             let mut expected = Vec::new();
             let mut cwd = PathBuf::new();
+            let mut canonical_cwd = PathBuf::new();
             let (output, log) = fake_docker(script, |command, compose| {
                 cwd = compose.parent().unwrap().to_owned();
+                canonical_cwd = cwd.canonicalize().unwrap();
                 let config = cwd.join("resolved.json");
                 fs::write(&config, serde_json::to_vec(&json!({
                     "name":"custom-project",
@@ -709,7 +736,7 @@ else:
                 .map(|line| serde_json::from_str(line).unwrap())
                 .collect();
             for call in &calls {
-                assert_eq!(call["cwd"], cwd.to_str().unwrap());
+                assert_eq!(call["cwd"], canonical_cwd.to_str().unwrap());
                 assert_eq!(call["pwd"], cwd.to_str().unwrap());
             }
             let compose_calls: Vec<_> = calls
@@ -985,6 +1012,9 @@ fn missing_docker_override_is_redacted_and_never_interpreted_as_shell_text() {
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.contains("check --docker or PATH"));
     assert!(!error.contains("missing executable"));
+    assert!(!error.contains("Could not load Compose files"));
+    assert!(!error.contains("syntax"));
+    assert!(!error.contains("file discovery"));
     let offline = offline()
         .args(["--docker", "private-executable"])
         .output()
@@ -1844,7 +1874,11 @@ fn live_timeout_covers_stalled_processes_and_inherited_output_pipes() {
         });
         assert_eq!(output.status.code(), Some(2));
         assert!(output.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("timed out"));
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("timed out during Compose configuration"));
+        assert!(!error.contains("Could not load Compose files"));
+        assert!(!error.contains("syntax"));
+        assert!(!error.contains("file discovery"));
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 }
@@ -1943,6 +1977,11 @@ wait
         let output = process.output();
         assert_eq!(output.status.code(), Some(130));
         assert!(output.stdout.is_empty());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("Interrupted during Compose configuration"));
+        assert!(!error.contains("Could not load Compose files"));
+        assert!(!error.contains("syntax"));
+        assert!(!error.contains("file discovery"));
         wait_until(|| {
             process.pids().iter().all(
                 |pid| match fs::read_to_string(format!("/proc/{pid}/stat")) {
@@ -2019,7 +2058,7 @@ fn oversized_json_files_and_invalid_timeouts_are_rejected() {
 
 #[cfg(unix)]
 #[test]
-fn empty_pipe_inputs_fail_without_waiting_for_a_writer() {
+fn pipes_without_a_writer_wait_until_the_read_deadline() {
     let dir = Temp::new();
     let fifo = dir.0.join("input.json");
     assert!(
@@ -2033,6 +2072,7 @@ fn empty_pipe_inputs_fail_without_waiting_for_a_writer() {
         command()
             .arg("--compose")
             .arg(fifo)
+            .args(["--timeout", "1"])
             .arg("--images")
             .arg(fixture("images.json")),
         None,
@@ -2040,7 +2080,73 @@ fn empty_pipe_inputs_fail_without_waiting_for_a_writer() {
     .output();
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid Compose JSON"));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Timed out reading Compose JSON input")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn named_pipe_inputs_accept_a_delayed_writer_and_reject_an_empty_writer() {
+    use std::os::unix::fs::OpenOptionsExt;
+    for empty in [false, true] {
+        let dir = Temp::new();
+        let fifo = dir.0.join("input.json");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let process = TestProcess::spawn(
+            command()
+                .arg("--compose")
+                .arg(&fifo)
+                .arg("--images")
+                .arg(fixture("images.json"))
+                .args(["--json", "--timeout", "3"]),
+            None,
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        let writer_deadline = Instant::now() + Duration::from_secs(3);
+        let mut writer = loop {
+            assert!(
+                Instant::now() < writer_deadline,
+                "test pipe consumer did not open"
+            );
+            match fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo)
+            {
+                Ok(writer) => break writer,
+                Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("Could not open test pipe writer: {error}"),
+            }
+        };
+        if !empty {
+            std::io::Write::write_all(
+                &mut writer,
+                &fs::read(fixture("shadowed-compose.json")).unwrap(),
+            )
+            .unwrap();
+        }
+        drop(writer);
+        let output = process.output();
+        assert_eq!(output.status.code(), Some(if empty { 2 } else { 1 }));
+        if empty {
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid Compose JSON"));
+        } else {
+            assert!(output.stderr.is_empty());
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["complete"], true);
+            assert_eq!(report["project_name"], "fixture");
+        }
+    }
 }
 
 fn baseline_scope_inputs() -> (Value, Value) {
@@ -2544,7 +2650,11 @@ else:
         assert_eq!(output.status.code(), Some(2));
         assert!(output.stdout.is_empty());
         let error = String::from_utf8(output.stderr).unwrap();
-        assert!(error.contains("Invalid Docker daemon identity"));
+        assert!(error.contains(if id.trim().is_empty() {
+            "Docker daemon access failed"
+        } else {
+            "Invalid Docker daemon identity"
+        }));
         assert!(!error.contains("private"));
         assert!(!error.contains("canary"));
     }

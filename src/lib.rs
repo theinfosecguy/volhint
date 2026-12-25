@@ -401,6 +401,19 @@ fn tmpfs_read_only(options: &str) -> bool {
         })
 }
 
+fn diagnostic_identity(value: &str) -> String {
+    let mut characters = value.chars();
+    let prefix: String = characters.by_ref().take(256).collect();
+    format!(
+        "{prefix:?}{}",
+        if characters.next().is_some() {
+            "..."
+        } else {
+            ""
+        }
+    )
+}
+
 pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container]>) -> Report {
     let mut report = Report {
         schema_version: 3,
@@ -454,7 +467,10 @@ pub fn audit(compose: &Compose, images: &[Image], containers: Option<&[Container
         {
             report.finding(
                 "CSA006", "unknown", None, None,
-                "A supplied container could not be associated with this Compose project; its mounts were not audited.",
+                format!(
+                    "Supplied container {} (ID {}) could not be associated with this Compose project; its mounts were not audited.",
+                    diagnostic_identity(&container.name), diagnostic_identity(&container.id)
+                ),
             );
         } else if labels
             .and_then(|labels| labels.get("com.docker.compose.oneoff"))

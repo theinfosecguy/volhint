@@ -304,11 +304,13 @@ fn compare_containers(
 pub fn compare(before: &Report, after: &Report) -> Result<Comparison, String> {
     before.validate_snapshot()?;
     after.validate_snapshot()?;
-    if before
-        .daemon_id
-        .as_ref()
-        .zip(after.daemon_id.as_ref())
-        .is_some_and(|(before, after)| before != after)
+    if before.actual_mounts_requested
+        && after.actual_mounts_requested
+        && before
+            .daemon_id
+            .as_ref()
+            .zip(after.daemon_id.as_ref())
+            .is_some_and(|(before, after)| before != after)
     {
         return Err("Cannot compare deployed evidence across different Docker daemons.".to_owned());
     }
@@ -332,6 +334,16 @@ pub fn compare(before: &Report, after: &Report) -> Result<Comparison, String> {
         used_bytes: 1024,
         limited: false,
     };
+    if before.project_name.is_some() && after.project_name.is_some() {
+        comparison.change(
+            "project",
+            "",
+            None,
+            None,
+            before.project_name.as_ref().map(|name| json!(name)),
+            after.project_name.as_ref().map(|name| json!(name)),
+        );
+    }
     if !before.complete || !after.complete {
         comparison.uncertain("One or both reports contain incomplete audit evidence.");
     }

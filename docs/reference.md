@@ -26,7 +26,9 @@ same order. `-p`/`--project-name`, `--profile`, `--env-file`, and
 including build-only image resolution. Repeat `--profile` and `--env-file` in
 Compose order; project name and directory accept one value each. All commands
 inherit the same working directory and `PWD`. These options require `--live`.
-Omit `--json` for a readable inventory. `--help` or `-h` prints usage
+Omit `--json` for a readable inventory that names the resolved Compose project.
+If no deployed container matches a service, check the selected project, profiles
+and Docker context. `--help` or `-h` prints usage
 and the installed version. `--version` prints only the installed version.
 Invoking `volhint` without arguments prints usage and exits 0. Long options that
 accept values also accept `--option=value`, including paths with spaces and `=`.
@@ -87,7 +89,9 @@ volhint --compose resolved.json --images images.json \
 the Compose input must use resolved long mount syntax. Container association
 requires the Compose `name` and matching `com.docker.compose.service` and
 `com.docker.compose.project` labels. Without a project name, supplied containers
-remain unassociated and the report is incomplete. Image references match inspect IDs, tags,
+remain unassociated and the report is incomplete. Association findings name each
+unmatched container and ID, escaping control characters and limiting each
+identity to its first 256 characters. Image references match inspect IDs, tags,
 or repository digests, including common Docker Hub spelling differences.
 SHA-256 IDs also accept bare full hashes and lowercase hexadecimal abbreviations
 of at least four characters, matching modern Docker/containerd. Shorter legacy
@@ -139,8 +143,10 @@ normalized Compose name and can be null when unknown offline. Live reports recor
 the Docker daemon ID; offline reports have a null `daemon_id`. Observed mounts use
 `type`, matching configured mounts. Legacy schema 1 and 2 reports using observed `kind`
 still load; supplying both names is rejected. Known different daemon or project
-identities cannot be compared as deployed evidence. New baselines retain known
-project and daemon context; a context change requires reviewing the warnings again.
+identities cannot be compared when both reports requested deployed evidence.
+Preflight-only reports can compare configuration across daemons; a known project
+name change is reported as a `project` change with an empty service field. New
+baselines retain known project and daemon context; a context change requires reviewing the warnings again.
 Legacy baselines without those fields retain their earlier matching behavior.
 
 Reports also carry optional inspected `services[].image_id`, configured
@@ -223,7 +229,8 @@ retaining all findings. Incomplete evidence still exits 2. See the
   check does not prove that each image can be inspected with your permissions.
 - **Exit 2 with a JSON report:** read the `unknown` findings and `complete` field.
   Missing evidence takes precedence over warnings. Exit 2 without a report
-  means collection or input validation failed; read stderr for the stage.
+  means input, collection, or output failed; read stderr for the stage. An
+  oversized rendered report is refused before any report is written.
 - **Docker error details are omitted:** raw stderr can contain expanded secret
   values. Run the corresponding read-only Docker command locally to investigate,
   and redact its output before sharing it.
@@ -243,8 +250,9 @@ volhint --compose <(docker compose config --format json) \
 The second form uses Bash process substitution on Unix. Each stream retains the
 64 MiB input cap and defaults to a 30-second read deadline (`--timeout SECONDS`).
 Use `-` for only one input per invocation. A producer that stays open after
-writing JSON must close its output before the deadline. Docker JSON and reports
-can contain local names and paths; pipe only trusted producers.
+writing JSON must close its output before the deadline. A named pipe waits for
+its writer within that same deadline; no writer produces a timeout diagnostic.
+Docker JSON and reports can contain local names and paths; pipe only trusted producers.
 
 ### Distinguishing incomplete reports
 
