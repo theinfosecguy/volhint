@@ -30,7 +30,7 @@ Read-only checks of image-declared volumes, resolved Compose mounts and optional
 Offline:
   volhint --compose resolved.json --images images.json [--containers containers.json] [--json]
 Live (local images only, never pulls or starts containers):
-  volhint --live -f compose.yaml [-f override.yaml] [COMPOSE OPTIONS] [--timeout SECONDS] [--json]
+  volhint --live [-f compose.yaml] [-f override.yaml] [COMPOSE OPTIONS] [--timeout SECONDS] [--json]
   Compose options: -p/--project-name NAME, --profile NAME, --env-file FILE, --project-directory DIR
 Compare saved reports:
   volhint diff before.json after.json [--json]
@@ -163,12 +163,8 @@ fn arguments() -> Result<Option<Args>, String> {
         }
     }
     if args.live {
-        if args.files.is_empty()
-            || args.compose.is_some()
-            || args.images.is_some()
-            || args.containers.is_some()
-        {
-            return Err("Live mode requires -f and does not accept offline JSON inputs.".into());
+        if args.compose.is_some() || args.images.is_some() || args.containers.is_some() {
+            return Err("Live mode does not accept offline JSON inputs.".into());
         }
     } else if args.compose.is_none() || args.images.is_none() || !args.compose_options.is_empty() {
         return Err(
@@ -254,13 +250,25 @@ fn stream(
 }
 
 fn live(args: &Args) -> Result<Report, String> {
+    for file in &args.files {
+        if file != std::path::Path::new("-")
+            && std::fs::metadata(file).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            return Err(format!(
+                "Compose file {file:?} does not exist; check -f and the working directory."
+            ));
+        }
+    }
     let docker = docker::Docker::new(args.timeout.unwrap_or(Duration::from_secs(30)))?;
     let mut compose_args = vec![OsString::from("compose")];
     compose_args.extend(args.compose_options.iter().cloned());
     let mut config_args = compose_args.clone();
     config_args.extend(["config", "--format", "json"].map(OsString::from));
     let mut compose: Compose = parse(
-        &docker.checked(&config_args, "Compose configuration")?,
+        &docker.checked(
+            &config_args,
+            "Compose configuration (check file discovery, COMPOSE_FILE and project options)",
+        )?,
         "Compose",
     )?;
     docker.checked(

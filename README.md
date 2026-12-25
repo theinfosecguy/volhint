@@ -49,7 +49,8 @@ volhint --live -f compose.yaml
 
 Ensure Cargo's bin directory is on `PATH`. Live inspection needs Docker with
 the Compose plugin and images already present locally. Add `--json` for machine
-output, or repeat `-f` to include overrides. Volhint never pulls images or starts
+output, or repeat `-f` to include overrides. Omit `-f` to use Compose discovery
+and `COMPOSE_FILE`; pass the same project/profile options used for deployment. Volhint never pulls images or starts
 containers.
 
 ## Review storage changes

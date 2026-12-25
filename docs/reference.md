@@ -5,10 +5,16 @@
 ## Live inspection
 
 ```sh
+volhint --live --json
 volhint --live -f compose.yaml --json
 volhint --live -f compose.yaml -f override.yaml --timeout 60 --json
 volhint --live -p production --profile database --env-file .env.prod --project-directory ./app -f compose.yaml
 ```
+
+Without `-f`, Compose performs its normal default-file discovery and applies
+`COMPOSE_FILE`. Explicit files retain Compose's own precedence rules; Volhint does
+not search for or reinterpret project files. A missing explicit local `-f` path
+is diagnosed before Docker runs, without reading its contents.
 
 `-f` paths are passed unchanged to `docker compose` and can be repeated in the
 same order. `-p`/`--project-name`, `--profile`, `--env-file`, and
@@ -173,6 +179,11 @@ retaining all findings. Incomplete evidence still exits 2. See the
 
 ## Troubleshooting
 
+- **Compose configuration failed:** check the selected project/profile,
+  default-file discovery, `COMPOSE_FILE`, and explicit `-f` paths using the same
+  working directory and environment. A project with no deployed containers is
+  preflight evidence only; it does not establish that the intended deployment
+  was selected.
 - **Docker could not run:** check that `docker` is on `PATH` and that your Docker
   connection has daemon access. Use the same environment as a working direct
   Docker command.

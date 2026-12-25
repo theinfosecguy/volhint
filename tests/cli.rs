@@ -232,7 +232,7 @@ fn malformed_inputs_and_arguments_exit_two_without_echoing_values() {
     assert!(!String::from_utf8_lossy(&output.stderr).contains("secret-value"));
     for args in [
         vec![],
-        vec!["--live"],
+        vec!["--live", "--compose", "resolved.json"],
         vec!["--unexpected"],
         vec!["--compose"],
     ] {
@@ -579,6 +579,115 @@ fn compose_context_options_validate_values_and_live_mode() {
         assert_eq!(output.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&output.stderr).contains("can only be supplied once"));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn live_without_file_options_delegates_discovery_to_compose() {
+    let script = r#"#!/usr/bin/python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+with open(os.environ['AUDIT_TEST_LOG'], 'a') as log:
+    log.write(json.dumps({'args': args, 'compose_file': os.environ.get('COMPOSE_FILE')}) + '\n')
+if args[0] == 'compose':
+    if 'config' in args:
+        print(pathlib.Path(os.environ['AUDIT_TEST_COMPOSE']).read_text())
+    elif 'ps' not in args:
+        sys.exit(99)
+elif args[:2] == ['version', '--format']:
+    print('28.0.0')
+elif args[:2] == ['image', 'inspect']:
+    print(pathlib.Path(os.environ['AUDIT_TEST_IMAGES']).read_text())
+else:
+    sys.exit(99)
+"#;
+    for selection in ["default", "environment", "explicit"] {
+        let (output, log) = fake_docker(script, |command, compose| {
+            command
+                .current_dir(compose.parent().unwrap())
+                .env_remove("COMPOSE_FILE")
+                .arg("--live");
+            if selection != "default" {
+                command.env("COMPOSE_FILE", "env-first.yaml:env-second.yaml");
+            }
+            if selection == "explicit" {
+                command.args(["-f", "compose.yaml"]);
+            }
+            command.arg("--json").output().unwrap()
+        });
+        assert_eq!(output.status.code(), Some(1), "{selection}");
+        assert!(output.stderr.is_empty());
+        let calls: Vec<Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let prefix = if selection == "explicit" {
+            vec!["compose", "-f", "compose.yaml"]
+        } else {
+            vec!["compose"]
+        };
+        for (call, suffix) in [
+            (calls.first().unwrap(), vec!["config", "--format", "json"]),
+            (calls.last().unwrap(), vec!["ps", "--all", "--quiet"]),
+        ] {
+            let mut expected = prefix.clone();
+            expected.extend(suffix);
+            assert_eq!(call["args"], json!(expected));
+            assert_eq!(
+                call["compose_file"],
+                if selection == "default" {
+                    Value::Null
+                } else {
+                    json!("env-first.yaml:env-second.yaml")
+                }
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_explicit_compose_file_is_named_without_running_docker() {
+    let (output, log) = fake_docker(
+        "#!/bin/sh\nprintf 'unexpected call' >> \"$AUDIT_TEST_LOG\"\nexit 99\n",
+        |command, compose| {
+            command
+                .current_dir(compose.parent().unwrap())
+                .args(["--live", "-f", "missing\n\u{1b}[31m\u{202e}.yaml"])
+                .output()
+                .unwrap()
+        },
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(log.is_empty());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("Compose file"));
+    assert!(error.contains("does not exist"));
+    assert!(error.contains(r"missing\n\u{1b}[31m\u{202e}.yaml"));
+    assert!(!error.contains('\u{1b}'));
+    assert!(!error.contains('\u{202e}'));
+}
+
+#[cfg(unix)]
+#[test]
+fn discovery_failures_suggest_compose_selection_without_echoing_stderr() {
+    let (output, log) = fake_docker(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$AUDIT_TEST_LOG\"\nprintf 'expanded-secret-value' >&2\nexit 3\n",
+        |command, compose| {
+            command
+                .current_dir(compose.parent().unwrap())
+                .arg("--live")
+                .output()
+                .unwrap()
+        },
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert_eq!(log, "compose config --format json\n");
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("file discovery, COMPOSE_FILE and project options"));
+    assert!(!error.contains("expanded-secret-value"));
 }
 
 #[cfg(unix)]
