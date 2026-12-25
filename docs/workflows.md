@@ -78,8 +78,9 @@ image reference and declarations stay the same. Reviewed image mismatch warnings
 (`VH005` without a target) still require the same inspected image identities.
 Container IDs, names and input ordering do not affect matching. `diff` continues
 to show physical image, source and origin changes. Text audits mark each warning
-as `reviewed` or `new`; JSON warnings carry the same `baseline_status`. Saved
-statuses are discarded when reading reports and recomputed from the supplied baseline.
+as `reviewed` or `new`; JSON warnings and SARIF result properties carry the same
+`baseline_status`. Saved statuses are discarded when reading reports and recomputed
+from the supplied baseline.
 
 Creating a baseline requires complete evidence. Unknown findings and warnings
 with missing image or mount metadata cannot be approved. Applying an existing
