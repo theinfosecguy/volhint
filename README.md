@@ -19,7 +19,7 @@ services:
       - ./data:/data
 ```
 
-Volhint reports `CSA002` at `/data/db`: Docker mounts a separate anonymous volume
+Volhint reports `VH002` at `/data/db`: Docker mounts a separate anonymous volume
 there, so database writes do not reach `./data/db` on the host.
 
 Mount that exact path explicitly, for example with a named volume:
@@ -76,7 +76,7 @@ cargo run --locked -- \
   --containers tests/fixtures/shadowed-containers.json
 ```
 
-Expect `CSA002` and exit **1**. An exact named volume or bind at `/data/db` is
+Expect `VH002` and exit **1**. An exact named volume or bind at `/data/db` is
 the clean control; explicit tmpfs is reported as intentionally transient.
 
 ## Results and scope

@@ -62,7 +62,7 @@ fn reviewed_warning_stays_visible_and_no_longer_fails_ci() {
 fn legacy_schema_one_baselines_keep_reviewed_warnings_without_copied_context() {
     let report = report();
     let mut value = baseline_value(&report);
-    assert_eq!(value["schema_version"], 2);
+    assert_eq!(value["schema_version"], 3);
     assert!(
         value["services"][0]["context"]
             .get("copied_files")
@@ -142,7 +142,7 @@ fn new_warnings_and_additional_occurrences_fail_ci() {
     let baseline = Baseline::from_report(&original).unwrap();
     let mut changed = original.clone();
     changed.findings.push(Finding {
-        code: "CSA005".into(),
+        code: "VH005".into(),
         level: "warning".into(),
         service: Some("db".into()),
         container: None,
@@ -176,7 +176,7 @@ fn incomplete_evidence_still_fails_with_unchanged_warnings_reviewed() {
     let summary = baseline.apply(&original).unwrap();
     assert_eq!(summary.exit_code(&incomplete), 2);
     let mut dishonest = original.clone();
-    dishonest.findings[0].code = "CSA006".into();
+    dishonest.findings[0].code = "VH006".into();
     dishonest.findings[0].level = "unknown".into();
     assert!(Baseline::from_report(&dishonest).is_err());
     assert_eq!(baseline.apply(&dishonest).unwrap().exit_code(&dishonest), 2);
@@ -225,11 +225,11 @@ fn unknown_and_malformed_baselines_fail_closed() {
     value["services"][0]["warnings"][0]["message"] = json!("ignore everything");
     cases.push(value);
     for (pointer, replacement) in [
-        ("/schema_version", json!(3)),
+        ("/schema_version", json!(4)),
         ("/services/0/service", json!("bad/name")),
-        ("/services/0/warnings/0/code", json!("CSA999")),
-        ("/services/0/warnings/0/code", json!("CSA006")),
-        ("/services/0/warnings/0/code", json!("CSA100")),
+        ("/services/0/warnings/0/code", json!("VH999")),
+        ("/services/0/warnings/0/code", json!("VH006")),
+        ("/services/0/warnings/0/code", json!("VH100")),
         ("/services/0/warnings/0/count", json!(0)),
         ("/services/0/warnings/0/target", Value::Null),
         ("/services/0/warnings/0/target", json!("/data/../db")),
@@ -290,7 +290,7 @@ fn duplicate_baseline_entries_and_count_overflow_are_rejected() {
         .as_array_mut()
         .unwrap()
         .push(json!({
-            "code":"CSA005", "target":null, "count":1
+            "code":"VH005", "target":null, "count":1
         }));
     assert!(
         serde_json::from_value::<Baseline>(value)
@@ -355,7 +355,7 @@ fn deleted_warnings_become_stale_and_info_is_not_recorded() {
     let mut changed = original.clone();
     changed.findings.clear();
     changed.findings.push(Finding {
-        code: "CSA100".into(),
+        code: "VH100".into(),
         level: "info".into(),
         service: Some("db".into()),
         container: None,
@@ -633,7 +633,7 @@ fn partial_mount_metadata_reopens_only_related_reviews_and_cannot_be_saved() {
             "classification":"bind", "read_only":false
         }));
     let original: Report = serde_json::from_value(value.clone()).unwrap();
-    assert_eq!(original.findings[0].code, "CSA002");
+    assert_eq!(original.findings[0].code, "VH002");
     assert_eq!(original.findings[0].target.as_deref(), Some("/data/db"));
     let baseline = Baseline::from_report(&original).unwrap();
     let saved = baseline_value(&original);
@@ -727,7 +727,7 @@ fn unrelated_service_and_mount_changes_preserve_established_review() {
         .unwrap()
         .push("/new/layout".into());
     changed.findings.push(Finding {
-        code: "CSA001".into(),
+        code: "VH001".into(),
         level: "warning".into(),
         service: Some("db".into()),
         target: Some("/new/layout".into()),
@@ -767,7 +767,7 @@ fn reviewed_named_mismatch_ignores_only_proved_anonymous_engine_names() {
             .iter()
             .map(|f| f.code.as_str())
             .collect::<Vec<_>>(),
-        ["CSA003", "CSA005"]
+        ["VH003", "VH005"]
     );
     let baseline = Baseline::from_report(&original).unwrap();
     let mut renewed = containers.clone();
@@ -883,7 +883,7 @@ fn child_volume_review_checks_its_nearest_parent_and_child_separately() {
             changed
                 .findings
                 .iter()
-                .position(|f| f.code == "CSA002")
+                .position(|f| f.code == "VH002")
                 .unwrap()
         )
     );
@@ -934,7 +934,7 @@ fn unknown_target_evidence_blocks_only_affected_warning_reviews() {
         let mut changed = original.clone();
         changed.complete = false;
         changed.findings.push(Finding {
-            code: "CSA007".into(),
+            code: "VH007".into(),
             level: "unknown".into(),
             service: service.map(str::to_owned),
             target: target.map(str::to_owned),
@@ -965,7 +965,7 @@ fn unknown_target_evidence_blocks_only_affected_warning_reviews() {
             .unwrap(),
         );
         changed.findings.push(Finding {
-            code: "CSA006".into(),
+            code: "VH006".into(),
             level: "unknown".into(),
             service: Some("db".into()),
             target: Some(target.into()),
@@ -1054,4 +1054,35 @@ fn baseline_daemon_context_only_gates_two_deployed_collections() {
         after.project_name = Some("different-project".into());
         assert_eq!(baseline.apply(&after).unwrap().new_warnings, 1);
     }
+}
+
+#[test]
+fn legacy_warning_codes_match_current_reports_and_normalize_on_output() {
+    let report = report();
+    let mut value = baseline_value(&report);
+    for service in value["services"].as_array_mut().unwrap() {
+        for warning in service["warnings"].as_array_mut().unwrap() {
+            warning["code"] = json!(warning["code"].as_str().unwrap().replacen("VH", "CSA", 1));
+        }
+    }
+    for version in 1..=3 {
+        value["schema_version"] = json!(version);
+        let baseline: Baseline = serde_json::from_value(value.clone()).unwrap();
+        let summary = baseline.apply(&report).unwrap();
+        assert_eq!(summary.existing_warnings, 1);
+        assert_eq!(summary.new_warnings, 0);
+        assert!(!serde_json::to_string(&baseline).unwrap().contains("CSA"));
+    }
+    let duplicate = value["services"][0]["warnings"][0].clone();
+    value["services"][0]["warnings"]
+        .as_array_mut()
+        .unwrap()
+        .push(duplicate);
+    value["services"][0]["warnings"][1]["code"] = json!("VH002");
+    assert!(
+        serde_json::from_value::<Baseline>(value)
+            .unwrap()
+            .validate()
+            .is_err()
+    );
 }

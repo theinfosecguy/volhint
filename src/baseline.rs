@@ -76,6 +76,7 @@ struct ObservedMount {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct WarningAllowance {
+    #[serde(deserialize_with = "crate::findings::deserialize_code")]
     code: String,
     target: Option<String>,
     count: usize,
@@ -151,7 +152,7 @@ impl Baseline {
         }
         services.sort_by(|left, right| left.service.cmp(&right.service));
         let baseline = Self {
-            schema_version: 2,
+            schema_version: 3,
             actual_mounts_requested: report.actual_mounts_requested,
             project_name: report.project_name.clone(),
             daemon_id: report.daemon_id.clone(),
@@ -162,7 +163,7 @@ impl Baseline {
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
-        if !matches!(self.schema_version, 1 | 2) {
+        if !matches!(self.schema_version, 1..=3) {
             return Err("Unsupported baseline schema version.");
         }
         if self.project_name.as_deref().is_some_and(|name| !text(name))
@@ -188,11 +189,10 @@ impl Baseline {
             }
             let mut warnings = BTreeSet::new();
             for warning in &service.warnings {
-                if !matches!(
-                    warning.code.as_str(),
-                    "CSA001" | "CSA002" | "CSA003" | "CSA005"
-                ) || warning.count == 0
-                    || warning.target.is_none() && warning.code != "CSA005"
+                if crate::findings::lookup(&warning.code).is_none_or(|metadata| {
+                    metadata.code != warning.code || metadata.level != "warning"
+                }) || warning.count == 0
+                    || warning.target.is_none() && warning.code != "VH005"
                     || !warnings.insert((&warning.code, &warning.target))
                 {
                     return Err("Invalid or duplicate baseline warning.");
@@ -714,7 +714,7 @@ impl<'a> ContextIndex<'a> {
                     .is_ok()
             && covering(&self.configured, target) == covering(&other.configured, target)
             && self.observed.get(target) == other.observed.get(target)
-            && (!matches!(code, "CSA001" | "CSA002")
+            && (!matches!(code, "VH001" | "VH002")
                 || covering(&self.configured, target).is_none_or(|parent| {
                     self.observed.get(parent.target.as_str())
                         == other.observed.get(parent.target.as_str())

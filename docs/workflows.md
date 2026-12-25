@@ -75,11 +75,14 @@ intent. Unexpected mount types, sources, modes, or targets require review.
 
 Inspected image IDs changing alone do not invalidate storage warnings when the
 image reference and declarations stay the same. Reviewed image mismatch warnings
-(`CSA005` without a target) still require the same inspected image identities.
+(`VH005` without a target) still require the same inspected image identities.
 Container IDs, names and input ordering do not affect matching. `diff` continues
 to show physical image, source and origin changes. Text audits mark each warning
-as `reviewed` or `new`; JSON warnings carry the same `baseline_status`. Saved
-statuses are discarded when reading reports and recomputed from the supplied baseline.
+as `reviewed` or `new`; JSON warnings and SARIF result properties carry the same
+`baseline_status`. Reviewed SARIF warnings also carry accepted external suppressions;
+consumer support varies, and GitHub alert dismissal may require a separate action.
+Saved statuses are discarded when reading reports and recomputed
+from the supplied baseline.
 
 Creating a baseline requires complete evidence. Unknown findings and warnings
 with missing image or mount metadata cannot be approved. Applying an existing
@@ -125,6 +128,11 @@ container attachment is listed. After an inspection failure, a successful filter
 volume listing can establish that the captured name is absent. Such a deleted
 candidate is clear. Failed or malformed listings, or a name that remains present
 despite failed inspection, remain unknown.
+
+The [orphan JSON schema](orphans.schema.json) describes this output. Use `--sarif`
+with a saved report file to emit the same review signals and incomplete status
+with whole-file input context. Neither output format grants permission to remove
+a volume.
 
 JSON contains `schema_version: 1`, `complete`, `project_name`, `daemon_id`,
 `candidate_count`, `orphans` (volume names), and `uncertainties`. Exit 0 means no

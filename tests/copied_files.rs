@@ -50,7 +50,7 @@ fn copied_declarations_record_only_logical_identity_and_target() {
             assert_eq!(report.exit_code(), 0);
             assert!(report.services[0].configured_mounts.is_empty());
             let value = serde_json::to_value(&report).unwrap();
-            assert_eq!(value["schema_version"], 4);
+            assert_eq!(value["schema_version"], 5);
             assert_eq!(
                 value["services"][0]["copied_files"],
                 json!([{
@@ -71,7 +71,7 @@ fn copied_files_do_not_cover_image_volumes_or_establish_observed_binds() {
     compose["services"]["app"]["configs"] = json!([{"source":"entry","target":"//data/"}]);
     let preflight = inspect(compose.clone(), json!({"/data":{}}), None);
     assert_eq!(preflight.exit_code(), 1);
-    assert_eq!(preflight.findings[0].code, "CSA001");
+    assert_eq!(preflight.findings[0].code, "VH001");
     assert_eq!(
         serde_json::to_value(&preflight).unwrap()["services"][0]["copied_files"][0]["target"],
         "/data"
@@ -88,7 +88,7 @@ fn copied_files_do_not_cover_image_volumes_or_establish_observed_binds() {
         unexpected
             .findings
             .iter()
-            .any(|finding| finding.code == "CSA006")
+            .any(|finding| finding.code == "VH006")
     );
 }
 
@@ -134,7 +134,7 @@ fn inline_copy_targets_do_not_replace_explicit_mount_intent_or_hide_source_drift
             report
                 .findings
                 .iter()
-                .any(|finding| finding.code == "CSA005"),
+                .any(|finding| finding.code == "VH005"),
             exit == 1
         );
     }
@@ -251,7 +251,7 @@ fn copied_metadata_requires_its_declared_report_and_baseline_versions() {
         );
     }
     let mut baseline = serde_json::to_value(Baseline::from_report(&original).unwrap()).unwrap();
-    assert_eq!(baseline["schema_version"], 2);
+    assert_eq!(baseline["schema_version"], 3);
     assert_eq!(
         baseline["services"][0]["context"]["copied_files"][0]["target"],
         "/entry"

@@ -59,7 +59,7 @@ fn current_audits_preserve_new_observed_evidence() {
         serde_json::from_str(include_str!("fixtures/shadowed-containers.json")).unwrap();
     let report = audit(&compose, &images, Some(&containers));
     assert!(report.validate_snapshot().is_ok());
-    assert_eq!(serde_json::to_value(&report).unwrap()["schema_version"], 4);
+    assert_eq!(serde_json::to_value(&report).unwrap()["schema_version"], 5);
     let container = &report.services[0].containers[0];
     assert_eq!(container.image.as_deref(), Some("sha256:fixture"));
     assert_eq!(container.mounts[0].read_only, Some(false));
@@ -68,9 +68,40 @@ fn current_audits_preserve_new_observed_evidence() {
 }
 
 #[test]
+fn renamed_findings_preserve_all_supported_saved_report_versions() {
+    let compose: Compose =
+        serde_json::from_str(include_str!("fixtures/shadowed-compose.json")).unwrap();
+    let images: Vec<Image> = serde_json::from_str(include_str!("fixtures/images.json")).unwrap();
+    let current = audit(&compose, &images, None);
+    for version in 1..=5 {
+        for prefix in ["CSA", "VH"] {
+            let mut value = serde_json::to_value(&current).unwrap();
+            value["schema_version"] = json!(version);
+            value["findings"][0]["code"] = json!(format!("{prefix}002"));
+            let saved: Report = serde_json::from_value(value).unwrap();
+            saved.validate_snapshot().unwrap();
+            assert_eq!(saved.findings[0].code, "VH002");
+            assert!(
+                volhint::compare::compare(&current, &saved)
+                    .unwrap()
+                    .changes
+                    .is_empty()
+            );
+        }
+    }
+    let mut future = serde_json::to_value(&current).unwrap();
+    future["schema_version"] = json!(6);
+    future["findings"][0]["code"] = json!("FUTURE002");
+    assert_eq!(
+        validate(future).unwrap_err(),
+        "Unsupported report schema version."
+    );
+}
+
+#[test]
 fn finding_container_references_are_optional_and_checked_with_available_evidence() {
     let mut value = snapshot();
-    value["findings"] = json!([{"code":"CSA005","level":"warning","service":"db",
+    value["findings"] = json!([{"code":"VH005","level":"warning","service":"db",
         "container":"/fixture-db-1","target":"/data","message":"Synthetic drift."}]);
     assert!(validate(value.clone()).is_ok());
     for identity in ["", "/absent-container", "container-1"] {
@@ -150,12 +181,12 @@ fn incomplete_evidence_is_valid_but_cannot_claim_complete() {
     let mut value = snapshot();
     value["complete"] = json!(false);
     value["services"][0]["image_volumes"] = Value::Null;
-    value["findings"] = json!([{"code":"CSA004","level":"unknown","service":"db","target":null,"message":"Missing image."}]);
+    value["findings"] = json!([{"code":"VH004","level":"unknown","service":"db","target":null,"message":"Missing image."}]);
     assert!(validate(value.clone()).is_ok());
     value["complete"] = json!(true);
     assert!(validate(value).is_err());
     let mut value = snapshot();
-    value["findings"] = json!([{"code":"CSA006","level":"unknown","service":"db","target":null,"message":"Missing evidence."}]);
+    value["findings"] = json!([{"code":"VH006","level":"unknown","service":"db","target":null,"message":"Missing evidence."}]);
     assert!(validate(value).is_err());
 }
 
@@ -198,7 +229,7 @@ fn duplicate_inventory_and_noncanonical_targets_are_rejected_privately() {
 #[test]
 fn unsupported_and_inconsistent_snapshot_fields_are_rejected() {
     for (field, replacement) in [
-        ("schema_version", json!(5)),
+        ("schema_version", json!(6)),
         ("actual_mounts_requested", json!(false)),
     ] {
         let mut value = snapshot();
@@ -206,9 +237,9 @@ fn unsupported_and_inconsistent_snapshot_fields_are_rejected() {
         assert!(validate(value).is_err());
     }
     for (code, level) in [
-        ("CSA999", "warning"),
-        ("CSA001", "info"),
-        ("CSA100", "unknown"),
+        ("VH999", "warning"),
+        ("VH001", "info"),
+        ("VH100", "unknown"),
     ] {
         let mut value = snapshot();
         value["complete"] = json!(false);
@@ -297,4 +328,29 @@ fn offline_unknown_project_and_incomplete_unassociated_evidence_remain_valid() {
         assert!(report.daemon_id.is_none());
         report.validate_snapshot().unwrap();
     }
+}
+
+#[test]
+fn every_legacy_finding_code_normalizes_before_validation_and_comparison() {
+    for metadata in volhint::findings::FINDING_CODES {
+        let mut value = snapshot();
+        value["complete"] = json!(metadata.level != "unknown");
+        value["findings"] = json!([{"code":metadata.code.replacen("VH", "CSA", 1),
+            "level":metadata.level,"service":"db","target":"/data","message":"Synthetic evidence."}]);
+        let legacy: Report = serde_json::from_value(value.clone()).unwrap();
+        assert!(legacy.validate_snapshot().is_ok(), "{}", metadata.code);
+        assert_eq!(legacy.findings[0].code, metadata.code);
+        assert!(!serde_json::to_string(&legacy).unwrap().contains("CSA"));
+        value["findings"][0]["code"] = json!(metadata.code);
+        let current: Report = serde_json::from_value(value).unwrap();
+        assert!(
+            volhint::compare::compare(&legacy, &current)
+                .unwrap()
+                .changes
+                .is_empty()
+        );
+    }
+    let mut invalid = snapshot();
+    invalid["findings"] = json!([{"code":"CSA999","level":"warning","service":"db", "target":"/data","message":"Invalid."}]);
+    assert!(validate(invalid).is_err());
 }

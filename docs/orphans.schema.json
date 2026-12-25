@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/theinfosecguy/volhint/main/docs/orphans.schema.json",
+  "title": "Volhint captured orphan report schema 1",
+  "description": "Current orphans --json output. Only proven anonymous volumes captured in the supplied report are candidates; this is not a whole-daemon inventory or permission to delete data. Incomplete evidence remains explicit.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "complete": {
+      "type": "boolean"
+    },
+    "project_name": {
+      "type": "string"
+    },
+    "daemon_id": {
+      "type": "string"
+    },
+    "candidate_count": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100000
+    },
+    "orphans": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "uniqueItems": true,
+      "maxItems": 100000
+    },
+    "uncertainties": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "uniqueItems": true
+    }
+  },
+  "required": [
+    "schema_version",
+    "complete",
+    "project_name",
+    "daemon_id",
+    "candidate_count",
+    "orphans",
+    "uncertainties"
+  ]
+}

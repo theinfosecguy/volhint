@@ -2,6 +2,7 @@ mod docker;
 mod guidance;
 mod input;
 mod orphans;
+mod sarif;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -29,17 +30,20 @@ const HELP: &str = concat!(
 Read-only checks of image-declared volumes, resolved Compose mounts and optional deployed mounts.
 
 Offline:
-  volhint --compose resolved.json --images images.json [--containers containers.json] [--daemon-info daemon.json] [--json]
+  volhint --compose resolved.json --images images.json [--containers containers.json] [--daemon-info daemon.json] [--json | --sarif]
 Live (local images only, never pulls or starts containers):
-  volhint --live [-f compose.yaml] [-f override.yaml] [COMPOSE OPTIONS] [--docker PATH] [--timeout SECONDS] [--json]
+  volhint --live [-f compose.yaml] [-f override.yaml] [COMPOSE OPTIONS] [--docker PATH] [--timeout SECONDS] [--json | --sarif]
   Compose options: -p/--project-name NAME, --profile NAME, --env-file FILE, --project-directory DIR
 Compare saved reports:
-  volhint diff before.json after.json [--json]
+  volhint diff before.json after.json [--json | --sarif]
 Check captured anonymous volumes after replacement:
-  volhint orphans before.json [--docker PATH] [--timeout SECONDS] [--json]
+  volhint orphans before.json [--docker PATH] [--timeout SECONDS] [--json | --sarif]
 Review existing warnings for CI:
   volhint baseline report.json > reviewed.json
-  volhint --live -f compose.yaml --baseline reviewed.json [--json]
+  volhint --live -f compose.yaml --baseline reviewed.json [--json | --sarif]
+
+Explain a finding without Docker access:
+  volhint --explain VH002
 
 Inputs are standard Docker JSON: compose config --format json, image inspect, container inspect.
 Exit 0: no warning observed in supported checks; 1: warning(s); 2: incomplete evidence or an error.
@@ -51,6 +55,7 @@ Each JSON file and Docker output is limited to 64 MiB. Use - for one stdin input
 Reports are limited to 64 MiB and 100,000 findings or comparison changes; hitting a resource limit exits 2.
 Use --version for the installed version. Bare invocation prints this usage and exits 0.
 Long value options accept --option=value; Compose file selection uses -f FILE.
+With --sarif, --sarif-source FILE explicitly associates results with a source file (no inferred lines).
 "
 );
 
@@ -66,6 +71,9 @@ struct Args {
     compose_options: Vec<OsString>,
     live: bool,
     json: bool,
+    sarif: bool,
+    sarif_source: Option<PathBuf>,
+    explain: Option<String>,
     timeout: Option<Duration>,
     version: bool,
     distinct_exit_codes: bool,
@@ -98,6 +106,9 @@ fn is_option(value: &OsStr) -> bool {
                 | "--live"
                 | "--json"
                 | "--distinct-exit-codes"
+                | "--sarif"
+                | "--sarif-source"
+                | "--explain"
                 | "--timeout"
                 | "--compose"
                 | "--images"
@@ -113,6 +124,31 @@ fn is_option(value: &OsStr) -> bool {
                 | "--project-directory"
         )
     )
+}
+
+fn sarif_source_argument(
+    attached: Option<&OsStr>,
+    arguments: &mut impl Iterator<Item = OsString>,
+    source: &mut Option<PathBuf>,
+) -> Result<(), String> {
+    let path = attached
+        .map(OsStr::to_os_string)
+        .or_else(|| arguments.next())
+        .filter(|path| !path.is_empty() && path != "-" && (attached.is_some() || !is_option(path)))
+        .ok_or("--sarif-source requires a real file path.")?;
+    let path = PathBuf::from(path)
+        .canonicalize()
+        .map_err(|_| "Could not resolve the SARIF source file.")?;
+    if !path.is_file() {
+        return Err("--sarif-source requires a real file path.".into());
+    }
+    if path.to_str().is_none() {
+        return Err("SARIF input file paths must be valid Unicode.".into());
+    }
+    if source.replace(path).is_some() {
+        return Err("--sarif-source can only be supplied once.".into());
+    }
+    Ok(())
 }
 
 fn arguments() -> Result<Option<Args>, String> {
@@ -136,6 +172,21 @@ fn arguments() -> Result<Option<Args>, String> {
             Some("--distinct-exit-codes") if attached.is_none() => {
                 if std::mem::replace(&mut args.distinct_exit_codes, true) {
                     return Err("--distinct-exit-codes can only be supplied once.".into());
+                }
+            }
+            Some("--sarif") if attached.is_none() => args.sarif = true,
+            Some("--sarif-source") => {
+                sarif_source_argument(attached, &mut input, &mut args.sarif_source)?
+            }
+            Some("--explain") => {
+                let code = attached
+                    .map(OsStr::to_os_string)
+                    .or_else(|| input.next())
+                    .and_then(|code| code.into_string().ok())
+                    .filter(|code| !code.is_empty() && !code.starts_with('-'))
+                    .ok_or("--explain requires a finding code.")?;
+                if args.explain.replace(code).is_some() {
+                    return Err("--explain can only be supplied once.".into());
                 }
             }
             Some("--timeout") => {
@@ -225,6 +276,31 @@ fn arguments() -> Result<Option<Args>, String> {
             }
             _ => return Err(format!("Unknown option {option:?}. Use --help for usage.")),
         }
+    }
+    if args.json && args.sarif {
+        return Err("--json and --sarif cannot be combined.".into());
+    }
+    if args.sarif_source.is_some() && !args.sarif {
+        return Err("--sarif-source requires --sarif.".into());
+    }
+    if args.explain.is_some() {
+        if args.live
+            || args.json
+            || args.sarif
+            || args.sarif_source.is_some()
+            || args.distinct_exit_codes
+            || args.compose.is_some()
+            || args.images.is_some()
+            || args.containers.is_some()
+            || args.daemon_info.is_some()
+            || args.baseline.is_some()
+            || args.docker.is_some()
+            || args.timeout.is_some()
+            || !args.compose_options.is_empty()
+        {
+            return Err("--explain cannot be combined with audit options.".into());
+        }
+        return Ok(Some(args));
     }
     if args.live {
         if args.compose.is_some()
@@ -759,18 +835,28 @@ fn version() -> Result<i32, String> {
 fn saved_command(command: &str) -> Result<i32, String> {
     let mut paths = Vec::new();
     let mut json = false;
+    let mut sarif = false;
+    let mut sarif_source = None;
     let mut distinct_exit_codes = false;
-    for arg in env::args_os().skip(2) {
-        match arg.to_str() {
-            Some("--help" | "-h") => {
+    let mut arguments = env::args_os().skip(2);
+    while let Some(arg) = arguments.next() {
+        let (option, attached) = option_parts(&arg);
+        match option.to_str() {
+            Some("--help" | "-h") if attached.is_none() => {
                 io::stdout()
                     .write_all(HELP.as_bytes())
                     .map_err(|_| "Could not write help.")?;
                 return Ok(0);
             }
-            Some("--version") => return version(),
-            Some("--json") if command == "diff" && !json => json = true,
-            Some("--distinct-exit-codes") if command == "diff" && !distinct_exit_codes => {
+            Some("--version") if attached.is_none() => return version(),
+            Some("--json") if command == "diff" && !json && attached.is_none() => json = true,
+            Some("--sarif") if command == "diff" && !sarif && attached.is_none() => sarif = true,
+            Some("--sarif-source") if command == "diff" => {
+                sarif_source_argument(attached, &mut arguments, &mut sarif_source)?
+            }
+            Some("--distinct-exit-codes")
+                if command == "diff" && !distinct_exit_codes && attached.is_none() =>
+            {
                 distinct_exit_codes = true;
             }
             _ if arg != "-" && arg.as_encoded_bytes().starts_with(b"-") => {
@@ -781,6 +867,12 @@ fn saved_command(command: &str) -> Result<i32, String> {
             }
             _ => paths.push(PathBuf::from(arg)),
         }
+    }
+    if json && sarif {
+        return Err("--json and --sarif cannot be combined.".into());
+    }
+    if sarif_source.is_some() && !sarif {
+        return Err("--sarif-source requires --sarif.".into());
     }
     let expected = if command == "diff" { 2 } else { 1 };
     if paths.len() != expected {
@@ -800,16 +892,23 @@ fn saved_command(command: &str) -> Result<i32, String> {
     }
     let after: Report = read(&paths[1], "saved audit report", Duration::from_secs(30))?;
     let comparison = compare(&report, &after)?;
-    if json {
+    let exit_code = if distinct_exit_codes && !comparison.complete {
+        3
+    } else {
+        comparison.exit_code()
+    };
+    if sarif {
+        write_json(
+            &sarif::Sarif::comparison(&comparison, exit_code, &paths)?
+                .with_source(sarif_source.as_deref())?,
+            &mut stdout,
+        )?;
+    } else if json {
         write_json(&comparison, &mut stdout)?;
     } else {
         write_text(&display_comparison(&comparison), &mut stdout)?;
     }
-    Ok(if distinct_exit_codes && !comparison.complete {
-        3
-    } else {
-        comparison.exit_code()
-    })
+    Ok(exit_code)
 }
 
 fn orphans_command() -> Result<i32, String> {
@@ -817,6 +916,8 @@ fn orphans_command() -> Result<i32, String> {
     let mut docker_path = None;
     let mut timeout = None;
     let mut json = false;
+    let mut sarif = false;
+    let mut sarif_source = None;
     let mut arguments = env::args_os().skip(2);
     while let Some(arg) = arguments.next() {
         let (option, attached) = option_parts(&arg);
@@ -829,6 +930,10 @@ fn orphans_command() -> Result<i32, String> {
             }
             Some("--version") if attached.is_none() => return version(),
             Some("--json") if attached.is_none() && !json => json = true,
+            Some("--sarif") if attached.is_none() && !sarif => sarif = true,
+            Some("--sarif-source") => {
+                sarif_source_argument(attached, &mut arguments, &mut sarif_source)?
+            }
             Some("--timeout") => {
                 let seconds = attached
                     .map(OsStr::to_os_string)
@@ -863,12 +968,15 @@ fn orphans_command() -> Result<i32, String> {
             }
         }
     }
+    if json && sarif {
+        return Err("--json and --sarif cannot be combined.".into());
+    }
+    if sarif_source.is_some() && !sarif {
+        return Err("--sarif-source requires --sarif.".into());
+    }
     let timeout = timeout.unwrap_or(Duration::from_secs(30));
-    let before: Report = read(
-        &report_path.ok_or("orphans requires one saved live audit report.")?,
-        "saved audit report",
-        timeout,
-    )?;
+    let report_path = report_path.ok_or("orphans requires one saved live audit report.")?;
+    let before: Report = read(&report_path, "saved audit report", timeout)?;
     let docker = docker::Docker::new(
         docker_path
             .as_deref()
@@ -877,7 +985,13 @@ fn orphans_command() -> Result<i32, String> {
     )?;
     let report = orphans::collect(&before, &docker)?;
     let mut stdout = io::stdout().lock();
-    if json {
+    if sarif {
+        write_json(
+            &sarif::Sarif::orphans(&report, report.exit_code(), &report_path)?
+                .with_source(sarif_source.as_deref())?,
+            &mut stdout,
+        )?;
+    } else if json {
         write_json(&report, &mut stdout)?;
     } else {
         write_text(&report.display(), &mut stdout)?;
@@ -908,6 +1022,18 @@ fn run() -> Result<i32, String> {
     };
     if args.version {
         return version();
+    }
+    if let Some(code) = &args.explain {
+        let metadata = volhint::findings::lookup(&code.to_ascii_uppercase())
+            .ok_or("Unknown finding code. Use a supported VH finding code from the reference.")?;
+        write_text(
+            &format!(
+                "{} ({}): {}\n\n{}\n",
+                metadata.code, metadata.level, metadata.title, metadata.explanation
+            ),
+            &mut io::stdout().lock(),
+        )?;
+        return Ok(0);
     }
     let timeout = args.timeout.unwrap_or(Duration::from_secs(30));
     let mut report = if args.live {
@@ -959,8 +1085,26 @@ fn run() -> Result<i32, String> {
             }
         }
     }
+    let exit_code = if args.distinct_exit_codes && !report.complete {
+        3
+    } else {
+        assessment
+            .as_ref()
+            .map_or_else(|| report.exit_code(), |summary| summary.exit_code(&report))
+    };
     let mut stdout = io::stdout().lock();
-    if args.json {
+    if args.sarif {
+        let sources = if args.live {
+            sarif::compose_sources(&args.files)?
+        } else {
+            vec![args.compose.as_ref().expect("validated arguments").clone()]
+        };
+        write_json(
+            &sarif::Sarif::new(&report, assessment.as_ref(), exit_code, &sources)?
+                .with_source(args.sarif_source.as_deref())?,
+            &mut stdout,
+        )?;
+    } else if args.json {
         if let Some(summary) = &assessment {
             write_json(
                 &BaselineAudit {
@@ -983,13 +1127,7 @@ fn run() -> Result<i32, String> {
         }
         write_text(&text, &mut stdout)?;
     }
-    Ok(if args.distinct_exit_codes && !report.complete {
-        3
-    } else {
-        assessment
-            .as_ref()
-            .map_or_else(|| report.exit_code(), |summary| summary.exit_code(&report))
-    })
+    Ok(exit_code)
 }
 
 fn main() -> ExitCode {
@@ -1005,6 +1143,34 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_sarif_leaves_no_partial_output() {
+        let compose: Compose =
+            serde_json::from_str(include_str!("../tests/fixtures/shadowed-compose.json")).unwrap();
+        let images: Vec<Image> =
+            serde_json::from_str(include_str!("../tests/fixtures/images.json")).unwrap();
+        let mut report = volhint::audit(&compose, &images, None);
+        report.findings[0].message = "x".repeat(volhint::limits::MAX_REPORT_BYTES as usize);
+        let mut output = Vec::new();
+        assert!(
+            write_json(
+                &sarif::Sarif::new(
+                    &report,
+                    None,
+                    report.exit_code(),
+                    &[PathBuf::from(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/tests/fixtures/shadowed-compose.json"
+                    ))]
+                )
+                .unwrap(),
+                &mut output
+            )
+            .is_err()
+        );
+        assert!(output.is_empty());
+    }
 
     #[test]
     fn oversized_json_leaves_no_partial_output() {

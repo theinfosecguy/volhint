@@ -81,7 +81,7 @@ fn windows_host_replays_compare_and_apply_baselines_across_drive_slashes() {
         assert!(original.complete);
         original.validate_snapshot().unwrap();
         assert_eq!(original.findings.len(), 1);
-        assert_eq!(original.findings[0].code, "CSA002");
+        assert_eq!(original.findings[0].code, "VH002");
         let current = replay(equivalent, equivalent, false);
         assert!(current.complete);
         assert_eq!(compare(&original, &current).unwrap().exit_code(), 0);
@@ -115,7 +115,7 @@ fn windows_source_ambiguity_stays_incomplete_in_either_evidence_side() {
                 report
                     .findings
                     .iter()
-                    .any(|finding| finding.code == "CSA007")
+                    .any(|finding| finding.code == "VH007")
             );
             assert!(Baseline::from_report(&report).is_err());
         }
@@ -217,7 +217,7 @@ fn desktop_metadata_proves_rewritten_bind_declarations_without_aliasing_linux_so
         let report = audit_with_daemon_info(&compose, &images, Some(&containers), Some(&metadata));
         assert_eq!(report.exit_code(), 1, "{kind}");
         assert_eq!(report.findings.len(), 1, "{kind}");
-        assert_eq!(report.findings[0].code, "CSA003");
+        assert_eq!(report.findings[0].code, "VH003");
         assert_eq!(
             report.services[0].containers[0].mounts[2].source.as_deref(),
             Some("/Users/fixture/entry")
@@ -247,7 +247,7 @@ fn desktop_metadata_proves_rewritten_bind_declarations_without_aliasing_linux_so
                 report
                     .findings
                     .iter()
-                    .any(|finding| finding.code == "CSA005"),
+                    .any(|finding| finding.code == "VH005"),
                 "{kind} {os:?}"
             );
         }
@@ -273,7 +273,7 @@ fn desktop_metadata_proves_rewritten_bind_declarations_without_aliasing_linux_so
                 report
                     .findings
                     .iter()
-                    .any(|finding| finding.code == "CSA005"),
+                    .any(|finding| finding.code == "VH005"),
                 "{kind} {change}"
             );
         }

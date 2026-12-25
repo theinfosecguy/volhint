@@ -23,7 +23,7 @@ fn shared_image_fanout_stops_with_visible_warnings_and_incomplete_evidence() {
     assert_eq!(report.exit_code(), 2);
     assert!(report.services.len() < 20_000);
     assert_eq!(report.findings.len(), volhint::limits::MAX_FINDINGS + 1);
-    assert_eq!(report.findings[0].code, "CSA001");
+    assert_eq!(report.findings[0].code, "VH001");
     assert_eq!(report.findings.last().unwrap().level, "unknown");
     assert!(report.validate_snapshot().is_ok());
 }
@@ -49,7 +49,7 @@ fn ordinary_shared_images_keep_complete_inventory() {
         report
             .findings
             .iter()
-            .all(|finding| finding.code == "CSA001")
+            .all(|finding| finding.code == "VH001")
     );
 }
 

@@ -20,7 +20,7 @@ spec.loader.exec_module(runner)
 
 def workflow_report():
     services, findings = [], []
-    for name, code in [('anonymous', 'CSA003'), ('shadow', 'CSA002')]:
+    for name, code in [('anonymous', 'VH003'), ('shadow', 'VH002')]:
         mount = {'type': 'volume', 'source': f'{name}-volume', 'target': '/data/db',
                  'classification': 'anonymous_volume', 'read_only': False}
         services.append({'service': name, 'image': 'fixture:1', 'image_id': 'sha256:fixture',
@@ -30,7 +30,7 @@ def workflow_report():
                                          'image': 'sha256:fixture', 'mounts': [mount]}]})
         findings.append({'service': name, 'code': code, 'level': 'warning',
                          'target': '/data/db', 'message': 'Fixture warning'})
-    return {'schema_version': 4, 'tool_version': '0.2.0', 'project_name': 'fixture',
+    return {'schema_version': 5, 'tool_version': '0.2.0', 'project_name': 'fixture',
             'daemon_id': 'fixture-daemon', 'complete': True, 'actual_mounts_requested': True,
             'services': services, 'findings': findings}
 
@@ -94,7 +94,7 @@ class WorkflowOracleUnitTests(unittest.TestCase):
             service = before['services'][0]
             if target == '/data':
                 service['configured_mounts'] = []
-                before['findings'][0]['code'] = 'CSA002'
+                before['findings'][0]['code'] = 'VH002'
             service['configured_mounts'].append({
                 'type': 'bind', 'source': '/host/token', 'target': target,
                 'read_only': True, 'declaration': {'kind': 'secret', 'source': 'token'}})
@@ -114,7 +114,7 @@ class WorkflowOracleUnitTests(unittest.TestCase):
                 after['services'][0]['containers'][0]['mounts'][0][field] = value
                 if field == 'target':
                     after['complete'] = False
-                    after['findings'].append({'service': 'anonymous', 'code': 'CSA006',
+                    after['findings'].append({'service': 'anonymous', 'code': 'VH006',
                         'level': 'unknown', 'target': '/data/db', 'message': 'Expected mount absent'})
                 self.assertEqual(runner.expected_baseline_summary(before, after), {
                     'existing_warnings': 1, 'new_warnings': 1, 'stale_warnings': 1})
@@ -167,7 +167,7 @@ class WorkflowOracleUnitTests(unittest.TestCase):
         after['services'][0]['configured_mounts'].append({
             'type': 'bind', 'source': '/host/logs', 'target': '/logs', 'read_only': False})
         after['complete'] = False
-        after['findings'].append({'service': 'aux', 'code': 'CSA004', 'level': 'unknown',
+        after['findings'].append({'service': 'aux', 'code': 'VH004', 'level': 'unknown',
                                   'target': None, 'message': 'Missing auxiliary image'})
         self.assertEqual(runner.expected_baseline_summary(before, after), {
             'existing_warnings': 2, 'new_warnings': 0, 'stale_warnings': 0})
@@ -189,7 +189,7 @@ class WorkflowOracleUnitTests(unittest.TestCase):
                 after = json.loads(json.dumps(left))
                 after['services'][0]['containers'][0]['mounts'][0]['source'] = source + '-changed'
                 self.assertEqual(runner.expected_baseline_summary(left, after)['new_warnings'], 1)
-        before['findings'][0].update(code='CSA005', target=None)
+        before['findings'][0].update(code='VH005', target=None)
         after = json.loads(json.dumps(before))
         after['services'][0]['containers'][0]['image'] = 'sha256:new-drift'
         self.assertEqual(runner.expected_baseline_summary(before, after)['new_warnings'], 1)

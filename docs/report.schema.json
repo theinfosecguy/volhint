@@ -1,0 +1,549 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/theinfosecguy/volhint/main/docs/report.schema.json",
+  "title": "Volhint audit report schema 5",
+  "description": "Current --json audit output. Saved-report readers also support legacy schemas 1, 2, 3 and 4 and CSA finding aliases; those are not current output. An incomplete audit may retain malformed evidence in findings. This schema describes output structure, not persistence safety or all saved-snapshot validation rules.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": 5
+    },
+    "tool_version": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "project_name": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "daemon_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "complete": {
+      "type": "boolean"
+    },
+    "actual_mounts_requested": {
+      "type": "boolean"
+    },
+    "services": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/service"
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/finding"
+      },
+      "maxItems": 100001
+    },
+    "baseline_summary": {
+      "$ref": "#/$defs/baselineSummary"
+    }
+  },
+  "required": [
+    "schema_version",
+    "tool_version",
+    "project_name",
+    "daemon_id",
+    "complete",
+    "actual_mounts_requested",
+    "services",
+    "findings"
+  ],
+  "$defs": {
+    "service": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "service": {
+          "type": "string"
+        },
+        "image": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "image_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "image_volumes": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "configured_mounts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/declaredMount"
+          }
+        },
+        "containers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/container"
+          }
+        },
+        "volumes_from": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "copied_files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/copiedFile"
+          },
+          "maxItems": 100000
+        }
+      },
+      "required": [
+        "service",
+        "image",
+        "image_volumes",
+        "configured_mounts",
+        "containers"
+      ]
+    },
+    "declaredMount": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "type": "string"
+        },
+        "source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "type": "string"
+        },
+        "read_only": {
+          "type": "boolean"
+        },
+        "resolved_source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "declaration": {
+          "$ref": "#/$defs/declaration"
+        },
+        "volume": {
+          "$ref": "#/$defs/volumeOptions"
+        }
+      },
+      "required": [
+        "type",
+        "source",
+        "target",
+        "read_only"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "declaration"
+            ]
+          },
+          "then": {
+            "properties": {
+              "type": {
+                "const": "bind"
+              },
+              "read_only": {
+                "const": true
+              }
+            }
+          }
+        }
+      ]
+    },
+    "volumeOptions": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "subpath": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "subpath"
+      ]
+    },
+    "declaration": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "secret",
+            "config"
+          ]
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_.-]+$"
+        }
+      },
+      "required": [
+        "kind",
+        "source"
+      ]
+    },
+    "container": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "image": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mounts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/observedMount"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "mounts"
+      ]
+    },
+    "observedMount": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "type": "string"
+        },
+        "source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "type": "string"
+        },
+        "classification": {
+          "enum": [
+            "bind",
+            "tmpfs",
+            "named_volume",
+            "anonymous_volume",
+            "explicit_or_reused_volume",
+            "volume_origin_unknown",
+            "unsupported"
+          ]
+        },
+        "read_only": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "subpath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "source",
+        "target",
+        "classification"
+      ]
+    },
+    "finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "enum": [
+            "VH001",
+            "VH002",
+            "VH003",
+            "VH004",
+            "VH005",
+            "VH006",
+            "VH007",
+            "VH100"
+          ]
+        },
+        "level": {
+          "enum": [
+            "warning",
+            "unknown",
+            "info"
+          ]
+        },
+        "service": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "container": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "baseline_status": {
+          "enum": [
+            "reviewed",
+            "new"
+          ]
+        }
+      },
+      "required": [
+        "code",
+        "level",
+        "service",
+        "target",
+        "message"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "VH001",
+                  "VH002",
+                  "VH003",
+                  "VH005"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "level": {
+                "const": "warning"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "VH004",
+                  "VH006",
+                  "VH007"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "level": {
+                "const": "unknown"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "enum": [
+                  "VH100"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "level": {
+                "const": "info"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "baseline_status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "level": {
+                "const": "warning"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "baselineSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "existing_warnings": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "new_warnings": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "stale_warnings": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "existing_warnings",
+        "new_warnings",
+        "stale_warnings"
+      ]
+    },
+    "copiedFile": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "declaration": {
+          "$ref": "#/$defs/declaration"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "declaration",
+        "target"
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "complete": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "services": {
+            "type": "array",
+            "items": {
+              "properties": {
+                "image_volumes": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "configured_mounts": {
+                  "type": "array",
+                  "items": {
+                    "properties": {
+                      "type": {
+                        "enum": [
+                          "bind",
+                          "volume",
+                          "tmpfs"
+                        ]
+                      }
+                    }
+                  }
+                },
+                "containers": {
+                  "type": "array",
+                  "items": {
+                    "properties": {
+                      "mounts": {
+                        "type": "array",
+                        "items": {
+                          "properties": {
+                            "classification": {
+                              "not": {
+                                "enum": [
+                                  "unsupported",
+                                  "volume_origin_unknown"
+                                ]
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "minItems": 1
+          },
+          "findings": {
+            "type": "array",
+            "items": {
+              "properties": {
+                "level": {
+                  "enum": [
+                    "warning",
+                    "info"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

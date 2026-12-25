@@ -13,7 +13,7 @@ impl Report {
     /// Checks saved-report structure, including incomplete reports. Raw malformed
     /// audit evidence may be reported, but is not suitable for a saved snapshot.
     pub fn validate_snapshot(&self) -> Result<(), String> {
-        if !matches!(self.schema_version, 1..=4) {
+        if !matches!(self.schema_version, 1..=5) {
             return Err("Unsupported report schema version.".to_owned());
         }
         if self.project_name.as_deref().is_some_and(|name| {
@@ -51,9 +51,7 @@ impl Report {
             .findings
             .iter()
             .filter(|finding| {
-                finding.code == "CSA007"
-                    && finding.level == "unknown"
-                    && finding.container.is_none()
+                finding.code == "VH007" && finding.level == "unknown" && finding.container.is_none()
             })
             .filter_map(|finding| Some((finding.service.as_deref()?, finding.target.as_deref()?)))
             .collect();
@@ -202,12 +200,10 @@ impl Report {
             return Err("Complete snapshot contains no services.".to_owned());
         }
         for finding in &self.findings {
-            let expected = match finding.code.as_str() {
-                "CSA001" | "CSA002" | "CSA003" | "CSA005" => "warning",
-                "CSA004" | "CSA006" | "CSA007" => "unknown",
-                "CSA100" => "info",
-                _ => return Err("Snapshot contains an unsupported finding code.".to_owned()),
-            };
+            let expected = crate::findings::lookup(&finding.code)
+                .filter(|metadata| metadata.code == finding.code)
+                .ok_or("Snapshot contains an unsupported finding code.")?
+                .level;
             if finding.level != expected || (self.complete && finding.level == "unknown") {
                 return Err("Snapshot finding level is inconsistent with its evidence.".to_owned());
             }

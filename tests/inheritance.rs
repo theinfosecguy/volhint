@@ -351,13 +351,13 @@ fn anonymous_and_reused_origins_follow_source_creation_evidence() {
         report
             .findings
             .iter()
-            .any(|finding| finding.code == "CSA003" && finding.service.as_deref() == Some("app"))
+            .any(|finding| finding.code == "VH003" && finding.service.as_deref() == Some("app"))
     );
     assert!(
         !report
             .findings
             .iter()
-            .any(|finding| finding.code == "CSA001")
+            .any(|finding| finding.code == "VH001")
     );
     actual[0]["HostConfig"]["Mounts"][0]["Source"] = json!("created-data");
     let report = inspect(desired, Some(actual));
@@ -437,7 +437,7 @@ fn inherited_volume_origins_require_actual_links_while_direct_mounts_keep_their_
                         .findings
                         .iter()
                         .any(|finding| finding.service.as_deref() == Some("app")
-                            && finding.code == "CSA003")
+                            && finding.code == "VH003")
                 );
             }
             if links != "proved" {
@@ -446,7 +446,7 @@ fn inherited_volume_origins_require_actual_links_while_direct_mounts_keep_their_
                         .findings
                         .iter()
                         .any(|finding| finding.service.as_deref() == Some("app")
-                            && finding.code == "CSA006"
+                            && finding.code == "VH006"
                             && finding.target.as_deref() == Some("/data"))
                 );
             }
@@ -521,7 +521,7 @@ fn missing_external_sources_and_ambiguous_service_replicas_stay_unknown() {
         assert_eq!(report.exit_code(), 2, "{reference}");
         assert!(
             !report.findings.iter().any(
-                |finding| finding.code == "CSA001" && finding.service.as_deref() == Some("app")
+                |finding| finding.code == "VH001" && finding.service.as_deref() == Some("app")
             )
         );
     }
@@ -621,7 +621,7 @@ fn direct_mounts_override_inheritance_and_mode_changes_still_warn() {
         report
             .findings
             .iter()
-            .any(|finding| finding.code == "CSA005" && finding.service.as_deref() == Some("app"))
+            .any(|finding| finding.code == "VH005" && finding.service.as_deref() == Some("app"))
     );
 }
 
@@ -703,7 +703,7 @@ fn targetless_drift_reviews_follow_inherited_reference_intent() {
     let original = inspect(configured.clone(), Some(actual.clone()));
     assert_eq!(original.exit_code(), 1);
     assert_eq!(original.findings.len(), 1);
-    assert_eq!(original.findings[0].code, "CSA005");
+    assert_eq!(original.findings[0].code, "VH005");
     assert!(original.findings[0].target.is_none());
     let baseline = Baseline::from_report(&original).unwrap();
     assert_eq!(baseline.apply(&original).unwrap().existing_warnings, 1);
@@ -826,7 +826,7 @@ fn preflight_inheritance_preserves_anonymous_warnings_and_unresolved_sources() {
         report
             .findings
             .iter()
-            .any(|finding| finding.code == "CSA003" && finding.service.as_deref() == Some("app"))
+            .any(|finding| finding.code == "VH003" && finding.service.as_deref() == Some("app"))
     );
     for change in ["missing", "external", "cycle", "image", "subpath"] {
         let mut configured = desired();
@@ -847,13 +847,13 @@ fn preflight_inheritance_preserves_anonymous_warnings_and_unresolved_sources() {
         assert_eq!(report.exit_code(), 2, "{change}");
         assert!(
             report.findings.iter().any(
-                |finding| finding.code == "CSA007" && finding.service.as_deref() == Some("app")
+                |finding| finding.code == "VH007" && finding.service.as_deref() == Some("app")
             ),
             "{change}"
         );
         assert!(
             !report.findings.iter().any(
-                |finding| finding.code == "CSA001" && finding.service.as_deref() == Some("app")
+                |finding| finding.code == "VH001" && finding.service.as_deref() == Some("app")
             ),
             "{change}"
         );
@@ -909,13 +909,13 @@ fn preflight_tmpfs_source_override_does_not_inherit_hidden_storage() {
         report
             .findings
             .iter()
-            .any(|finding| finding.code == "CSA001" && finding.service.as_deref() == Some("app"))
+            .any(|finding| finding.code == "VH001" && finding.service.as_deref() == Some("app"))
     );
     assert!(
         !report
             .findings
             .iter()
-            .any(|finding| finding.code == "CSA003" && finding.service.as_deref() == Some("app"))
+            .any(|finding| finding.code == "VH003" && finding.service.as_deref() == Some("app"))
     );
 }
 
@@ -942,7 +942,7 @@ fn unresolved_sources_do_not_hide_known_inherited_reference_changes() {
             assert_eq!(app(report).volumes_from, [reference]);
             assert!(app(report).configured_mounts.is_empty());
             assert!(report.findings.iter().any(
-                |finding| finding.code == "CSA007" && finding.service.as_deref() == Some("app")
+                |finding| finding.code == "VH007" && finding.service.as_deref() == Some("app")
             ));
             assert!(Baseline::from_report(report).is_err());
             report.validate_snapshot().unwrap();

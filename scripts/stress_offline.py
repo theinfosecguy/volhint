@@ -74,7 +74,7 @@ def unique_rows(rows, key):
 
 def validate_report(report, supplied):
     require(isinstance(report, dict), "report must be an object")
-    require(type(report.get("schema_version")) is int and report["schema_version"] == 4,
+    require(type(report.get("schema_version")) is int and report["schema_version"] == 5,
             "unexpected report schema version")
     require(isinstance(report.get("tool_version"), str) and report["tool_version"],
             "missing tool version")
@@ -149,7 +149,7 @@ def run_case(binary, name, service_count, mounts_per_service):
     started = None
     try:
         supplied = inputs(service_count, mounts_per_service)
-        with tempfile.TemporaryDirectory(prefix="compose-storage-stress-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="volhint-offline-stress-") as temporary:
             directory = Path(temporary)
             command = [str(binary)]
             for kind, value in supplied.items():

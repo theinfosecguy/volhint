@@ -230,7 +230,7 @@ fn omitted_or_incomplete_deployed_evidence_never_invents_removals() {
         after["services"][0]["containers"] = json!([]);
         if requested {
             after["complete"] = json!(false);
-            after["findings"] = json!([{"code":"CSA006","level":"unknown","service":"db","target":null,"message":"Missing mounts."}]);
+            after["findings"] = json!([{"code":"VH006","level":"unknown","service":"db","target":null,"message":"Missing mounts."}]);
         }
         let result = compare(&before, &report(after)).unwrap();
         assert_eq!(result.exit_code(), 2);

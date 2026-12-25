@@ -132,7 +132,7 @@ fn baseline_changes_exit_status_without_hiding_findings_or_changed_storage() {
     let output = audit(None, Some(&baseline));
     assert_eq!(output.status.code(), Some(0));
     let assessed: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(assessed["findings"][0]["code"], "CSA002");
+    assert_eq!(assessed["findings"][0]["code"], "VH002");
     assert_eq!(assessed["baseline_summary"]["existing_warnings"], 1);
     assert_eq!(assessed["baseline_summary"]["new_warnings"], 0);
     let mut containers: Value =
@@ -149,7 +149,7 @@ fn baseline_changes_exit_status_without_hiding_findings_or_changed_storage() {
     assert_eq!(output.status.code(), Some(1));
     let assessed: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(assessed["baseline_summary"]["new_warnings"], 1);
-    assert_eq!(assessed["findings"][0]["code"], "CSA002");
+    assert_eq!(assessed["findings"][0]["code"], "VH002");
 }
 
 #[test]
@@ -252,8 +252,8 @@ fn incomplete_baseline_audits_retain_the_full_report_and_unknown_exit() {
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.contains("[warning CSA002 new]"));
-    assert!(text.contains("[unknown CSA006]"));
+    assert!(text.contains("[warning VH002 new]"));
+    assert!(text.contains("[unknown VH006]"));
 }
 
 #[test]
@@ -280,7 +280,7 @@ fn human_baseline_audits_mark_each_reviewed_warning() {
     assert!(
         String::from_utf8(output.stdout)
             .unwrap()
-            .contains("[warning CSA002 reviewed]")
+            .contains("[warning VH002 reviewed]")
     );
 }
 

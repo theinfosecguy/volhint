@@ -16,7 +16,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 DOCKER = ['docker']
 SERVICES = ['shadow', 'named', 'bind', 'anonymous', 'tmpfs']
-LABEL = 'utility-stress-run'
+LABEL = 'volhint-live-run'
 
 
 def write_json(path, value):
@@ -57,7 +57,7 @@ def review_context(service, code, target):
     covers = lambda path: target == path or target.startswith(path.rstrip('/') + '/')
     configured = {m['target']: m for m in service['configured_mounts']}
     parent = max((path for path in configured if covers(path)), key=len, default=None)
-    relevant = {target, parent} if code in ('CSA001', 'CSA002') else {target}
+    relevant = {target, parent} if code in ('VH001', 'VH002') else {target}
     drift = set()
     for container in service['containers']:
         for mount in container['mounts']:
@@ -151,8 +151,8 @@ def expected_comparison(before, after):
 class Experiment:
     def __init__(self, audit, artifacts, base_image):
         self.run_id = uuid.uuid4().hex[:12]
-        self.project = f'utility-stress-{self.run_id}'
-        self.image = f'utility-stress-volume:{self.run_id}'
+        self.project = f'volhint-live-{self.run_id}'
+        self.image = f'volhint-live-volume:{self.run_id}'
         self.art = artifacts / f'docker-live-{self.run_id}'
         self.base_image = base_image
         self.art.mkdir(parents=True, mode=0o700)
@@ -356,7 +356,7 @@ class Experiment:
             assert f'stress-sentinel-{self.run_id}' not in result.stdout + result.stderr
             assert result.returncode == 1, f'{stage} {mode}: expected warning status, got {result.returncode}'
             report = json.loads(result.stdout)
-            assert report['schema_version'] == 4 and type(report['schema_version']) is int
+            assert report['schema_version'] == 5 and type(report['schema_version']) is int
             assert report['tool_version'] == self.result['tool_version']
             assert report['project_name'] == self.project
             assert report['daemon_id'] == (self.result['daemon_id'] if mode == 'live' else None)
@@ -365,8 +365,8 @@ class Experiment:
                        for mount in container['mounts']), 'Noncanonical observed mount type'
             assert report['complete'] is True
             assert {(f['service'], f['code'], f['level']) for f in report['findings']} == {
-                ('shadow', 'CSA002', 'warning'), ('anonymous', 'CSA003', 'warning'),
-                ('tmpfs', 'CSA100', 'info'),
+                ('shadow', 'VH002', 'warning'), ('anonymous', 'VH003', 'warning'),
+                ('tmpfs', 'VH100', 'info'),
             }, f'{stage} {mode}: unexpected/missing finding'
             audits[mode] = report
         offline_evidence = dict(audits['offline'], daemon_id=audits['live']['daemon_id'])

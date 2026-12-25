@@ -26,9 +26,10 @@ same order. `-p`/`--project-name`, `--profile`, `--env-file`, and
 including build-only image resolution. Repeat `--profile` and `--env-file` in
 Compose order; project name and directory accept one value each. All commands
 inherit the same working directory and `PWD`. These options require `--live`.
-Omit `--json` for a readable inventory that names the resolved Compose project.
-If no deployed container matches a service, check the selected project, profiles
-and Docker context. `--help` or `-h` prints usage
+Choose `--json` for audit JSON or `--sarif` for SARIF 2.1.0; the two flags are
+mutually exclusive. Omit both for a readable inventory that names the resolved
+Compose project. If no deployed container matches a service, check the selected
+project, profiles and Docker context. `--help` or `-h` prints usage
 and the installed version. `--version` prints only the installed version.
 Invoking `volhint` without arguments prints usage and exits 0. Long options that
 accept values also accept `--option=value`, including paths with spaces and `=`.
@@ -74,7 +75,7 @@ The resulting report records the resolved reference and inspected image ID.
 This does not establish that the local image matches the current build context.
 
 Each distinct local image is inspected separately. Unavailable image metadata
-produces a service-level `CSA004` naming the image; other services are still
+produces a service-level `VH004` naming the image; other services are still
 audited, and the report exits 2. Failed inspection output is discarded and daemon
 identity is checked again and must match. Collection ends with another matching
 identity check, so switching Docker daemons discards the collected evidence. Malformed output, collection failures, and timeouts
@@ -134,16 +135,21 @@ option name.
 
 | Code | Meaning |
 | --- | --- |
-| `CSA001` | Image-declared volume has no exact explicit mount. |
-| `CSA002` | Image-declared child volume hides part of a parent mount. |
-| `CSA003` | Compose requests an anonymous volume, or container evidence proves one is deployed. |
-| `CSA004` | Required image metadata is unavailable. |
-| `CSA005` | Observed mount or image differs from the supplied desired configuration. |
-| `CSA006` | Evidence is missing, unassociated, or insufficient to assess a mount. |
-| `CSA007` | Unsupported or ambiguous configuration. |
-| `CSA100` | Explicit tmpfs is intentionally transient. |
+| `VH001` | Image-declared volume has no exact explicit mount. |
+| `VH002` | Image-declared child volume hides part of a parent mount. |
+| `VH003` | Compose requests an anonymous volume, or container evidence proves one is deployed. |
+| `VH004` | Required image metadata is unavailable. |
+| `VH005` | Observed mount or image differs from the supplied desired configuration. |
+| `VH006` | Evidence is missing, unassociated, or insufficient to assess a mount. |
+| `VH007` | Unsupported or ambiguous configuration. |
+| `VH100` | Explicit tmpfs is intentionally transient. |
 
-When an image volume lacks an exact or parent mount, `CSA001` also names one
+Saved reports and baselines using the earlier `CSA001`–`CSA007` and `CSA100` codes
+still load. They are normalized to `VH` codes before validation, comparison and
+baseline matching; new audit schema 5 and baseline schema 3 output uses `VH`
+codes. Earlier readers reject these versions before interpreting renamed codes.
+
+When an image volume lacks an exact or parent mount, `VH001` also names one
 configured child mount, if present. That child does not cover the image volume;
 the report chooses the first child target in lexical order.
 
@@ -160,7 +166,8 @@ Findings from deployed evidence name the affected container, using its ID when
 the name is empty. Their optional JSON `container` field preserves the raw
 identity. Service and image findings omit it; older saved reports still load.
 
-The JSON schema has `schema_version: 4`, `tool_version`, `project_name`, `daemon_id`, `complete`,
+The published [audit JSON schema](report.schema.json) describes current output
+with `schema_version: 5`, `tool_version`, `project_name`, `daemon_id`, `complete`,
 `actual_mounts_requested`, `services`, and `findings`. `complete` describes this
 check's evidence, not overall persistence safety. No deployed containers is a
 valid preflight state, and appears as an empty `containers` list. Without
@@ -176,15 +183,15 @@ normalized Compose name and can be null when unknown offline. Live reports recor
 the Docker daemon ID; offline reports have a null `daemon_id`. Observed mounts use
 `type`, matching configured mounts. Legacy schema 1 and 2 reports still load
 without provenance metadata. Saved reports accept observed `kind`; supplying
-both names is rejected. Schemas 3 and 4 validate provenance metadata. Known different daemon or
+both names is rejected. Schemas 3 and later validate provenance metadata. Known different daemon or
 project identities cannot be compared when both reports requested deployed
 evidence. Preflight-only reports can compare configuration across daemons; a
 known project name change is reported as a `project` change with an empty service
 field.
 
-New schema 2 baselines retain known project and daemon context and optional
-copied-file declarations. Schema 1 baselines still load with empty copied-file
-context. A known project change
+New schema 3 baselines retain known project and daemon context and optional
+copied-file declarations. Baseline schemas 1 and 2 still load; schema 1 uses empty
+copied-file context. A known project change
 requires reviewing warnings again. A known daemon change also requires review
 when both collections requested deployed evidence. Preflight and deployed reports
 can share reviewed logical warnings when their storage intent matches. Legacy
@@ -203,12 +210,86 @@ Schema 4 adds optional `services[].copied_files` entries containing only a
 `declaration` (`kind` and logical `source` key) and canonical `target`. These record
 inline config and environment config/secret copy intent. They establish no bind
 mount and do not verify copied-file presence, contents, ownership or mode.
-Nonempty copied-file metadata requires report schema 4 and baseline schema 2.
+Nonempty copied-file metadata requires at least report schema 4 and baseline schema 2.
 For file-backed mounts at an identical raw target, volumes take precedence over
 secrets, then configs. Repeated file-backed secret or config declarations use the last entry. Equivalent target
 spellings and duplicate explicit volume targets remain unknown.
 
-`volhint diff BEFORE.json AFTER.json [--json]` compares saved reports. Exit 1
+`volhint --explain VH002` prints the finding's meaning, severity and guidance
+without reading files or contacting Docker. ASCII letter case is ignored for `VH`
+and legacy `CSA` aliases;
+unknown codes exit 2. This standalone option cannot be combined with audit options.
+
+`--sarif` emits a [SARIF 2.1.0](https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/schemas/sarif-schema-2.1.0.json)
+log for either audit mode. Rules use the public finding codes. Warnings map to
+SARIF `warning`, information to `note`, and unknown evidence to `warning` with
+`properties.evidence_level: "unknown"`. Service, container and target context
+stay in result properties; container paths are not reported as source file
+locations. Service findings also carry a logical `services/SERVICE` location.
+A single Compose JSON or explicit live `-f` input supplies whole-file physical
+context. With multiple inputs, the primary location is logical and every file
+appears as related whole-input context; no result is assigned blindly to the first
+file. Stdin and live Compose discovery use logical context because normalized
+Compose output does not retain declaration file provenance. All known input files
+appear once in `artifacts`, including repeated diff operands. No source line
+numbers, snippets or declaration file associations are inferred. Paths resolve
+symlinks and percent-encode spaces, reserved characters and Unicode. Files within
+the working directory use relative URIs; files outside it use absolute file URIs.
+Paths must be valid Unicode.
+
+For audit, diff or orphan SARIF, `--sarif-source FILE` explicitly associates every
+result with an existing source file as its primary whole-file physical location;
+known analysis inputs remain related context. This option requires `--sarif`,
+rejects stdin and directories, and never reads or embeds source contents. The
+caller must select the file that supplies useful context, for example:
+
+```sh
+docker compose config --format json | volhint --compose - --images images.json \
+  --sarif --sarif-source compose.yaml
+volhint --live --sarif --sarif-source compose.yaml
+```
+
+GitHub uses only the first physical result location to display a code-scanning
+alert. Logical-only stdin, discovery and multiple-file results remain valid SARIF
+but do not supply a source alert location. An explicit source association supplies
+whole-file context; it does not establish pull-request line annotations, which
+require source lines in the pull-request diff. Files must also be available to the
+consumer at the recorded path. See [GitHub SARIF support](https://docs.github.com/en/code-security/reference/code-scanning/sarif-files/sarif-support).
+Project/daemon context and a supplied baseline summary are run properties.
+Reviewed warnings remain visible at their original severity and carry standard
+`suppressions: [{"kind":"external","status":"accepted"}]` in addition to
+`properties.baseline_status`. Consumers decide how to apply suppressions; GitHub
+code scanning may require a separate alert dismissal and is not guaranteed to
+honor external suppressions. No hosted ingestion or dismissal is performed.
+Incomplete analysis sets
+`invocations[].executionSuccessful` to false and adds a warning notification;
+`invocations[].exitCode` matches the selected exit policy, including exit 3 for
+emitted incomplete reports with `--distinct-exit-codes`. Baseline validation errors
+still exit 2 without a report. The 64 MiB/100,000 finding limits are unchanged. JSON and SARIF
+are checked against the output byte limit before any bytes are emitted.
+
+The schema describes current audit output, including nullable metadata and an
+optional finding `container`. The saved-report reader additionally accepts schemas
+1, 2, 3 and 4, old observed mount `kind` fields and earlier `CSA` codes; these are legacy input
+formats rather than current output. Neither SARIF nor audit JSON contains raw
+inspect environment values or command lines; names and storage paths remain
+potentially sensitive.
+
+`volhint diff BEFORE.json AFTER.json [--json | --sarif]` compares saved reports.
+Diff SARIF uses rule `volhint/diff`, retains each complete change object in
+`properties.change`, and links added/changed evidence to the after report and
+removed evidence to the before report. Its run properties retain uncertainties.
+`volhint orphans REPORT.json --sarif` uses rule `volhint/orphan`, links captured
+volumes to the input report, and retains candidate count, project/daemon identity
+and uncertainties. Both modes preserve their existing exit policy and incomplete
+invocation status. Separate SARIF automation categories keep these operations
+separate from audit results. `--json` and `--sarif` are mutually exclusive.
+
+The self-contained output schemas are [audit](report.schema.json),
+[diff](diff.schema.json), [reviewed baseline](baseline.schema.json) and
+[orphans](orphans.schema.json). Their `$id` values identify raw JSON documents;
+validation does not require fetching another schema. They describe current
+output, while runtime readers retain the documented legacy input support. Exit 1
 means changes and exit 2 means invalid or incomparable evidence.
 `volhint baseline REPORT.json` emits a versioned reviewed-warning baseline.
 Add `--baseline FILE` to live or offline audits to fail on new warnings while
@@ -318,7 +399,7 @@ and 2 means unknown or failed evidence. See the [lineage workflow](workflows.md#
 - **Docker daemon access failed:** the read-only daemon-identity check could not
   reach the daemon. Check the Docker context, connection environment, and socket
   permissions before checking whether images exist locally.
-- **Image metadata unavailable (`CSA004`):** check `docker image inspect IMAGE`
+- **Image metadata unavailable (`VH004`):** check `docker image inspect IMAGE`
   for the named image. Images must already exist locally. A successful daemon
   check does not prove that each image can be inspected with your permissions.
 - **Exit 2 with a JSON report:** read the `unknown` findings and `complete` field.
