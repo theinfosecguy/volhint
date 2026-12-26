@@ -68,6 +68,32 @@ fn host_sources_support_drives_unc_and_linux_without_changing_container_paths() 
 }
 
 #[test]
+fn an_unsupported_configured_source_is_unknown_without_a_drift_warning() {
+    let at_data = |report: &Report, code: &str| {
+        report
+            .findings
+            .iter()
+            .any(|f| f.code == code && f.target.as_deref() == Some("/data"))
+    };
+    for configured in ["./pgdata", "relative", "C:data"] {
+        let report = replay(configured, "/host/pgdata", false);
+        assert_eq!(report.exit_code(), 2, "{configured}");
+        assert!(
+            at_data(&report, "VH007") && !at_data(&report, "VH005"),
+            "{configured}"
+        );
+        // What can still be compared is: the configured mount is read-write.
+        let report = replay(configured, "/host/pgdata", true);
+        assert!(
+            at_data(&report, "VH007") && at_data(&report, "VH005"),
+            "{configured}"
+        );
+    }
+    let report = replay("/host/other", "/host/pgdata", false);
+    assert!(!at_data(&report, "VH007") && at_data(&report, "VH005"));
+}
+
+#[test]
 fn windows_host_replays_compare_and_apply_baselines_across_drive_slashes() {
     for (configured, observed, equivalent) in [
         (r"c:\storage\data", "C:/storage/data/", r"c:\storage\data\"),
