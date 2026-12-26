@@ -82,6 +82,8 @@ pub(super) struct Inheritance<'a> {
     by_service: &'a BTreeMap<&'a str, Vec<&'a Container>>,
     service_by_container: BTreeMap<usize, (&'a str, &'a crate::Service)>,
     identities: BTreeMap<&'a str, Option<&'a Container>>,
+    /// Container IDs alone, with `None` for an ID supplied more than once.
+    ids: BTreeMap<&'a str, Option<&'a Container>>,
     cache: BTreeMap<usize, Resolution>,
     visiting: BTreeSet<usize>,
     pub used: BTreeSet<usize>,
@@ -101,7 +103,13 @@ impl<'a> Inheritance<'a> {
         desktop: bool,
     ) -> Self {
         let mut identities: BTreeMap<&str, Option<&Container>> = BTreeMap::new();
+        let mut ids: BTreeMap<&str, Option<&Container>> = BTreeMap::new();
         for container in containers {
+            if !container.id.is_empty() {
+                ids.entry(&container.id)
+                    .and_modify(|existing| *existing = None)
+                    .or_insert(Some(container));
+            }
             for identity in [
                 container.id.as_str(),
                 container.name.strip_prefix('/').unwrap_or(&container.name),
@@ -137,6 +145,7 @@ impl<'a> Inheritance<'a> {
             by_service,
             service_by_container,
             identities,
+            ids,
             cache: BTreeMap::new(),
             visiting: BTreeSet::new(),
             used: BTreeSet::new(),
@@ -170,10 +179,11 @@ impl<'a> Inheritance<'a> {
         }
     }
 
-    /// Finds the one container whose ID starts with this prefix, as Docker does for a link
-    /// that matches no full ID or name.
+    /// Finds the one container whose ID starts with this abbreviated ID, as Docker does for
+    /// a link that matches no full ID or name. Anything shorter than Docker's own short form
+    /// could as well be the name of a container that was not supplied.
     fn abbreviated(&self, prefix: &str) -> Option<&'a Container> {
-        if prefix.is_empty()
+        if prefix.len() < 12
             || !prefix
                 .bytes()
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -181,12 +191,11 @@ impl<'a> Inheritance<'a> {
             return None;
         }
         let mut matches = self
-            .identities
+            .ids
             .range(prefix..)
-            .take_while(|(identity, _)| identity.starts_with(prefix))
-            .filter_map(|(identity, container)| container.filter(|c| c.id == *identity));
-        let container = matches.next()?;
-        matches.next().is_none().then_some(container)
+            .take_while(|(id, _)| id.starts_with(prefix));
+        let (_, container) = matches.next()?;
+        matches.next().is_none().then_some(*container).flatten()
     }
 
     pub fn references<'b>(
