@@ -70,11 +70,11 @@ On macOS use `shasum -a 256 -c` for the check. The Windows archive is a `.zip`
 holding `volhint.exe`; compare `Get-FileHash -Algorithm SHA256` with its `.sha256`
 file. The executables are not notarized or Authenticode-signed.
 
-To build from a checkout instead, with Rust 1.88 or newer and Cargo's bin
-directory on `PATH`:
+With Rust 1.88 or newer and Cargo's bin directory on `PATH`, install from
+crates.io instead, or from a checkout with `--path .` in place of the name:
 
 ```sh
-cargo install --path . --locked
+cargo install volhint --locked
 ```
 
 Live inspection needs Docker with
