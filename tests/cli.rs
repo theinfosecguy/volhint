@@ -3260,9 +3260,9 @@ fn baseline_check_says_why_a_complete_report_cannot_be_reviewed() {
                 .output()
                 .unwrap();
             assert_eq!(output.status.code(), Some(2));
-            assert_eq!(
-                String::from_utf8_lossy(&output.stderr),
-                format!("volhint: {reason}\n")
+            // The reason is the last line; a scope note may precede it.
+            assert!(
+                String::from_utf8_lossy(&output.stderr).ends_with(&format!("volhint: {reason}\n"))
             );
             let Some(format) = format else {
                 assert!(String::from_utf8_lossy(&output.stdout).contains("Baseline: "));
