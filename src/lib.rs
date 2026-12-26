@@ -1273,6 +1273,13 @@ pub fn audit_with_daemon_info(
             let actual_inherited = if has_inherited {
                 match inheritance.resolve(container, &mut report) {
                     Ok(mounts) => Some(mounts),
+                    // The link check below reports a direct source that cannot be found.
+                    Err(reason)
+                        if !inheritance_unknown
+                            && inheritance.links(container, &mut report) == Err(reason) =>
+                    {
+                        None
+                    }
                     Err(reason) => {
                         report.finding("VH006", Some(name), Some(container_name), None, reason);
                         None

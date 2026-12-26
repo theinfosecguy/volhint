@@ -155,13 +155,38 @@ impl<'a> Inheritance<'a> {
 
     fn source(&self, reference: &Reference<'_>) -> Result<&'a Container, &'static str> {
         if reference.external {
-            self.identities.get(reference.source).copied().flatten().ok_or("A volumes_from container source is missing or ambiguous in supplied inspections.")
+            match self.identities.get(reference.source) {
+                Some(container) => *container,
+                None => self.abbreviated(reference.source),
+            }
+            .ok_or(
+                "A volumes_from container source is missing or ambiguous in supplied inspections.",
+            )
         } else {
             match self.by_service.get(reference.source).map(Vec::as_slice) {
                 Some([container]) => Ok(*container),
                 _ => Err("A volumes_from service source is missing or has ambiguous replicas."),
             }
         }
+    }
+
+    /// Finds the one container whose ID starts with this prefix, as Docker does for a link
+    /// that matches no full ID or name.
+    fn abbreviated(&self, prefix: &str) -> Option<&'a Container> {
+        if prefix.is_empty()
+            || !prefix
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return None;
+        }
+        let mut matches = self
+            .identities
+            .range(prefix..)
+            .take_while(|(identity, _)| identity.starts_with(prefix))
+            .filter_map(|(identity, container)| container.filter(|c| c.id == *identity));
+        let container = matches.next()?;
+        matches.next().is_none().then_some(container)
     }
 
     pub fn references<'b>(

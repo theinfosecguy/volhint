@@ -571,6 +571,48 @@ fn supplied_external_container_identities_are_used_without_project_name_guesses(
 }
 
 #[test]
+fn abbreviated_source_ids_resolve_when_unique_and_fail_once_otherwise() {
+    let source_id = format!("5a{}", "5".repeat(62));
+    let linked = |link: &str, extra: Option<(&str, &str)>| {
+        let mut actual = containers();
+        actual[0]["Id"] = json!(source_id);
+        actual[1]["HostConfig"]["VolumesFrom"] = json!([link]);
+        if let Some((id, name)) = extra {
+            let mut other = actual[0].clone();
+            other["Id"] = json!(id);
+            other["Name"] = json!(name);
+            other["Config"].as_object_mut().unwrap().remove("Labels");
+            actual.as_array_mut().unwrap().push(other);
+        }
+        inspect(desired(), Some(actual))
+    };
+    // `docker run --volumes-from` keeps the abbreviated ID the user typed.
+    for link in [&source_id[..12], &source_id[..2], &source_id[..]] {
+        assert_eq!(linked(&format!("{link}:rw"), None).exit_code(), 0, "{link}");
+    }
+    let other_id = format!("5a{}", "6".repeat(62));
+    for (link, extra) in [
+        // Two IDs share the prefix, the prefix matches no ID, or it is not an ID prefix at all.
+        ("5a", Some((other_id.as_str(), "/other"))),
+        ("5b", None),
+        ("5A5", None),
+        ("fixture-sou", None),
+    ] {
+        let report = linked(link, extra);
+        assert_eq!(report.exit_code(), 2, "{link}");
+        // The unresolved source is reported once for the container.
+        let unresolved = report.findings.iter().filter(|finding| {
+            finding.service.as_deref() == Some("app") && finding.target.is_none()
+        });
+        assert_eq!(unresolved.count(), 1, "{link}");
+    }
+    // A container with that exact name still takes precedence, as it does for Docker.
+    let named = linked("5a", Some(("f".repeat(64).as_str(), "/5a")));
+    assert_eq!(named.exit_code(), 1);
+    assert!(named.findings.iter().any(|finding| finding.code == "VH005"));
+}
+
+#[test]
 fn cycles_and_missing_deployed_link_evidence_are_incomplete() {
     let mut desired = desired();
     desired["services"]["source"]["volumes_from"] = json!(["app"]);
