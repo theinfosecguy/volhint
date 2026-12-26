@@ -3012,7 +3012,7 @@ fn baseline_json_partial_mount_evidence_keeps_disjoint_reviews_and_incomplete_ex
         assert_eq!(
             String::from_utf8_lossy(&output.stderr),
             if report["complete"] == true {
-                "volhint: This report cannot be checked against a baseline: Observed volume source is missing or invalid.\n"
+                "volhint: The baseline check cannot pass for this report: Observed volume source is missing or invalid.\n"
             } else {
                 ""
             }
@@ -3215,47 +3215,70 @@ fn timeout_stops_a_ready_descendant_from_writing_after_return() {
 #[test]
 fn baseline_check_says_why_a_complete_report_cannot_be_reviewed() {
     let directory = Temp::new();
-    let (compose, mut images) = baseline_scope_inputs();
+    let (compose, images) = baseline_scope_inputs();
     let original = baseline_cli_result(
         &mut baseline_cli_audit(&directory, &compose, &images, None, None),
         1,
     );
     let baseline = baseline_cli_file(&directory, &original);
-    // Without an image identity the report stays complete, but no review can be bound to it.
-    images[0].as_object_mut().unwrap().remove("Id");
-    let reason =
-        "This report cannot be checked against a baseline: Expected image identity is missing.";
-    let plain = baseline_cli_audit(&directory, &compose, &images, None, None)
-        .output()
-        .unwrap();
-    assert_eq!(plain.status.code(), Some(1));
-    assert!(plain.stderr.is_empty());
-    for format in ["--json", "--sarif"] {
-        let output = command()
-            .arg("--compose")
-            .arg(directory.0.join("compose.json"))
-            .arg("--images")
-            .arg(directory.0.join("images.json"))
-            .arg("--baseline")
-            .arg(&baseline)
-            .args([format, "--distinct-exit-codes"])
+    // Each report stays complete, but a review cannot be bound to what it leaves out.
+    let mut no_identity = images.clone();
+    no_identity[0].as_object_mut().unwrap().remove("Id");
+    let mut unresolved = compose.clone();
+    unresolved.as_object_mut().unwrap().remove("name");
+    unresolved["volumes"] = json!({"data":{}});
+    unresolved["services"]["aux"]["volumes"] =
+        json!([{"type":"volume","source":"data","target":"/aux"}]);
+    for (compose, images, reason) in [
+        (
+            &compose,
+            &no_identity,
+            "Expected image identity is missing.",
+        ),
+        (
+            &unresolved,
+            &images,
+            "Expected volume engine source is missing or invalid.",
+        ),
+    ] {
+        let reason = format!("The baseline check cannot pass for this report: {reason}");
+        let plain = baseline_cli_audit(&directory, compose, images, None, None)
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(2));
-        assert_eq!(
-            String::from_utf8_lossy(&output.stderr),
-            format!("volhint: {reason}\n")
-        );
-        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-        if format == "--sarif" {
-            let invocation = &value["runs"][0]["invocations"][0];
-            assert_eq!(invocation["executionSuccessful"], false);
+        assert_eq!(plain.status.code(), Some(1));
+        assert!(plain.stderr.is_empty());
+        for format in [None, Some("--json"), Some("--sarif")] {
+            let output = command()
+                .arg("--compose")
+                .arg(directory.0.join("compose.json"))
+                .arg("--images")
+                .arg(directory.0.join("images.json"))
+                .arg("--baseline")
+                .arg(&baseline)
+                .arg("--distinct-exit-codes")
+                .args(format)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2));
             assert_eq!(
-                invocation["toolExecutionNotifications"],
-                json!([{"level":"error","message":{"text":reason}}])
+                String::from_utf8_lossy(&output.stderr),
+                format!("volhint: {reason}\n")
             );
-        } else {
-            assert_eq!(value["complete"], true);
+            let Some(format) = format else {
+                assert!(String::from_utf8_lossy(&output.stdout).contains("Baseline: "));
+                continue;
+            };
+            let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+            if format == "--sarif" {
+                let invocation = &value["runs"][0]["invocations"][0];
+                assert_eq!(invocation["executionSuccessful"], false);
+                assert_eq!(
+                    invocation["toolExecutionNotifications"],
+                    json!([{"level":"error","message":{"text":reason}}])
+                );
+            } else {
+                assert_eq!(value["complete"], true);
+            }
         }
     }
 }

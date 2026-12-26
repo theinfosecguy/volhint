@@ -1092,15 +1092,21 @@ fn run() -> Result<i32, String> {
             .as_ref()
             .map_or_else(|| report.exit_code(), |summary| summary.exit_code(&report))
     };
-    // A complete report can still lack evidence a review depends on; say why the check fails.
+    // A complete report can still be one no review may be bound to; say why the check fails.
     let unreviewable = assessment
         .as_ref()
         .filter(|_| report.complete)
-        .and_then(|_| Baseline::from_report(&report).err());
-    if let Some(reason) = unreviewable {
+        .and_then(|_| {
+            report.validate_snapshot().err().or_else(|| {
+                Baseline::from_report(&report)
+                    .err()
+                    .map(|reason| reason.to_owned())
+            })
+        });
+    if let Some(reason) = &unreviewable {
         let _ = writeln!(
             io::stderr().lock(),
-            "{}: This report cannot be checked against a baseline: {reason}",
+            "{}: The baseline check cannot pass for this report: {reason}",
             env!("CARGO_PKG_NAME")
         );
     }
@@ -1113,7 +1119,7 @@ fn run() -> Result<i32, String> {
         };
         write_json(
             &sarif::Sarif::new(&report, assessment.as_ref(), exit_code, &sources)?
-                .with_failure(unreviewable)
+                .with_failure(unreviewable.as_deref())
                 .with_source(args.sarif_source.as_deref())?,
             &mut stdout,
         )?;

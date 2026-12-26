@@ -447,7 +447,7 @@ fn artifact_location(path: &Path, root: Option<&Path>) -> Result<ArtifactLocatio
 
 impl Sarif<'_> {
     /// Marks the run as failed for a reason that no finding carries.
-    pub(crate) fn with_failure(mut self, reason: Option<&'static str>) -> Self {
+    pub(crate) fn with_failure(mut self, reason: Option<&str>) -> Self {
         if let Some(reason) = reason {
             let invocation = &mut self.runs[0].invocations[0];
             invocation.execution_successful = false;
@@ -455,7 +455,7 @@ impl Sarif<'_> {
                 level: "error",
                 message: Message {
                     text: Cow::Owned(format!(
-                        "This report cannot be checked against a baseline: {reason}"
+                        "The baseline check cannot pass for this report: {reason}"
                     )),
                 },
             });
