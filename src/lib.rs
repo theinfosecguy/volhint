@@ -1,3 +1,14 @@
+//! Analysis behind the `volhint` command-line tool, which finds hidden Docker
+//! Compose volumes and storage drift.
+//!
+//! This library is public only so the executable and its integration tests can
+//! share it. It is not a supported API: any item may change or be removed in any
+//! release, including a patch release, without a deprecation period.
+//!
+//! The supported interfaces are the command line, its exit codes, and the JSON
+//! and SARIF outputs with their published schemas. See the
+//! [README](https://github.com/theinfosecguy/volhint#readme).
+
 pub mod baseline;
 mod inheritance;
 

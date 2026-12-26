@@ -137,5 +137,9 @@ Checks cover bind, volume, and tmpfs mounts in Linux containers. They cannot pro
 application writes or validate backups. Raw captured Docker JSON can contain
 secrets; reports omit environment values but include local names and paths.
 
+The supported interfaces are the command line, its exit codes, and the JSON and
+SARIF outputs with their schemas. The crate's Rust library is internal to the CLI
+and may change in any release.
+
 [Reference: offline inputs, findings, limits](docs/reference.md) ·
 [Contributing and testing](CONTRIBUTING.md) · [MIT license](LICENSE)
