@@ -3722,9 +3722,9 @@ fn saved_report_commands_follow_the_audit_option_rules() {
         let mut stalled = crate::command()
             .args(&arguments)
             .args(["--timeout", "1"])
-            .stdin(Stdio::piped())
-            .stderr(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
         let stdin = stalled.stdin.take();
@@ -3735,7 +3735,10 @@ fn saved_report_commands_follow_the_audit_option_rules() {
             String::from_utf8_lossy(&output.stderr),
             "volhint: Timed out reading saved audit report JSON input.\n"
         );
-        assert!(started.elapsed() < Duration::from_secs(20), "{arguments:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "{arguments:?}"
+        );
     }
     // A repeated output flag on orphans gets as far as reading the report.
     for format in ["--json", "--sarif"] {
