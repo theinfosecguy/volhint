@@ -4468,6 +4468,18 @@ fn diff_sarif_preserves_changes_exit_policy_and_operand_locations() {
             if removed { "removed" } else { "changed" }
         );
         assert_eq!(result["properties"]["change"]["area"], "configured_mount");
+        // The message and the logical location say where the change is.
+        assert_eq!(
+            result["message"]["text"],
+            format!(
+                "Storage inventory changed: configured_mount {} for service db, at /data.",
+                if removed { "removed" } else { "changed" }
+            )
+        );
+        assert_eq!(
+            result["locations"][0]["logicalLocations"],
+            json!([{"name":"db","fullyQualifiedName":"services/db","kind":"module"}])
+        );
         assert!(
             result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
                 .as_str()
@@ -4525,6 +4537,11 @@ fn diff_sarif_preserves_changes_exit_policy_and_operand_locations() {
             .as_array()
             .unwrap()
             .is_empty()
+    );
+    // A comparison has no unknown results; its notification points at the run properties.
+    assert_eq!(
+        log["runs"][0]["invocations"][0]["toolExecutionNotifications"][0]["message"]["text"],
+        "Analysis is incomplete; some requested evidence could not be assessed. See the uncertainties in the run properties."
     );
     let output = command()
         .arg("diff")
