@@ -851,6 +851,59 @@ fn actual_wrong_source_type_mode_or_missing_mount_is_reported() {
 }
 
 #[test]
+fn another_mount_at_an_uncovered_image_volume_is_drift() {
+    let desired = json!({"name":"fixture","services":{"db":{"image":"audit-fixture:1"}}});
+    let drift = |report: &Report| {
+        report
+            .findings
+            .iter()
+            .filter(|f| f.code == "VH005" && f.target.as_deref() == Some("/data/db"))
+            .count()
+    };
+    for (mount, host) in [
+        (
+            json!({"Type":"bind","Source":"/host/db","Destination":"/data/db","RW":true}),
+            json!({"Binds":["/host/db:/data/db:rw"]}),
+        ),
+        (
+            json!({"Type":"tmpfs","Destination":"/data/db","RW":true}),
+            json!({"Tmpfs":{"/data/db":""}}),
+        ),
+        (
+            json!({"Type":"volume","Name":"kept","Destination":"/data/db","RW":false}),
+            json!({"Binds":["kept:/data/db:ro"]}),
+        ),
+    ] {
+        let report = inspect(desired.clone(), Some(container(json!([mount]), host)));
+        assert_eq!(report.exit_code(), 1, "{:?}", report.findings.len());
+        assert_eq!(drift(&report), 1);
+        assert!(report.findings.iter().any(|f| f.code == "VH001"));
+    }
+    // The volumes Docker and Compose create or reuse here are what Compose asked for.
+    for (name, host) in [
+        ("anonymous", json!({})),
+        ("reused", json!({"Binds":["reused:/data/db:rw"]})),
+    ] {
+        let mut actual = container(
+            json!([{"Type":"volume","Name":name,"Destination":"/data/db","RW":true}]),
+            host,
+        );
+        actual[0]["Config"]["Volumes"] = json!({"/data/db":{}});
+        let report = inspect(desired.clone(), Some(actual));
+        assert_eq!((report.exit_code(), drift(&report)), (1, 0));
+    }
+    // A mount Compose does configure is compared by the existing check alone.
+    let report = inspect(
+        compose(json!([{"type":"bind","source":"/host/db","target":"/data/db"}])),
+        Some(container(
+            json!([{"Type":"bind","Source":"/host/db","Destination":"/data/db","RW":true}]),
+            json!({"Binds":["/host/db:/data/db:rw"]}),
+        )),
+    );
+    assert_eq!((report.exit_code(), drift(&report)), (0, 0));
+}
+
+#[test]
 fn missing_or_empty_container_image_identity_is_incomplete() {
     let desired = compose(json!([{"type":"volume","source":"db","target":"/data/db"}]));
     for image in [None, Some(Value::Null), Some(json!(""))] {

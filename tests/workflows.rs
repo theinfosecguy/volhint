@@ -148,7 +148,8 @@ fn baseline_changes_exit_status_without_hiding_findings_or_changed_storage() {
     let output = audit(Some(&changed), Some(&baseline));
     assert_eq!(output.status.code(), Some(1));
     let assessed: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(assessed["baseline_summary"]["new_warnings"], 1);
+    // The reviewed child warning reopens and the read-only child volume is reported as drift.
+    assert_eq!(assessed["baseline_summary"]["new_warnings"], 2);
     assert_eq!(assessed["findings"][0]["code"], "VH002");
 }
 

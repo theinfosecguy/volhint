@@ -893,7 +893,8 @@ fn child_volume_review_checks_its_nearest_parent_and_child_separately() {
         .unwrap()
         .apply(&changed)
         .unwrap();
-    assert_eq!(summary.existing_warnings, 0);
+    // Only the drift of the read-only child volume itself is unchanged.
+    assert_eq!(summary.existing_warnings, 1);
     assert_eq!(summary.new_warnings, 2);
 }
 

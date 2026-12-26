@@ -1536,6 +1536,13 @@ pub fn audit_with_daemon_info(
                         "A copied-file declaration does not establish this observed bind mount's source.");
                 } else if configured.is_none() && !image_volume_targets.contains(target.as_str()) {
                     report.finding("VH006", Some(name), Some(container_name), Some(&target), "Observed mount is absent from configured mounts and image volume declarations. It may come from an unsupported config, secret, or external setup; this check does not assess it.");
+                } else if configured.is_none()
+                    && !inheritance_unknown
+                    && (matches!(actual.kind.as_str(), "bind" | "tmpfs")
+                        || actual.kind == "volume" && actual.rw == Some(false))
+                {
+                    // Compose leaves this image volume to Docker, which mounts a read-write anonymous volume.
+                    report.finding("VH005", Some(name), Some(container_name), Some(&target), "The image declares a volume here and Compose supplies no mount, but the supplied container has another mount type or a read-only volume instead of a read-write anonymous volume.");
                 }
                 observed.push(ObservedMount {
                     kind: actual.kind.clone(),
