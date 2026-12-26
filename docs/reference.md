@@ -278,7 +278,10 @@ potentially sensitive.
 `volhint diff BEFORE.json AFTER.json [--json | --sarif]` compares saved reports.
 Diff SARIF uses rule `volhint/diff`, retains each complete change object in
 `properties.change`, and links added/changed evidence to the after report and
-removed evidence to the before report. Its run properties retain uncertainties.
+removed evidence to the before report. A change within a service names it in
+the message and in a logical location, and its message also names the container
+and target. Run properties retain uncertainties, which the incomplete notification
+of a diff or orphan check points to.
 `volhint orphans REPORT.json --sarif` uses rule `volhint/orphan`, links captured
 volumes to the input report, and retains candidate count, project/daemon identity
 and uncertainties. Both modes preserve their existing exit policy and incomplete

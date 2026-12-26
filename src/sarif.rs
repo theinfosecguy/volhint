@@ -314,15 +314,43 @@ impl Serialize for Results<'_> {
             Evidence::Comparison(changes) => {
                 for change in changes {
                     let index = usize::from(change.kind != "removed");
-                    let (locations, related_locations) = self.operand_locations(index);
+                    let (mut locations, related_locations) = self.operand_locations(index);
+                    // Say where the change is, in the message and as audit results do. The
+                    // values are as raw here as in the properties; JSON encoding escapes them.
+                    let mut text =
+                        format!("Storage inventory changed: {} {}", change.area, change.kind);
+                    if !change.service.is_empty() {
+                        text.push_str(&format!(" for service {}", change.service));
+                        let service = LogicalLocation {
+                            name: change.service.clone(),
+                            fully_qualified_name: format!("services/{}", change.service),
+                            kind: "module",
+                        };
+                        match locations.first_mut() {
+                            Some(location) => location.logical_locations.push(service),
+                            None => locations.push(Location {
+                                physical_location: None,
+                                logical_locations: vec![service],
+                                message: Message {
+                                    text: Cow::Borrowed(
+                                        "Analysis context; the precise declaration source and line are not known.",
+                                    ),
+                                },
+                            }),
+                        }
+                    }
+                    if let Some(container) = &change.container {
+                        text.push_str(&format!(", container {container}"));
+                    }
+                    if let Some(target) = &change.target {
+                        text.push_str(&format!(", at {target}"));
+                    }
+                    text.push('.');
                     results.serialize_element(&SarifResult {
                         rule_id: "volhint/diff",
                         level: "warning",
                         message: Message {
-                            text: Cow::Owned(format!(
-                                "Storage inventory changed: {} {}.",
-                                change.area, change.kind
-                            )),
+                            text: Cow::Owned(text),
                         },
                         locations,
                         related_locations,
@@ -520,6 +548,12 @@ impl Sarif<'_> {
         if !working_directory.uri.ends_with('/') {
             working_directory.uri.push('/');
         }
+        // Audits explain missing evidence in unknown results; other runs list uncertainties.
+        let incomplete = if matches!(evidence, Evidence::Audit(_)) {
+            "Analysis is incomplete; some requested evidence could not be assessed. See result properties for details."
+        } else {
+            "Analysis is incomplete; some requested evidence could not be assessed. See the uncertainties in the run properties."
+        };
         Ok(Sarif {
             schema: "https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/schemas/sarif-schema-2.1.0.json",
             version: "2.1.0",
@@ -547,9 +581,7 @@ impl Sarif<'_> {
                         vec![Notification {
                             level: "warning",
                             message: Message {
-                                text: Cow::Borrowed(
-                                    "Analysis is incomplete; some requested evidence could not be assessed. See result properties for details.",
-                                ),
+                                text: Cow::Borrowed(incomplete),
                             },
                         }]
                     },
