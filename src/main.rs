@@ -35,11 +35,11 @@ Live (local images only, never pulls or starts containers):
   volhint --live [-f compose.yaml] [-f override.yaml] [COMPOSE OPTIONS] [--docker PATH] [--timeout SECONDS] [--json | --sarif]
   Compose options: -p/--project-name NAME, --profile NAME, --env-file FILE, --project-directory DIR
 Compare saved reports:
-  volhint diff before.json after.json [--json | --sarif]
+  volhint diff before.json after.json [--timeout SECONDS] [--json | --sarif]
 Check captured anonymous volumes after replacement:
   volhint orphans before.json [--docker PATH] [--timeout SECONDS] [--json | --sarif]
 Review existing warnings for CI:
-  volhint baseline report.json > reviewed.json
+  volhint baseline report.json [--timeout SECONDS] > reviewed.json
   volhint --live -f compose.yaml --baseline reviewed.json [--json | --sarif]
 
 Explain a finding without Docker access:
@@ -47,14 +47,14 @@ Explain a finding without Docker access:
 
 Inputs are standard Docker JSON: compose config --format json, image inspect, container inspect.
 Exit 0: no warning observed in supported checks; 1: warning(s); 2: incomplete evidence or an error.
-Add --distinct-exit-codes to audit or diff: emitted incomplete reports exit 3; errors stay 2.
+Add --distinct-exit-codes to audit, diff or orphans: emitted incomplete reports exit 3; errors stay 2.
 Diff exits 1 for changes. With --baseline, only new warnings cause exit 1; all findings remain visible.
 This does not establish application persistence, backup coverage or upgrade safety.
 Live collection defaults to a 30-second total deadline (1..3600 seconds).
 Each JSON file and Docker output is limited to 64 MiB. Use - for one stdin input; Unix pipes are accepted with a bounded read deadline.
 Reports are limited to 64 MiB and 100,000 findings or comparison changes; hitting a resource limit exits 2.
 Use --version for the installed version. Bare invocation prints this usage and exits 0.
-Long value options accept --option=value; Compose file selection uses -f FILE.
+Long value options accept --option=value; Compose file selection uses -f FILE or --file FILE.
 With --sarif, --sarif-source FILE explicitly associates results with a source file (no inferred lines).
 "
 );
@@ -117,6 +117,7 @@ fn is_option(value: &OsStr) -> bool {
                 | "--baseline"
                 | "--docker"
                 | "-f"
+                | "--file"
                 | "-p"
                 | "--project-name"
                 | "--profile"
@@ -124,6 +125,23 @@ fn is_option(value: &OsStr) -> bool {
                 | "--project-directory"
         )
     )
+}
+
+fn timeout_argument(
+    attached: Option<&OsStr>,
+    arguments: &mut impl Iterator<Item = OsString>,
+    timeout: &mut Option<Duration>,
+) -> Result<(), String> {
+    let seconds = attached
+        .map(OsStr::to_os_string)
+        .or_else(|| arguments.next())
+        .and_then(|value| value.to_str().and_then(|value| value.parse::<u64>().ok()))
+        .filter(|seconds| (1..=3600).contains(seconds))
+        .ok_or("--timeout requires an integer from 1 to 3600 seconds.")?;
+    if timeout.replace(Duration::from_secs(seconds)).is_some() {
+        return Err("--timeout can only be supplied once.".into());
+    }
+    Ok(())
 }
 
 fn sarif_source_argument(
@@ -189,20 +207,10 @@ fn arguments() -> Result<Option<Args>, String> {
                     return Err("--explain can only be supplied once.".into());
                 }
             }
-            Some("--timeout") => {
-                let seconds = attached
-                    .map(OsStr::to_os_string)
-                    .or_else(|| input.next())
-                    .and_then(|s| s.to_str().and_then(|s| s.parse::<u64>().ok()))
-                    .filter(|s| (1..=3600).contains(s))
-                    .ok_or("--timeout requires an integer from 1 to 3600 seconds.")?;
-                if args.timeout.replace(Duration::from_secs(seconds)).is_some() {
-                    return Err("--timeout can only be supplied once.".into());
-                }
-            }
+            Some("--timeout") => timeout_argument(attached, &mut input, &mut args.timeout)?,
             Some(
                 option @ ("--compose" | "--images" | "--containers" | "--daemon-info"
-                | "--baseline" | "--docker" | "-f"),
+                | "--baseline" | "--docker" | "-f" | "--file"),
             ) => {
                 let path = attached
                     .map(OsStr::to_os_string)
@@ -838,6 +846,7 @@ fn saved_command(command: &str) -> Result<i32, String> {
     let mut sarif = false;
     let mut sarif_source = None;
     let mut distinct_exit_codes = false;
+    let mut timeout = None;
     let mut arguments = env::args_os().skip(2);
     while let Some(arg) = arguments.next() {
         let (option, attached) = option_parts(&arg);
@@ -849,15 +858,16 @@ fn saved_command(command: &str) -> Result<i32, String> {
                 return Ok(0);
             }
             Some("--version") if attached.is_none() => return version(),
-            Some("--json") if command == "diff" && !json && attached.is_none() => json = true,
-            Some("--sarif") if command == "diff" && !sarif && attached.is_none() => sarif = true,
+            Some("--json") if command == "diff" && attached.is_none() => json = true,
+            Some("--sarif") if command == "diff" && attached.is_none() => sarif = true,
+            Some("--timeout") => timeout_argument(attached, &mut arguments, &mut timeout)?,
             Some("--sarif-source") if command == "diff" => {
                 sarif_source_argument(attached, &mut arguments, &mut sarif_source)?
             }
-            Some("--distinct-exit-codes")
-                if command == "diff" && !distinct_exit_codes && attached.is_none() =>
-            {
-                distinct_exit_codes = true;
+            Some("--distinct-exit-codes") if command == "diff" && attached.is_none() => {
+                if std::mem::replace(&mut distinct_exit_codes, true) {
+                    return Err("--distinct-exit-codes can only be supplied once.".into());
+                }
             }
             _ if arg != "-" && arg.as_encoded_bytes().starts_with(b"-") => {
                 return Err(format!(
@@ -883,14 +893,15 @@ fn saved_command(command: &str) -> Result<i32, String> {
         }
         .into());
     }
-    let report: Report = read(&paths[0], "saved audit report", Duration::from_secs(30))?;
+    let timeout = timeout.unwrap_or(Duration::from_secs(30));
+    let report: Report = read(&paths[0], "saved audit report", timeout)?;
     let mut stdout = io::stdout().lock();
     if command == "baseline" {
         let baseline = Baseline::from_report(&report).map_err(str::to_owned)?;
         write_json(&baseline, &mut stdout)?;
         return Ok(0);
     }
-    let after: Report = read(&paths[1], "saved audit report", Duration::from_secs(30))?;
+    let after: Report = read(&paths[1], "saved audit report", timeout)?;
     let comparison = compare(&report, &after)?;
     let exit_code = if distinct_exit_codes && !comparison.complete {
         3
@@ -918,6 +929,7 @@ fn orphans_command() -> Result<i32, String> {
     let mut json = false;
     let mut sarif = false;
     let mut sarif_source = None;
+    let mut distinct_exit_codes = false;
     let mut arguments = env::args_os().skip(2);
     while let Some(arg) = arguments.next() {
         let (option, attached) = option_parts(&arg);
@@ -929,20 +941,15 @@ fn orphans_command() -> Result<i32, String> {
                 return Ok(0);
             }
             Some("--version") if attached.is_none() => return version(),
-            Some("--json") if attached.is_none() && !json => json = true,
-            Some("--sarif") if attached.is_none() && !sarif => sarif = true,
+            Some("--json") if attached.is_none() => json = true,
+            Some("--sarif") if attached.is_none() => sarif = true,
             Some("--sarif-source") => {
                 sarif_source_argument(attached, &mut arguments, &mut sarif_source)?
             }
-            Some("--timeout") => {
-                let seconds = attached
-                    .map(OsStr::to_os_string)
-                    .or_else(|| arguments.next())
-                    .and_then(|value| value.to_str().and_then(|value| value.parse::<u64>().ok()))
-                    .filter(|seconds| (1..=3600).contains(seconds))
-                    .ok_or("--timeout requires an integer from 1 to 3600 seconds.")?;
-                if timeout.replace(Duration::from_secs(seconds)).is_some() {
-                    return Err("--timeout can only be supplied once.".to_owned());
+            Some("--timeout") => timeout_argument(attached, &mut arguments, &mut timeout)?,
+            Some("--distinct-exit-codes") if attached.is_none() => {
+                if std::mem::replace(&mut distinct_exit_codes, true) {
+                    return Err("--distinct-exit-codes can only be supplied once.".into());
                 }
             }
             Some("--docker") => {
@@ -984,10 +991,15 @@ fn orphans_command() -> Result<i32, String> {
         timeout,
     )?;
     let report = orphans::collect(&before, &docker)?;
+    let exit_code = if distinct_exit_codes && !report.complete {
+        3
+    } else {
+        report.exit_code()
+    };
     let mut stdout = io::stdout().lock();
     if sarif {
         write_json(
-            &sarif::Sarif::orphans(&report, report.exit_code(), &report_path)?
+            &sarif::Sarif::orphans(&report, exit_code, &report_path)?
                 .with_source(sarif_source.as_deref())?,
             &mut stdout,
         )?;
@@ -996,7 +1008,7 @@ fn orphans_command() -> Result<i32, String> {
     } else {
         write_text(&report.display(), &mut stdout)?;
     }
-    Ok(report.exit_code())
+    Ok(exit_code)
 }
 
 #[derive(Serialize)]

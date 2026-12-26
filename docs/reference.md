@@ -20,8 +20,8 @@ symlinked directory. If configuration fails, Volhint names the explicit `-f`
 arguments safely and suggests checking paths, syntax and project options; it
 does not inspect the files itself or print Compose stderr.
 
-`-f` paths are passed unchanged to `docker compose` and can be repeated in the
-same order. `-p`/`--project-name`, `--profile`, `--env-file`, and
+`-f` paths (or `--file`, as Compose spells it) are passed unchanged to
+`docker compose` and can be repeated in the same order. `-p`/`--project-name`, `--profile`, `--env-file`, and
 `--project-directory` are also passed unchanged to every Compose command,
 including build-only image resolution. Repeat `--profile` and `--env-file` in
 Compose order; project name and directory accept one value each. All commands
@@ -296,7 +296,7 @@ Add `--baseline FILE` to live or offline audits to fail on new warnings while
 retaining all findings. Incomplete evidence still exits 2. See the
 [workflow recipes and matching rules](workflows.md).
 
-`volhint orphans BEFORE.json [--docker PATH] [--timeout SECONDS] [--json]`
+`volhint orphans BEFORE.json [--docker PATH] [--timeout SECONDS] [--distinct-exit-codes] [--json]`
 checks only proven anonymous volume names captured in a saved live report, using
 matching project and daemon metadata. It runs `docker volume inspect -- NAME`
 and `docker ps --all --quiet --filter volume=NAME`; the attachment query includes
@@ -424,7 +424,8 @@ volhint --compose <(docker compose config --format json) \
 ```
 
 The second form uses Bash process substitution on Unix. Each stream retains the
-64 MiB input cap and defaults to a 30-second read deadline (`--timeout SECONDS`).
+64 MiB input cap and defaults to a 30-second read deadline (`--timeout SECONDS`,
+which `diff` and `baseline` accept for their report streams as well).
 Use `-` for only one input per invocation. A producer that stays open after
 writing JSON must close its output before the deadline. A named pipe waits for
 initial data within that same deadline; no writer or an entirely empty stream
@@ -433,7 +434,7 @@ Docker JSON and reports can contain local names and paths; pipe only trusted pro
 
 ### Distinguishing incomplete reports
 
-Audit and `diff` accept `--distinct-exit-codes`. With this opt-in flag, a valid
+Audit, `diff` and `orphans` accept `--distinct-exit-codes`. With this opt-in flag, a valid
 emitted report with `complete: false` exits **3**. Invalid input, collection,
 validation and output failures still exit **2**; interruption still exits **130**.
 Clean reports exit 0 and warnings or comparison changes exit 1. Applying an
