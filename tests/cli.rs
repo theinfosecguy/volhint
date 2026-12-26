@@ -133,7 +133,7 @@ fn text_report_shows_the_evidence_its_findings_compare() {
         assert!(text.contains(line), "{line:?} not in:\n{text}");
     }
     // Missing evidence is not shown as a difference: no image ID, and no subpath options.
-    let text = report("source-id", "", json!({"Binds":["p_data:/data:rw"]}));
+    let text = report("source-id", "", json!({}));
     assert!(text.contains("  container source-id\n"), "{text}");
     assert!(
         text.contains("    volume: p_data -> /data (rw, subpath unknown, named_volume)\n"),
