@@ -488,14 +488,11 @@ fn actual_subpaths(container: &Container) -> BTreeMap<String, Result<String, &'s
         })
         .collect();
     let mut paths = BTreeMap::new();
+    let Some(host) = &container.host_config else {
+        return paths;
+    };
     let mut seen = BTreeSet::new();
-    for mount in container
-        .host_config
-        .as_ref()
-        .and_then(|host| host.mounts.as_ref())
-        .into_iter()
-        .flatten()
-    {
+    for mount in host.mounts.iter().flatten() {
         let Ok(target) = normalize_path(&mount.target) else {
             continue;
         };
@@ -506,9 +503,10 @@ fn actual_subpaths(container: &Container) -> BTreeMap<String, Result<String, &'s
             );
             continue;
         }
-        let Some(options) = &mount.volume_options else {
+        // Docker omits the options of a volume mount that selects the volume root.
+        if mount.volume_options.is_none() && mount.kind.as_deref() != Some("volume") {
             continue;
-        };
+        }
         let identity_conflict = observed.get(&target).is_some_and(|actual| {
             actual.kind != "volume"
                 || mount.source.as_ref().zip(actual.name.as_ref()).is_some_and(
@@ -518,11 +516,43 @@ fn actual_subpaths(container: &Container) -> BTreeMap<String, Result<String, &'s
         let subpath = if identity_conflict {
             Err("Volume subpath options conflict with the observed volume identity.")
         } else if mount.kind.as_deref() == Some("volume") {
-            normalize_subpath(options.subpath.as_deref().unwrap_or(""))
+            normalize_subpath(
+                mount
+                    .volume_options
+                    .as_ref()
+                    .and_then(|options| options.subpath.as_deref())
+                    .unwrap_or(""),
+            )
         } else {
             Err("Volume subpath options do not belong to a volume mount.")
         };
         paths.insert(target, subpath);
+    }
+    // HostConfig.Binds cannot select a subpath, so a volume it accounts for is mounted at its root.
+    let mut roots = BTreeMap::new();
+    for bind in host.binds.iter().flatten() {
+        let (source, target) = bind_parts(bind);
+        if let Ok(target) = normalize_path(target) {
+            roots
+                .entry(target)
+                .and_modify(|previous| {
+                    if *previous != Some(source) {
+                        *previous = None;
+                    }
+                })
+                .or_insert(Some(source));
+        }
+    }
+    for (target, source) in roots {
+        if let Some(source) = source
+            && !seen.contains(&target)
+            && observed.get(&target).is_some_and(|actual| {
+                actual.kind == "volume"
+                    && source.is_none_or(|source| actual.name.as_deref() == Some(source))
+            })
+        {
+            paths.insert(target, Ok(String::new()));
+        }
     }
     paths
 }
@@ -1299,7 +1329,7 @@ pub fn audit_with_daemon_info(
             }
             if let Some(actual) = &actual_inherited {
                 for (target, inherited) in actual.iter() {
-                    if let Some(path) = inherited.mount.subpath() {
+                    if let Some(path) = inherited.mount.subpath().or(inherited.root.then_some("")) {
                         subpaths
                             .entry(target.clone())
                             .or_insert_with(|| Ok(path.to_owned()));
@@ -1511,6 +1541,12 @@ pub fn audit_with_daemon_info(
                         .unwrap_or("volume_origin_unknown"),
                     _ => "unsupported",
                 };
+                if classification == "anonymous_volume" {
+                    // An anonymous volume cannot select a subpath.
+                    subpaths
+                        .entry(target.clone())
+                        .or_insert_with(|| Ok(String::new()));
+                }
                 if classification == "unsupported" {
                     report.finding(
                         "VH007",

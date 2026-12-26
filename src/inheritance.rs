@@ -9,6 +9,8 @@ use std::rc::Rc;
 pub(super) struct InheritedMount {
     pub mount: Mount,
     pub origin: &'static str,
+    /// The source container proves that this volume is mounted at its root.
+    pub root: bool,
 }
 
 pub(super) struct Reference<'a> {
@@ -268,7 +270,14 @@ impl<'a> Inheritance<'a> {
             if !report.reserve(&mount) {
                 return Err("Inheritance evidence resource limit reached.");
             }
-            mounts.insert(mount.target.clone(), InheritedMount { mount, origin });
+            mounts.insert(
+                mount.target.clone(),
+                InheritedMount {
+                    mount,
+                    origin,
+                    root: false,
+                },
+            );
         }
         let image = self
             .service_images
@@ -301,6 +310,7 @@ impl<'a> Inheritance<'a> {
                 InheritedMount {
                     mount,
                     origin: "anonymous_volume",
+                    root: false,
                 },
             );
         }
@@ -480,10 +490,13 @@ impl<'a> Inheritance<'a> {
             let read_only = !actual
                 .rw
                 .ok_or("An inherited mount access mode is missing.")?;
-            let subpath = match subpaths.get(&target) {
-                Some(Ok(path)) => (!path.is_empty()).then(|| path.clone()),
+            let (subpath, root) = match subpaths.get(&target) {
+                Some(Ok(path)) => ((!path.is_empty()).then(|| path.clone()), path.is_empty()),
                 Some(Err(reason)) => return Err(reason),
-                None => parent.and_then(|inherited| inherited.mount.subpath().map(str::to_owned)),
+                None => (
+                    parent.and_then(|inherited| inherited.mount.subpath().map(str::to_owned)),
+                    parent.is_some_and(|inherited| inherited.root),
+                ),
             };
             if let Some(parent) = parent
                 && (parent.mount.kind != actual.kind
@@ -531,7 +544,14 @@ impl<'a> Inheritance<'a> {
                 return Err("Inheritance evidence resource limit reached.");
             }
             if mounts
-                .insert(target, InheritedMount { mount, origin })
+                .insert(
+                    target,
+                    InheritedMount {
+                        mount,
+                        origin,
+                        root,
+                    },
+                )
                 .is_some()
             {
                 return Err("A volumes_from source has duplicate mount targets.");
