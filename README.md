@@ -41,14 +41,43 @@ See the [PostgreSQL 18 example](docs/postgresql.md) for a version-specific case.
 
 ## Quick start
 
-From a checkout, with Rust 1.88 or newer:
+Download the archive for your platform from the
+[latest release](https://github.com/theinfosecguy/volhint/releases/latest), check
+it against its `.sha256` file and put `volhint` on `PATH`. On x86_64 Linux:
 
 ```sh
-cargo install --path . --locked
+version=0.2.0
+target=x86_64-unknown-linux-musl
+base=https://github.com/theinfosecguy/volhint/releases/download/v$version
+curl -fsSLO "$base/volhint-$version-$target.tar.gz"
+curl -fsSLO "$base/volhint-$version-$target.tar.gz.sha256"
+sha256sum -c "volhint-$version-$target.tar.gz.sha256"
+tar -xzf "volhint-$version-$target.tar.gz"
+sudo install "volhint-$version-$target/volhint" /usr/local/bin/
 volhint --live -f compose.yaml
 ```
 
-Ensure Cargo's bin directory is on `PATH`. Live inspection needs Docker with
+| Platform | `target` |
+| --- | --- |
+| Linux x86_64, static | `x86_64-unknown-linux-musl` |
+| Linux x86_64, glibc | `x86_64-unknown-linux-gnu` |
+| Linux ARM64, glibc | `aarch64-unknown-linux-gnu` |
+| macOS Apple silicon | `aarch64-apple-darwin` |
+| macOS Intel | `x86_64-apple-darwin` |
+| Windows x86_64 | `x86_64-pc-windows-msvc` |
+
+On macOS use `shasum -a 256 -c` for the check. The Windows archive is a `.zip`
+holding `volhint.exe`; compare `Get-FileHash -Algorithm SHA256` with its `.sha256`
+file. The executables are not notarized or Authenticode-signed.
+
+With Rust 1.88 or newer and Cargo's bin directory on `PATH`, install from
+crates.io instead, or from a checkout with `--path .` in place of the name:
+
+```sh
+cargo install volhint --locked
+```
+
+Live inspection needs Docker with
 the Compose plugin and images already present locally. Add `--json` for machine
 output ([schema](docs/report.schema.json)), or `--sarif` for SARIF 2.1.0. Use
 `--explain VH002` to explain a finding without Docker. Repeat `-f` to include overrides. Omit `-f` to use Compose discovery
