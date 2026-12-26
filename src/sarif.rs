@@ -493,14 +493,16 @@ impl Sarif<'_> {
         let sources: Vec<_> = paths
             .iter()
             .map(|path| {
-                // Standard input and pipes, such as `<(...)`, have no file location to report.
-                if path.as_os_str() == "-"
-                    || std::fs::metadata(path).is_ok_and(|input| !input.is_file())
-                {
-                    Ok(None)
-                } else {
-                    artifact_location(path, Some(&cwd)).map(Some)
-                }
+                // Standard input, pipes such as `<(...)`, and descriptor paths were read
+                // already and have no file location to report.
+                let file = path.canonicalize().ok().filter(|resolved| {
+                    path.as_os_str() != "-"
+                        && resolved.is_file()
+                        && !resolved.starts_with("/dev")
+                        && !resolved.starts_with("/proc")
+                });
+                file.map(|_| artifact_location(path, Some(&cwd)))
+                    .transpose()
             })
             .collect::<Result<_, _>>()?;
         let mut seen = BTreeSet::new();

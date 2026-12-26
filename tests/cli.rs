@@ -4302,60 +4302,73 @@ fn sarif_treats_pipe_inputs_like_standard_input() {
     let source = dir.0.join("compose.yaml");
     fs::write(&source, "services: {}\n").unwrap();
     let compose = fs::read(fixture("shadowed-compose.json")).unwrap();
-    // `/dev/fd/0` is how a shell passes `<(...)`; a named pipe behaves the same way.
-    let fifo = dir.0.join("compose.fifo");
-    assert!(
-        Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap()
-            .success()
-    );
-    for (input, attach) in [
-        (Path::new("/dev/fd/0"), false),
-        (Path::new("/dev/fd/0"), true),
-        (fifo.as_path(), false),
-    ] {
-        let mut audit = command();
-        audit
+    // A writer blocks until the audit opens the pipe, so it runs beside the audit.
+    let pipe = |name: &str, content: Vec<u8>, remove: bool| {
+        let fifo = dir.0.join(name);
+        let _ = fs::remove_file(&fifo);
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let writer = fifo.clone();
+        std::thread::spawn(move || {
+            fs::write(&writer, content).unwrap();
+            if remove {
+                fs::remove_file(&writer).unwrap();
+            }
+        });
+        fifo
+    };
+    let run = |audit: &mut Command, stdin: Option<&[u8]>| {
+        let mut child = audit
             .current_dir(&dir.0)
-            .arg("--compose")
-            .arg(input)
-            .arg("--images")
-            .arg(fixture("images.json"))
             .arg("--sarif")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if attach {
-            audit.arg("--sarif-source").arg(&source);
-        }
-        let mut child = audit.spawn().unwrap();
-        let mut stdin = child.stdin.take().unwrap();
-        if input == fifo {
-            drop(stdin);
-            fs::write(&fifo, &compose).unwrap();
-        } else {
-            stdin.write_all(&compose).unwrap();
-            drop(stdin);
-        }
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A run that does not read standard input may finish first; the assertions decide.
+        let _ = child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.unwrap_or_default());
         let output = child.wait_with_output().unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(1),
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            !text.contains("/dev/") && !text.contains(".fifo"),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let text = String::from_utf8(output.stdout).unwrap();
-        assert!(!text.contains("/dev/fd") && !text.contains("compose.fifo"));
         let log: Value = serde_json::from_str(&text).unwrap();
-        let run = &log["runs"][0];
+        (output.status.code(), log["runs"][0].clone())
+    };
+    // `/dev/fd/0` is how a shell passes `<(...)`; a named pipe behaves the same way, even
+    // when its producer removes it afterwards.
+    for (input, attach) in [
+        (PathBuf::from("/dev/fd/0"), false),
+        (PathBuf::from("/dev/fd/0"), true),
+        (pipe("kept.fifo", compose.clone(), false), true),
+        (pipe("removed.fifo", compose.clone(), true), false),
+    ] {
+        let mut audit = command();
+        audit
+            .arg("--compose")
+            .arg(&input)
+            .arg("--images")
+            .arg(fixture("images.json"));
+        if attach {
+            audit.arg("--sarif-source").arg(&source);
+        }
+        let (code, run) = run(&mut audit, input.starts_with("/dev").then_some(&compose));
+        assert_eq!(code, Some(1), "{input:?}");
         let location = &run["results"][0]["locations"][0];
         if attach {
-            assert_eq!(
-                run["artifacts"][0]["location"]["uri"], "compose.yaml",
-                "{input:?}"
-            );
+            assert_eq!(run["artifacts"][0]["location"]["uri"], "compose.yaml");
             assert_eq!(
                 location["physicalLocation"]["artifactLocation"]["uri"],
                 "compose.yaml"
@@ -4366,6 +4379,15 @@ fn sarif_treats_pipe_inputs_like_standard_input() {
         }
         assert_eq!(location["logicalLocations"][0]["name"], "db");
     }
+    // Both operands of a comparison may be pipes.
+    let report = offline().arg("--json").output().unwrap().stdout;
+    let mut diff = command();
+    diff.arg("diff")
+        .arg(pipe("before.fifo", report.clone(), false))
+        .arg(pipe("after.fifo", report, false));
+    let (code, run) = run(&mut diff, None);
+    assert_eq!(code, Some(0));
+    assert!(run["artifacts"].as_array().unwrap().is_empty());
 }
 
 #[cfg(unix)]
