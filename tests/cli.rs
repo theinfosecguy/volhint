@@ -3652,6 +3652,190 @@ fn orphan_argument_validation_is_private_and_does_not_collect() {
 }
 
 #[test]
+fn saved_report_commands_follow_the_audit_option_rules() {
+    let dir = Temp::new();
+    let report = dir.0.join("report.json");
+    fs::write(&report, offline().arg("--json").output().unwrap().stdout).unwrap();
+    let run = |arguments: &[&str]| {
+        let output = command()
+            .arg(arguments[0])
+            .arg(&report)
+            .args(&arguments[1..])
+            .output()
+            .unwrap();
+        (
+            output.status.code().unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    let same = report.to_str().unwrap();
+    // A repeated output flag is accepted, as the audit command accepts it.
+    assert_eq!(run(&["diff", same, "--json", "--json"]), (0, String::new()));
+    assert_eq!(
+        run(&["diff", same, "--sarif", "--sarif"]),
+        (0, String::new())
+    );
+    assert_eq!(
+        run(&["diff", same, "--json", "--sarif"]).1,
+        "volhint: --json and --sarif cannot be combined.\n"
+    );
+    for arguments in [vec!["diff", same], vec!["orphans"]] {
+        let repeated = [arguments, vec!["--distinct-exit-codes"; 2]].concat();
+        assert_eq!(
+            run(&repeated),
+            (
+                2,
+                "volhint: --distinct-exit-codes can only be supplied once.\n".into()
+            ),
+            "{repeated:?}"
+        );
+    }
+    // Both commands that only read reports take the read deadline.
+    assert_eq!(run(&["diff", same, "--timeout", "5"]), (0, String::new()));
+    assert_eq!(run(&["baseline", "--timeout=5"]), (0, String::new()));
+    for command in ["diff", "baseline"] {
+        for (arguments, message) in [
+            (
+                vec!["--timeout=0"],
+                "--timeout requires an integer from 1 to 3600 seconds.",
+            ),
+            (
+                vec!["--timeout", "1", "--timeout", "2"],
+                "--timeout can only be supplied once.",
+            ),
+        ] {
+            let arguments = [vec![command], arguments].concat();
+            assert_eq!(
+                run(&arguments),
+                (2, format!("volhint: {message}\n")),
+                "{command}"
+            );
+        }
+    }
+    // A report stream that never ends is abandoned at that deadline, not after 30 seconds.
+    for arguments in [
+        vec!["baseline", "-"],
+        vec!["diff", "-", same],
+        vec!["diff", same, "-"],
+    ] {
+        let started = std::time::Instant::now();
+        let mut stalled = crate::command()
+            .args(&arguments)
+            .args(["--timeout", "1"])
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = stalled.stdin.take();
+        let output = stalled.wait_with_output().unwrap();
+        drop(stdin);
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "volhint: Timed out reading saved audit report JSON input.\n"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "{arguments:?}"
+        );
+    }
+    // A repeated output flag on orphans gets as far as reading the report.
+    for format in ["--json", "--sarif"] {
+        let output = crate::command()
+            .args(["orphans", "missing.json", format, format])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "volhint: Could not read saved audit report JSON file.\n"
+        );
+    }
+    // Options a command does not have are still refused.
+    for arguments in [
+        ["baseline", "--json"],
+        ["baseline", "--distinct-exit-codes"],
+    ] {
+        assert!(run(&arguments).1.starts_with("volhint: Unknown option "));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn orphans_can_tell_an_incomplete_report_from_an_error() {
+    if !fixture_interpreter_available(Path::new("/usr/bin/python3")) {
+        return;
+    }
+    for (mode, format, expected) in [
+        ("missing", "--json", 3),
+        ("missing", "--sarif", 3),
+        ("orphan", "--json", 1),
+    ] {
+        let (output, _) = fake_docker(ORPHAN_DOCKER, |command, compose| {
+            let report = compose.with_extension("report.json");
+            fs::write(&report, serde_json::to_vec(&orphan_snapshot()).unwrap()).unwrap();
+            command
+                .arg("orphans")
+                .arg(report)
+                // A repeated output flag is accepted here too.
+                .args(["--distinct-exit-codes", format, format])
+                .env("AUDIT_TEST_ORPHAN_MODE", mode)
+                .output()
+                .unwrap()
+        });
+        assert_eq!(output.status.code(), Some(expected), "{mode} {format}");
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        if format == "--sarif" {
+            assert_eq!(value["runs"][0]["invocations"][0]["exitCode"], expected);
+        } else {
+            assert_eq!(value["complete"], expected == 1);
+        }
+    }
+    // An error that emits no report stays 2.
+    let output = command()
+        .args(["orphans", "missing.json", "--distinct-exit-codes"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "volhint: Could not read saved audit report JSON file.\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn live_file_is_forwarded_like_the_short_option() {
+    for spelling in [vec!["--file", "compose.yaml"], vec!["--file=compose.yaml"]] {
+        let (output, log) = fake_docker(
+            "#!/bin/sh\nprintf '[%s]' \"$@\" >> \"$AUDIT_TEST_LOG\"\nexit 3\n",
+            |command, compose| {
+                command
+                    .current_dir(compose.parent().unwrap())
+                    .arg("--live")
+                    .args(&spelling)
+                    .output()
+                    .unwrap()
+            },
+        );
+        assert_eq!(output.status.code(), Some(2));
+        assert!(
+            log.starts_with("[compose][--file][compose.yaml][config]"),
+            "{spelling:?}: {log}"
+        );
+    }
+    let output = command()
+        .args(["--live", "--file", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "volhint: --file requires a file path.\n"
+    );
+}
+
+#[test]
 fn offline_desktop_metadata_is_optional_bounded_and_redacted() {
     let directory = Temp::new();
     let containers = directory.0.join("containers.json");

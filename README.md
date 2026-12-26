@@ -126,7 +126,7 @@ the clean control; explicit tmpfs is reported as intentionally transient.
 | `2` | Invalid input, command failure, or incomplete evidence. |
 | `130` | Live inspection interrupted. |
 
-Use `--distinct-exit-codes` with audit or `diff` to give emitted incomplete reports
+Use `--distinct-exit-codes` with audit, `diff` or `orphans` to give emitted incomplete reports
 exit **3**, keeping errors at **2**. Findings remain visible.
 
 Use `volhint orphans before.json` after replacement to check proven anonymous

@@ -143,6 +143,7 @@ orphans among the captured candidates; exit 1 means at least one orphan; exit 2
 means incomplete or failed evidence. An incomplete input report keeps the result
 incomplete even when some captured orphans are established. Zero candidates is
 reported explicitly and does not establish a complete project or daemon inventory.
+With `--distinct-exit-codes`, an emitted incomplete result exits 3 and errors stay 2.
 `--docker PATH`, `--timeout SECONDS`, long-option equals values and one stdin
 report (`-`) follow the audit command's bounds. All Docker commands share the
 collection deadline and combined inspection output is limited to 64 MiB.
