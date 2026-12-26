@@ -446,6 +446,23 @@ fn artifact_location(path: &Path, root: Option<&Path>) -> Result<ArtifactLocatio
 }
 
 impl Sarif<'_> {
+    /// Marks the run as failed for a reason that no finding carries.
+    pub(crate) fn with_failure(mut self, reason: Option<&'static str>) -> Self {
+        if let Some(reason) = reason {
+            let invocation = &mut self.runs[0].invocations[0];
+            invocation.execution_successful = false;
+            invocation.tool_execution_notifications.push(Notification {
+                level: "error",
+                message: Message {
+                    text: Cow::Owned(format!(
+                        "This report cannot be checked against a baseline: {reason}"
+                    )),
+                },
+            });
+        }
+        self
+    }
+
     pub(crate) fn with_source(mut self, source: Option<&Path>) -> Result<Self, String> {
         if let Some(source) = source {
             let cwd = std::env::current_dir()

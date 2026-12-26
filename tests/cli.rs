@@ -2996,15 +2996,26 @@ fn baseline_json_partial_mount_evidence_keeps_disjoint_reviews_and_incomplete_ex
             .as_object_mut()
             .unwrap()
             .remove(field);
-        let report = baseline_cli_result(
-            &mut baseline_cli_audit(
-                &directory,
-                &compose,
-                &images,
-                Some(&partial),
-                Some(&baseline),
-            ),
-            2,
+        let output = baseline_cli_audit(
+            &directory,
+            &compose,
+            &images,
+            Some(&partial),
+            Some(&baseline),
+        )
+        .output()
+        .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        // Only the unnamed volume leaves the report complete, so only it needs a stated reason.
+        assert_eq!(report["complete"], (index, field) == (2, "Name"));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            if report["complete"] == true {
+                "volhint: This report cannot be checked against a baseline: Observed volume source is missing or invalid.\n"
+            } else {
+                ""
+            }
         );
         let warning = report["findings"]
             .as_array()
@@ -3198,6 +3209,54 @@ fn timeout_stops_a_ready_descendant_from_writing_after_return() {
             }
             output
         });
+    }
+}
+
+#[test]
+fn baseline_check_says_why_a_complete_report_cannot_be_reviewed() {
+    let directory = Temp::new();
+    let (compose, mut images) = baseline_scope_inputs();
+    let original = baseline_cli_result(
+        &mut baseline_cli_audit(&directory, &compose, &images, None, None),
+        1,
+    );
+    let baseline = baseline_cli_file(&directory, &original);
+    // Without an image identity the report stays complete, but no review can be bound to it.
+    images[0].as_object_mut().unwrap().remove("Id");
+    let reason =
+        "This report cannot be checked against a baseline: Expected image identity is missing.";
+    let plain = baseline_cli_audit(&directory, &compose, &images, None, None)
+        .output()
+        .unwrap();
+    assert_eq!(plain.status.code(), Some(1));
+    assert!(plain.stderr.is_empty());
+    for format in ["--json", "--sarif"] {
+        let output = command()
+            .arg("--compose")
+            .arg(directory.0.join("compose.json"))
+            .arg("--images")
+            .arg(directory.0.join("images.json"))
+            .arg("--baseline")
+            .arg(&baseline)
+            .args([format, "--distinct-exit-codes"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!("volhint: {reason}\n")
+        );
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        if format == "--sarif" {
+            let invocation = &value["runs"][0]["invocations"][0];
+            assert_eq!(invocation["executionSuccessful"], false);
+            assert_eq!(
+                invocation["toolExecutionNotifications"],
+                json!([{"level":"error","message":{"text":reason}}])
+            );
+        } else {
+            assert_eq!(value["complete"], true);
+        }
     }
 }
 

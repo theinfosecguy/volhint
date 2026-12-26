@@ -89,7 +89,9 @@ from the supplied baseline.
 
 Creating a baseline requires complete evidence. Unknown findings and warnings
 with missing image or mount metadata cannot be approved. Applying an existing
-baseline to incomplete evidence retains the full audit report and exits 2. Warnings
+baseline to incomplete evidence retains the full audit report and exits 2. So does
+a complete report that lacks evidence a review depends on, such as an image
+identity; standard error and the SARIF invocation then give the reason. Warnings
 with matching, validated service evidence keep their reviewed status; missing or
 changed evidence remains new. Unrelated mounts or services do not reopen an
 established warning. Proved anonymous engine names may renew even when the

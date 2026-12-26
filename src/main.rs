@@ -1092,6 +1092,18 @@ fn run() -> Result<i32, String> {
             .as_ref()
             .map_or_else(|| report.exit_code(), |summary| summary.exit_code(&report))
     };
+    // A complete report can still lack evidence a review depends on; say why the check fails.
+    let unreviewable = assessment
+        .as_ref()
+        .filter(|_| report.complete)
+        .and_then(|_| Baseline::from_report(&report).err());
+    if let Some(reason) = unreviewable {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "{}: This report cannot be checked against a baseline: {reason}",
+            env!("CARGO_PKG_NAME")
+        );
+    }
     let mut stdout = io::stdout().lock();
     if args.sarif {
         let sources = if args.live {
@@ -1101,6 +1113,7 @@ fn run() -> Result<i32, String> {
         };
         write_json(
             &sarif::Sarif::new(&report, assessment.as_ref(), exit_code, &sources)?
+                .with_failure(unreviewable)
                 .with_source(args.sarif_source.as_deref())?,
             &mut stdout,
         )?;
