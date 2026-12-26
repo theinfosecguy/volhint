@@ -131,7 +131,7 @@ PowerShell `Get-FileHash -Algorithm SHA256` and extract the ZIP. The archives
 include the license and usage documentation. Linux GNU builds depend on the
 runner's libc; test on the oldest environment you intend to support. The static
 musl archive avoids that GNU libc requirement. No crates.io publication is
-performed by this workflow; install from the checkout until a release is published.
+performed by this workflow.
 
 ## Where changes belong
 

@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 — Unreleased
+## 0.2.0 — 2026-12-26
 
 - Add saved report validation, storage comparisons, and reviewed warning baselines.
 - Keep other reviewed warnings at a mount when its reviewed drift is resolved.
