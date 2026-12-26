@@ -733,6 +733,64 @@ fn targetless_drift_reviews_follow_inherited_reference_intent() {
 }
 
 #[test]
+fn reviewed_link_drift_is_bound_to_the_observed_sources() {
+    let mut configured = desired();
+    let mut actual = containers();
+    for name in ["second", "third"] {
+        configured["services"][name] = configured["services"]["source"].clone();
+        let mut container = actual[0].clone();
+        container["Id"] = json!(format!("{name}-id"));
+        container["Name"] = json!(format!("/fixture-{name}-1"));
+        container["Config"]["Labels"]["com.docker.compose.service"] = json!(name);
+        actual.as_array_mut().unwrap().push(container);
+    }
+    let inheriting = |link: &str, id: &str| {
+        let mut actual = actual.clone();
+        actual[1]["Id"] = json!(id);
+        actual[1]["HostConfig"]["VolumesFrom"] = json!([link]);
+        inspect(configured.clone(), Some(actual))
+    };
+    let links = |report: &Report| app(report).containers[0].volumes_from.clone();
+    assert_eq!(inheriting("source-id:rw", "app-id").exit_code(), 0);
+    let drifted = inheriting("second-id", "app-id");
+    assert_eq!(drifted.exit_code(), 1);
+    assert_eq!(links(&drifted), Some(vec!["second:rw".to_owned()]));
+    drifted.validate_snapshot().unwrap();
+    let baseline = Baseline::from_report(&drifted).unwrap();
+    let new_warnings =
+        |baseline: &Baseline, report: &Report| baseline.apply(report).unwrap().new_warnings;
+    // Recreating the container keeps the review; another source or mode reopens it.
+    assert_eq!(
+        new_warnings(&baseline, &inheriting("second-id:rw", "recreated")),
+        0
+    );
+    assert_eq!(
+        new_warnings(&baseline, &inheriting("third-id", "app-id")),
+        1
+    );
+    assert_eq!(
+        new_warnings(&baseline, &inheriting("second-id:ro", "app-id")),
+        1
+    );
+    // A baseline saved before links were recorded keeps matching any of them.
+    let mut legacy = serde_json::to_value(&baseline).unwrap();
+    for container in legacy["services"][0]["context"]["observed_containers"]
+        .as_array_mut()
+        .unwrap()
+    {
+        assert!(
+            container
+                .as_object_mut()
+                .unwrap()
+                .remove("volumes_from")
+                .is_some()
+        );
+    }
+    let legacy: Baseline = serde_json::from_value(legacy).unwrap();
+    assert_eq!(new_warnings(&legacy, &inheriting("third-id", "app-id")), 0);
+}
+
+#[test]
 fn missing_images_do_not_hide_known_inherited_reference_changes() {
     let mut configured = desired();
     configured["services"]["other"] = configured["services"]["source"].clone();

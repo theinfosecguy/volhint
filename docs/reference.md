@@ -333,7 +333,9 @@ and 2 means unknown or failed evidence. See the [lineage workflow](workflows.md#
   evidence in incomplete saved reports and can be compared; they never establish
   applied content or authorize a baseline. `volumes_from` uses supplied source
   container inspections and `HostConfig.VolumesFrom` links, including recursive
-  inheritance. Before deployment, with no containers supplied or an empty capture,
+  inheritance. Each container report lists the sources it was observed to
+  inherit from in `volumes_from`, as service references, when inheritance was
+  checked. Before deployment, with no containers supplied or an empty capture,
   it derives inherited intent from resolved Compose mounts and available source
   image declarations. This establishes configuration, not deployed storage.
   Direct mounts override inherited targets; later inheritance

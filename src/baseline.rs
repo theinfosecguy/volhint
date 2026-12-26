@@ -59,6 +59,8 @@ struct ConfiguredMount {
 struct ContainerContext {
     image: String,
     mounts: Vec<ObservedMount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volumes_from: Option<Vec<String>>,
 }
 
 #[derive(Clone, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -321,6 +323,7 @@ impl Baseline {
                         previous.context.image == current.image
                             && previous.context.volumes_from == current.volumes_from
                             && previous.context.same_image_identities(&current)
+                            && previous.context.same_observed_links(&current)
                     }
                 };
                 if !matches {
@@ -358,6 +361,19 @@ impl ServiceContext {
                     .iter()
                     .map(|c| &c.image)
                     .collect::<BTreeSet<_>>()
+    }
+
+    /// Baselines saved before observed links were recorded keep matching any links.
+    fn same_observed_links(&self, other: &Self) -> bool {
+        let links = |context: &Self| {
+            context
+                .observed_containers
+                .iter()
+                .map(|container| container.volumes_from.clone())
+                .collect::<BTreeSet<_>>()
+        };
+        let reviewed = links(self);
+        reviewed.iter().all(Option::is_none) || reviewed == links(other)
     }
 
     fn canonical(&self) -> Self {
@@ -410,6 +426,7 @@ impl ServiceContext {
         let declarations: BTreeSet<_> = self.image_volumes.iter().map(String::as_str).collect();
         for container in &mut context.observed_containers {
             container.image.clear();
+            container.volumes_from = None;
             container.mounts.retain(|mount| {
                 !Self::matches_intent(
                     mount,
@@ -534,6 +551,7 @@ impl ServiceContext {
                     .clone()
                     .ok_or("Observed image identity is missing.")?,
                 mounts,
+                volumes_from: container.volumes_from.clone(),
             });
         }
         observed_containers.sort();
@@ -595,6 +613,13 @@ impl ServiceContext {
         }
         let mut containers = BTreeSet::new();
         for container in &self.observed_containers {
+            for reference in container.volumes_from.iter().flatten() {
+                if !crate::inheritance::Reference::parse(reference, true)
+                    .is_ok_and(|parsed| parsed.canonical() == *reference)
+                {
+                    return Err("Invalid baseline volumes_from reference.");
+                }
+            }
             let mut canonical = container.clone();
             canonical.mounts.sort();
             if !containers.insert(canonical) {
