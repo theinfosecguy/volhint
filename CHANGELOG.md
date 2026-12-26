@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- State that the Rust library is internal to the CLI and has no stability guarantee.
+- Write release checksum files with LF on every platform so the Windows entry verifies on macOS and BusyBox.
+
 ## 0.2.0 — 2026-12-26
 
 - Add saved report validation, storage comparisons, and reviewed warning baselines.
