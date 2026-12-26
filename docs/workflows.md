@@ -106,6 +106,84 @@ use a reviewed baseline file and must not regenerate it automatically during
 the check. JSON reports and exit codes work with existing CI runners; no separate
 service or hosted account is required.
 
+## Run in GitHub Actions
+
+This workflow audits a Compose file before deployment, fails on warnings that
+have not been reviewed, and sends every finding to code scanning. It needs no
+deployed containers: without them Volhint compares Compose with the image
+declarations.
+
+```yaml
+name: Storage audit
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  security-events: write # only for the code-scanning upload
+
+jobs:
+  volhint:
+    runs-on: ubuntu-24.04
+    env:
+      VOLHINT_VERSION: 0.2.0
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install volhint
+        working-directory: ${{ runner.temp }}
+        run: |
+          name=volhint-$VOLHINT_VERSION-x86_64-unknown-linux-musl
+          base=https://github.com/theinfosecguy/volhint/releases/download/v$VOLHINT_VERSION
+          curl -fsSLO "$base/$name.tar.gz"
+          curl -fsSLO "$base/$name.tar.gz.sha256"
+          sha256sum -c "$name.tar.gz.sha256"
+          tar -xzf "$name.tar.gz"
+          sudo install "$name/volhint" /usr/local/bin/
+      - name: Fetch the images Compose would run
+        run: docker compose -f compose.yaml pull --quiet
+      - name: Write findings for code scanning
+        run: volhint --live -f compose.yaml --baseline reviewed.json --sarif > volhint.sarif || [ "$?" -eq 1 ]
+      - uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: volhint.sarif
+          category: volhint
+      - name: Fail on storage warnings that were not reviewed
+        id: gate
+        run: volhint --live -f compose.yaml --baseline reviewed.json
+      - name: Keep the report for review
+        if: failure() && steps.gate.conclusion == 'failure'
+        run: volhint --live -f compose.yaml --json > volhint-report.json || true
+      - uses: actions/upload-artifact@v7
+        if: failure() && steps.gate.conclusion == 'failure'
+        with:
+          name: volhint-report
+          path: volhint-report.json
+```
+
+Until a baseline is committed, leave out `--baseline reviewed.json`; the job then
+fails on any warning. A failed check attaches the JSON report. To accept
+warnings, download that report, read each one, and commit the baseline:
+
+```sh
+gh run download RUN_ID -n volhint-report
+volhint baseline volhint-report.json > reviewed.json
+```
+
+Create the baseline from a report the workflow captured, not from a local
+checkout. A baseline records bind sources as absolute paths and is scoped to the
+Compose project name, so one made in a directory with another location or name
+reopens those warnings. A top-level `name:` in the Compose file, or `-p NAME`,
+keeps the project name independent of the directory.
+
+Code scanning lists each finding against the Compose file. Reviewed warnings stay
+open there until dismissed. The upload needs `security-events: write`, which
+pull requests from forks do not receive; remove the two code-scanning steps to
+run the check alone. Use `docker compose build` in place of `pull` for images the
+project builds.
+
 ## Check captured anonymous volumes after replacement
 
 Save a live report before replacing or removing containers, then use the same
