@@ -371,10 +371,8 @@ pub fn compare(before: &Report, after: &Report) -> Result<Comparison, String> {
     if before.actual_mounts_requested != after.actual_mounts_requested {
         comparison.uncertain("Deployed mount evidence was requested in only one report.");
     }
-    let deployed = before.complete
-        && after.complete
-        && before.actual_mounts_requested
-        && after.actual_mounts_requested;
+    let deployed = before.actual_mounts_requested && after.actual_mounts_requested;
+    let unknown = [unknown_services(before), unknown_services(after)];
     let left: BTreeMap<_, _> = before
         .services
         .iter()
@@ -521,8 +519,33 @@ pub fn compare(before: &Report, after: &Report) -> Result<Comparison, String> {
             }
         }
         if deployed {
-            compare_containers(&mut comparison, service, before, after);
+            if unknown.iter().all(|services| {
+                services
+                    .as_ref()
+                    .is_some_and(|names| !names.contains(service))
+            }) {
+                compare_containers(&mut comparison, service, before, after);
+            } else {
+                comparison.uncertain(
+                    "Deployed containers were not compared for a service with incomplete evidence.",
+                );
+            }
         }
     }
     Ok(comparison)
+}
+
+/// The services an unknown finding applies to, or `None` when no service's evidence is known.
+fn unknown_services(report: &Report) -> Option<BTreeSet<&str>> {
+    if report.complete {
+        return Some(BTreeSet::new());
+    }
+    // An incomplete report that does not say where its evidence is missing covers no service.
+    let services: Option<BTreeSet<_>> = report
+        .findings
+        .iter()
+        .filter(|finding| finding.level == "unknown")
+        .map(|finding| finding.service.as_deref())
+        .collect();
+    services.filter(|services| !services.is_empty())
 }
