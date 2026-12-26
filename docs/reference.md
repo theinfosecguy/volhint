@@ -323,7 +323,8 @@ and 2 means unknown or failed evidence. See the [lineage workflow](workflows.md#
   `/run/desktop/mnt/host/<drive>` rewrites are recognized only when the inspected
   bind declaration or proved inheritance establishes the matching host source.
   When both inspected sources use `/host_mnt`, minimal daemon metadata must also
-  establish Docker Desktop. Reports retain the canonical host path, so saved
+  establish Docker Desktop. A Compose source that itself names that `/host_mnt`
+  path is kept as written. Otherwise reports retain the canonical host path, so saved
   comparisons and reviewed baselines use the same source identity. Other rewrites,
   missing declaration evidence and symlink equivalence require manual review.
 - Only bind, volume, and tmpfs mounts are assessed. Named volume subpaths are

@@ -279,3 +279,100 @@ fn desktop_metadata_proves_rewritten_bind_declarations_without_aliasing_linux_so
         }
     }
 }
+
+#[test]
+fn desktop_metadata_keeps_compose_sources_that_name_the_desktop_path() {
+    use volhint::{DaemonInfo, audit_with_daemon_info};
+    let literal = "/host_mnt/Users/fixture/entry";
+    let metadata: DaemonInfo =
+        serde_json::from_value(json!({"OperatingSystem":"Docker Desktop"})).unwrap();
+    let images: Vec<Image> = serde_json::from_value(json!([{"Id":"sha256:fixture",
+        "RepoTags":["fixture:1"],"Os":"linux","Config":{}}]))
+    .unwrap();
+    for kind in ["secret", "config", "bind", "short"] {
+        for named in [false, true] {
+            let mut desired = json!({"name":"fixture","services":{"db":{"image":"fixture:1",
+                "volumes":[]}},"volumes":{"data":{"name":"engine-data"}}});
+            let mut declared = json!({"Mounts":[]});
+            let mut observed = json!([]);
+            if named {
+                desired["services"]["db"]["volumes"] =
+                    json!([{"type":"volume","source":"data","target":"/data"}]);
+                declared["Mounts"] =
+                    json!([{"Type":"volume","Source":"engine-data","Target":"/data"}]);
+                observed =
+                    json!([{"Type":"volume","Name":"engine-data","Destination":"/data","RW":true}]);
+            }
+            if matches!(kind, "bind" | "short") {
+                desired["services"]["db"]["volumes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"type":"bind","source":literal,"target":"/entry",
+                        "read_only":true,"bind":{"create_host_path":kind == "short"}}));
+            } else {
+                let key = format!("{kind}s");
+                desired["services"]["db"][&key] = json!([{"source":"entry","target":"/entry"}]);
+                desired[&key] = json!({"entry":{"file":literal}});
+            }
+            if kind == "short" {
+                declared["Binds"] = json!([format!("{literal}:/entry:ro")]);
+            } else {
+                declared["Mounts"].as_array_mut().unwrap().push(
+                    json!({"Type":"bind","Source":literal,"Target":"/entry","ReadOnly":true}),
+                );
+            }
+            observed
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"Type":"bind","Source":literal,"Destination":"/entry","RW":false}));
+            let position = observed.as_array().unwrap().len() - 1;
+            let compose: Compose = serde_json::from_value(desired).unwrap();
+            let actual = json!([{"Id":"db-id","Name":"/fixture-db-1","Image":"sha256:fixture",
+                "Config":{"Labels":{"com.docker.compose.project":"fixture",
+                    "com.docker.compose.service":"db"}},
+                "HostConfig":declared,"Mounts":observed}]);
+            let containers: Vec<Container> = serde_json::from_value(actual.clone()).unwrap();
+            for metadata in [Some(&metadata), None] {
+                let report = audit_with_daemon_info(&compose, &images, Some(&containers), metadata);
+                assert_eq!(
+                    report.exit_code(),
+                    0,
+                    "{kind} {named} {}",
+                    serde_json::to_string(&report.findings).unwrap()
+                );
+                let mount = report.services[0].containers[0]
+                    .mounts
+                    .iter()
+                    .find(|mount| mount.target == "/entry")
+                    .unwrap();
+                assert_eq!(mount.source.as_deref(), Some(literal), "{kind} {named}");
+                report.validate_snapshot().unwrap();
+                assert_eq!(compare(&report, &report).unwrap().exit_code(), 0);
+            }
+            for change in ["source", "stripped", "mode"] {
+                let mut changed = actual.clone();
+                match change {
+                    "source" => {
+                        changed[0]["Mounts"][position]["Source"] =
+                            json!("/host_mnt/Users/fixture/other")
+                    }
+                    "stripped" => {
+                        changed[0]["Mounts"][position]["Source"] = json!("/Users/fixture/entry")
+                    }
+                    "mode" => changed[0]["Mounts"][position]["RW"] = json!(true),
+                    _ => unreachable!(),
+                }
+                let changed: Vec<Container> = serde_json::from_value(changed).unwrap();
+                let report =
+                    audit_with_daemon_info(&compose, &images, Some(&changed), Some(&metadata));
+                assert!(
+                    report
+                        .findings
+                        .iter()
+                        .any(|finding| finding.code == "VH005"),
+                    "{kind} {named} {change}"
+                );
+            }
+        }
+    }
+}

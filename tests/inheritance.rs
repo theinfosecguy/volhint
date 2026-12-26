@@ -894,6 +894,183 @@ fn desktop_metadata_normalizes_prefixed_inherited_source_declarations() {
 }
 
 #[test]
+fn desktop_metadata_keeps_inherited_sources_that_name_the_desktop_path() {
+    let literal = "/host_mnt/Users/fixture/child";
+    let mut configured = desired();
+    configured["services"]["source"]["volumes"][1]["source"] = json!(literal);
+    let mut actual = containers();
+    actual[0]["HostConfig"]["Binds"] = json!([format!("{literal}:/bind:rw")]);
+    for container in actual.as_array_mut().unwrap() {
+        container["Mounts"][1]["Source"] = json!(literal);
+    }
+    let compose: Compose = serde_json::from_value(configured).unwrap();
+    let images: Vec<Image> = serde_json::from_value(
+        json!([{"Id":"sha256:fixture","RepoTags":["fixture:1"],"Config":{"Volumes":{"/data":{}}}}]),
+    )
+    .unwrap();
+    let metadata: volhint::DaemonInfo =
+        serde_json::from_value(json!({"OperatingSystem":"Docker Desktop"})).unwrap();
+    let inspect = |actual: &Value| {
+        let actual: Vec<Container> = serde_json::from_value(actual.clone()).unwrap();
+        volhint::audit_with_daemon_info(&compose, &images, Some(&actual), Some(&metadata))
+    };
+    let report = inspect(&actual);
+    assert_eq!(
+        report.exit_code(),
+        0,
+        "{}",
+        serde_json::to_string(&report).unwrap()
+    );
+    for service in &report.services {
+        assert_eq!(
+            service.containers[0].mounts[1].source.as_deref(),
+            Some(literal),
+            "{}",
+            service.service
+        );
+    }
+    report.validate_snapshot().unwrap();
+    assert_eq!(compare(&report, &report).unwrap().exit_code(), 0);
+    for container in actual.as_array_mut().unwrap() {
+        container["Mounts"][1]["Source"] = json!("/host_mnt/Users/fixture/other");
+    }
+    assert!(
+        inspect(&actual)
+            .findings
+            .iter()
+            .any(|finding| finding.code == "VH005")
+    );
+}
+
+#[test]
+fn inherited_desktop_file_sources_keep_effective_declaration_identity() {
+    for kind in ["secret", "config"] {
+        for shape in ["short", "long", "last-reference", "volume-override"] {
+            let literal = "/host_mnt/Users/fixture/entry";
+            let target = if kind == "secret" && shape == "short" {
+                "/run/secrets/entry"
+            } else {
+                "/entry"
+            };
+            let key = format!("{kind}s");
+            let mut configured = desired();
+            configured[&key] = json!({
+                "entry":{"file":literal},
+                "discarded":{"file":"/host_mnt/Users/fixture/discarded"}
+            });
+            configured["services"]["source"][&key] = match shape {
+                "short" => json!(["entry"]),
+                "last-reference" => json!([
+                    {"source":"discarded","target":target},
+                    {"source":"entry","target":target}
+                ]),
+                _ => json!([{"source":"entry","target":target}]),
+            };
+            if shape == "volume-override" {
+                configured[&key]["entry"]["file"] = json!("/host_mnt/Users/fixture/discarded");
+                configured["services"]["source"]["volumes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"type":"bind","source":literal,"target":target,"read_only":true}));
+            }
+            let mut actual = containers();
+            actual[0]["HostConfig"]["Mounts"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"Type":"bind","Source":literal,"Target":target,"ReadOnly":true}));
+            for container in actual.as_array_mut().unwrap() {
+                container["Mounts"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"Type":"bind","Source":literal,"Destination":target,"RW":false}));
+            }
+            let compose: Compose = serde_json::from_value(configured).unwrap();
+            let images: Vec<Image> = serde_json::from_value(json!([{
+                "Id":"sha256:fixture","RepoTags":["fixture:1"],
+                "Config":{"Volumes":{"/data":{}}}
+            }]))
+            .unwrap();
+            let metadata: volhint::DaemonInfo =
+                serde_json::from_value(json!({"OperatingSystem":"Docker Desktop"})).unwrap();
+            let inspect = |actual: &Value| {
+                let actual: Vec<Container> = serde_json::from_value(actual.clone()).unwrap();
+                volhint::audit_with_daemon_info(&compose, &images, Some(&actual), Some(&metadata))
+            };
+            let report = inspect(&actual);
+            assert_eq!(report.exit_code(), 0, "{kind} {shape}");
+            for service in &report.services {
+                let mount = service.containers[0]
+                    .mounts
+                    .iter()
+                    .find(|mount| mount.target == target)
+                    .unwrap();
+                assert_eq!(mount.source.as_deref(), Some(literal), "{kind} {shape}");
+            }
+            report.validate_snapshot().unwrap();
+            actual[1]["Mounts"][2]["Source"] = json!("/Users/fixture/entry");
+            let changed = inspect(&actual);
+            assert_eq!(changed.exit_code(), 2, "{kind} {shape}");
+            assert!(changed.findings.iter().any(|finding| {
+                finding.code == "VH005"
+                    && finding.service.as_deref() == Some("app")
+                    && finding.target.as_deref() == Some(target)
+            }));
+        }
+    }
+}
+
+#[test]
+fn inherited_file_projections_share_the_report_byte_budget() {
+    for (shape, count, bytes, references) in [
+        ("file", 65, 1024 * 1024, 1),
+        ("duplicate-file", 32, 256 * 1024, 9),
+        ("discarded-bind", 65, 1024 * 1024, 0),
+    ] {
+        for exhaust in [false, true] {
+            let path = format!("/host/{}", "x".repeat(bytes));
+            let mut configured = json!({"name":"fixture","services":{
+                "app":{"image":"fixture:1","volumes_from":[]},
+                "source":{"image":"fixture:1","configs":vec!["entry"; references]}
+            },"configs":{"entry":{"file":path}}});
+            if shape == "discarded-bind" {
+                configured["services"]["source"]["volumes"] = json!([
+                    {"type":"bind","source":"/host/kept","target":"/entry"},
+                    {"type":"bind","source":path,"target":"/entry"}
+                ]);
+            }
+            let mut actual = Vec::new();
+            for index in 0..if exhaust { count } else { 1 } {
+                let id = format!("source-{index}");
+                configured["services"]["app"]["volumes_from"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(format!("container:{id}")));
+                actual.push(json!({"Id":id,"Name":format!("/fixture-source-{index}"),
+                    "Image":"sha256:fixture","Mounts":[],"HostConfig":{},
+                    "Config":{"Labels":{"com.docker.compose.project":"fixture",
+                                          "com.docker.compose.service":"source"}}}));
+            }
+            let compose: Compose = serde_json::from_value(configured).unwrap();
+            let images: Vec<Image> = serde_json::from_value(json!([{
+                "Id":"sha256:fixture","RepoTags":["fixture:1"],"Config":{}
+            }]))
+            .unwrap();
+            let actual: Vec<Container> = serde_json::from_value(json!(actual)).unwrap();
+            let report = audit(&compose, &images, Some(&actual));
+            let limited = report.findings.iter().any(|finding| {
+                finding.code == "VH006" && finding.message.contains("report resource limit")
+            });
+            assert_eq!(limited, exhaust, "{shape}");
+            if exhaust {
+                assert_eq!(report.exit_code(), 2, "{shape}");
+                assert!(!report.complete);
+            }
+            report.validate_snapshot().unwrap();
+        }
+    }
+}
+
+#[test]
 fn preflight_tmpfs_source_override_does_not_inherit_hidden_storage() {
     let mut configured = desired();
     configured["services"]["middle"] = json!({"image":"fixture:1",
