@@ -181,7 +181,10 @@ are checked. Missing, false or unrecognized one-off labels retain normal auditin
 `tool_version` records the installed package version; `project_name` records the
 normalized Compose name and can be null when unknown offline. Live reports record
 the Docker daemon ID; offline reports have a null `daemon_id`. Observed mounts use
-`type`, matching configured mounts. Legacy schema 1 and 2 reports still load
+`type`, matching configured mounts. When `volumes_from` was checked, a container
+lists the sources it was observed to inherit from in its own `volumes_from`: a
+service's sole replica as `service:mode`, any other container as
+`container:name:mode`. Legacy schema 1 and 2 reports still load
 without provenance metadata. Saved reports accept observed `kind`; supplying
 both names is rejected. Schemas 3 and later validate provenance metadata. Known different daemon or
 project identities cannot be compared when both reports requested deployed
@@ -334,10 +337,7 @@ and 2 means unknown or failed evidence. See the [lineage workflow](workflows.md#
   evidence in incomplete saved reports and can be compared; they never establish
   applied content or authorize a baseline. `volumes_from` uses supplied source
   container inspections and `HostConfig.VolumesFrom` links, including recursive
-  inheritance. When inheritance was checked, each container report lists the
-  sources it was observed to inherit from in `volumes_from`: a service's sole
-  replica as `service:mode`, any other container as `container:name:mode`.
-  Before deployment, with no containers supplied or an empty capture,
+  inheritance. Before deployment, with no containers supplied or an empty capture,
   it derives inherited intent from resolved Compose mounts and available source
   image declarations. This establishes configuration, not deployed storage.
   Direct mounts override inherited targets; later inheritance
