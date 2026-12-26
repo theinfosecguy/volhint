@@ -130,6 +130,13 @@ impl Report {
                 if container.id.is_empty() || !containers.insert(container.id.as_str()) {
                     return Err("Snapshot contains an empty or duplicate container ID.".to_owned());
                 }
+                for reference in container.volumes_from.iter().flatten() {
+                    if !crate::inheritance::Reference::parse(reference, true)
+                        .is_ok_and(|parsed| parsed.canonical() == *reference)
+                    {
+                        return Err("Snapshot contains invalid volumes_from evidence.".to_owned());
+                    }
+                }
                 container_references.insert((
                     service.service.as_str(),
                     if container.name.is_empty() {

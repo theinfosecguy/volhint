@@ -326,6 +326,37 @@ impl<'a> Inheritance<'a> {
             .collect()
     }
 
+    /// Names a container's observed sources as Compose references, which survive recreation.
+    pub fn observed_references(&self, container: &Container) -> Option<Vec<String>> {
+        let links = container.host_config.as_ref()?.volumes_from.as_ref()?;
+        links
+            .iter()
+            .map(|value| {
+                let link = Reference::parse(value, false).ok()?;
+                let source = self.source(&link).ok()?;
+                let mode = if link.read_only { "ro" } else { "rw" };
+                let service = self
+                    .service_by_container
+                    .get(&key(source))
+                    .map(|(service, _)| *service)
+                    // Only a sole replica is identified by its service alone.
+                    .filter(|service| self.by_service.get(service).is_some_and(|c| c.len() == 1));
+                let name = match service {
+                    Some(service) => format!("{service}:{mode}"),
+                    None => {
+                        let name = source.name.trim_start_matches('/');
+                        let name = if name.is_empty() { &source.id } else { name };
+                        format!("container:{name}:{mode}")
+                    }
+                };
+                // A name that cannot be read back as a reference is left unrecorded.
+                Reference::parse(&name, true)
+                    .is_ok_and(|parsed| parsed.canonical() == name)
+                    .then_some(name)
+            })
+            .collect()
+    }
+
     fn extend(
         &mut self,
         mounts: &mut Mounts,

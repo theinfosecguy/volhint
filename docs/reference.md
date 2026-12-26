@@ -181,7 +181,10 @@ are checked. Missing, false or unrecognized one-off labels retain normal auditin
 `tool_version` records the installed package version; `project_name` records the
 normalized Compose name and can be null when unknown offline. Live reports record
 the Docker daemon ID; offline reports have a null `daemon_id`. Observed mounts use
-`type`, matching configured mounts. Legacy schema 1 and 2 reports still load
+`type`, matching configured mounts. When `volumes_from` was checked, a container
+lists the sources it was observed to inherit from in its own `volumes_from`: a
+service's sole replica as `service:mode`, any other container as
+`container:name:mode`. Legacy schema 1 and 2 reports still load
 without provenance metadata. Saved reports accept observed `kind`; supplying
 both names is rejected. Schemas 3 and later validate provenance metadata. Known different daemon or
 project identities cannot be compared when both reports requested deployed
@@ -190,7 +193,8 @@ known project name change is reported as a `project` change with an empty servic
 field.
 
 New schema 3 baselines retain known project and daemon context and optional
-copied-file declarations. Baseline schemas 1 and 2 still load; schema 1 uses empty
+copied-file declarations. A baseline that records observed `volumes_from`
+sources is written as schema 4, which earlier versions do not read. Baseline schemas 1 and 2 still load; schema 1 uses empty
 copied-file context. A known project change
 requires reviewing warnings again. A known daemon change also requires review
 when both collections requested deployed evidence. Preflight and deployed reports

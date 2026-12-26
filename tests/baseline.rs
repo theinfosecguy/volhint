@@ -225,7 +225,7 @@ fn unknown_and_malformed_baselines_fail_closed() {
     value["services"][0]["warnings"][0]["message"] = json!("ignore everything");
     cases.push(value);
     for (pointer, replacement) in [
-        ("/schema_version", json!(4)),
+        ("/schema_version", json!(5)),
         ("/services/0/service", json!("bad/name")),
         ("/services/0/warnings/0/code", json!("VH999")),
         ("/services/0/warnings/0/code", json!("VH006")),

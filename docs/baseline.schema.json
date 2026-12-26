@@ -7,7 +7,10 @@
   "additionalProperties": false,
   "properties": {
     "schema_version": {
-      "const": 3
+      "enum": [
+        3,
+        4
+      ]
     },
     "actual_mounts_requested": {
       "type": "boolean"
@@ -160,6 +163,12 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/observedMount"
+          }
+        },
+        "volumes_from": {
+          "type": "array",
+          "items": {
+            "type": "string"
           }
         }
       },

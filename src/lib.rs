@@ -296,6 +296,9 @@ pub struct ContainerReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
     pub mounts: Vec<ObservedMount>,
+    /// The sources this container inherits from, where inheritance was checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volumes_from: Option<Vec<String>>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -1290,7 +1293,11 @@ pub fn audit_with_daemon_info(
                         .and_then(|inherited| inherited.mount.source.as_deref())
                 })
             };
+            let mut observed_links = None;
             if !inheritance_unknown && (!expected_links.is_empty() || has_inherited) {
+                observed_links = inheritance
+                    .observed_references(container)
+                    .filter(|links| report.reserve(links));
                 match inheritance.links(container, &mut report) {
                     Ok(actual) if actual != expected_links => report.finding("VH005", Some(name), Some(container_name), None, "Observed volumes_from source containers or access modes differ from Compose."),
                     Err(reason) => report.finding("VH006", Some(name), Some(container_name), None, reason),
@@ -1640,6 +1647,7 @@ pub fn audit_with_daemon_info(
                 name: container.name.clone(),
                 image: container.image.clone(),
                 mounts: observed,
+                volumes_from: observed_links,
             };
             container_reports.push(container_report);
         }
