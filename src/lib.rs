@@ -1443,6 +1443,7 @@ pub fn audit_with_daemon_info(
             }
             let mut observed = Vec::new();
             let mut observed_targets = BTreeSet::new();
+            let mut container_anonymous_targets = BTreeSet::new();
             for (actual, target) in actual.iter().zip(&actual_targets) {
                 if report.limited {
                     break;
@@ -1460,8 +1461,7 @@ pub fn audit_with_daemon_info(
                         continue;
                     }
                 };
-                let first_at_target = observed_targets.insert(target.clone());
-                if !first_at_target {
+                if !observed_targets.insert(target.clone()) {
                     report.finding(
                         "VH007",
                         Some(name),
@@ -1526,8 +1526,8 @@ pub fn audit_with_daemon_info(
                 }
                 // Service-level warnings cover every replica; otherwise each replica reports its own.
                 if classification == "anonymous_volume"
-                    && first_at_target
                     && !anonymous_warning_targets.contains(&target)
+                    && container_anonymous_targets.insert(target.clone())
                 {
                     report.finding("VH003", Some(name), Some(container_name), Some(&target), "The supplied container uses an anonymous volume. A later down/up will not automatically reattach it.");
                 }

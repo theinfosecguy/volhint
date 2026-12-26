@@ -1055,6 +1055,18 @@ fn every_replica_reports_its_own_anonymous_volume_in_any_input_order() {
         warned.sort_unstable();
         assert_eq!(warned, ["/fixture-db-1", "/fixture-db-2"]);
     }
+    // Another mount at the same target does not hide the anonymous volume, in either order.
+    for reversed in [false, true] {
+        let mut actual = replica(1);
+        let mounts = actual["Mounts"].as_array_mut().unwrap();
+        mounts.push(json!({"Type":"bind","Source":"/host/extra","Destination":"/extra","RW":true}));
+        if reversed {
+            mounts.reverse();
+        }
+        let report = inspect(desired.clone(), Some(json!([actual])));
+        let count = |code: &str| report.findings.iter().filter(|f| f.code == code).count();
+        assert_eq!((count("VH003"), count("VH007")), (1, 1));
+    }
     // A warning already reported for the service is not repeated for each replica.
     let report = inspect(
         compose(json!([{"type":"volume","target":"/extra"}])),
