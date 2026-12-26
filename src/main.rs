@@ -595,13 +595,13 @@ fn live(args: &Args) -> Result<Report, String> {
     Ok(report)
 }
 
-/// Escapes what a terminal could misread, but not the quotes and backslashes of the
-/// identities a message has already quoted and escaped.
+/// Escapes what a terminal could misread, but not the quotes around the identities a
+/// message has already quoted. Backslashes stay escaped so that raw text remains unambiguous.
 fn escape_message(message: &str) -> String {
     message
         .chars()
         .map(|character| match character {
-            '"' | '\'' | '\\' => character.to_string(),
+            '"' | '\'' => character.to_string(),
             _ => character.escape_debug().to_string(),
         })
         .collect()

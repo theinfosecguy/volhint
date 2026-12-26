@@ -304,6 +304,7 @@ fn oneoff_labels_cannot_bypass_offline_project_association() {
     let desired = compose(json!([{"type":"volume","source":"db","target":"/data/db"}]));
     for (field, replacement) in [
         ("com.docker.compose.project", json!("foreign")),
+        ("com.docker.compose.service", json!("")),
         ("com.docker.compose.project", Value::Null),
         ("com.docker.compose.service", Value::Null),
     ] {

@@ -175,9 +175,9 @@ valid preflight state, and appears as an empty `containers` list. Without
 When deployed evidence was requested but no containers are reported, text output
 suggests checking the Compose project and profile options.
 Containers with a case-insensitive `com.docker.compose.oneoff=true` label are
-excluded from normal service replicas after their project label is checked,
-including a task of a service outside the resolved model, such as one in an
-inactive profile. Missing, false or unrecognized one-off labels retain normal auditing.
+excluded from normal service replicas after their project label is checked and
+a service label is found, including a task of a service outside the resolved
+model, such as one in an inactive profile. Missing, false or unrecognized one-off labels retain normal auditing.
 
 `tool_version` records the installed package version; `project_name` records the
 normalized Compose name and can be null when unknown offline. Live reports record

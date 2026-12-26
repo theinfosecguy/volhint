@@ -815,7 +815,7 @@ fn associate_containers<'a>(
             .filter(|p| !p.is_empty())
             .is_some_and(|p| project == Some(p));
         if in_project
-            && service.is_some()
+            && service.is_some_and(|service| !service.is_empty())
             && labels
                 .and_then(|labels| labels.get("com.docker.compose.oneoff"))
                 .is_some_and(|oneoff| oneoff.eq_ignore_ascii_case("true"))
