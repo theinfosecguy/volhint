@@ -240,27 +240,43 @@ fn process_substitution_supplies_both_inputs_without_capture_files() {
 #[test]
 fn a_descriptor_pipe_that_ends_without_input_fails_at_once() {
     // This test holds the write end of `/dev/fd/0`, as a shell's `<(...)` producer would.
-    for held in [Duration::ZERO, Duration::from_millis(300)] {
-        let started = Instant::now();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_volhint"))
-            .args(["--compose", "/dev/fd/0", "--images"])
-            .arg(fixture("images.json"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        std::thread::sleep(held);
-        drop(child.stdin.take());
-        let output = child.wait_with_output().unwrap();
-        assert_eq!(output.status.code(), Some(2));
-        assert!(output.stdout.is_empty());
-        assert_eq!(
-            String::from_utf8_lossy(&output.stderr),
-            "volhint: The Compose JSON input is empty; the command producing it may have failed.\n"
-        );
-        // It used to wait for the whole 30-second default deadline.
-        assert!(started.elapsed() < Duration::from_secs(15), "{held:?}");
+    let images = fixture("images.json");
+    let audit = [
+        "--compose",
+        "/dev/fd/0",
+        "--images",
+        images.to_str().unwrap(),
+    ];
+    for (arguments, label) in [
+        (&audit[..], "Compose"),
+        (
+            &["diff", "/dev/fd/0", "/dev/fd/0"][..],
+            "saved audit report",
+        ),
+    ] {
+        for held in [Duration::ZERO, Duration::from_millis(300)] {
+            let started = Instant::now();
+            let mut child = Command::new(env!("CARGO_BIN_EXE_volhint"))
+                .args(arguments)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            std::thread::sleep(held);
+            drop(child.stdin.take());
+            let output = child.wait_with_output().unwrap();
+            assert_eq!(output.status.code(), Some(2));
+            assert!(output.stdout.is_empty());
+            assert_eq!(
+                String::from_utf8_lossy(&output.stderr),
+                format!(
+                    "volhint: The {label} JSON input is empty; the command producing it may have failed.\n"
+                )
+            );
+            // It used to wait for the whole 30-second default deadline.
+            assert!(started.elapsed() < Duration::from_secs(15), "{held:?}");
+        }
     }
 }
 

@@ -404,7 +404,7 @@ fn read<T: DeserializeOwned>(path: &PathBuf, label: &str, timeout: Duration) -> 
 #[cfg(unix)]
 struct PipeReader {
     file: File,
-    /// Until a writer has connected to a named pipe, its end of input means "not yet".
+    /// Until a named pipe has delivered data, its end of input means "no writer yet".
     writer_seen: bool,
 }
 
@@ -420,8 +420,7 @@ impl io::Read for PipeReader {
             }
             match io::Read::read(&mut self.file, buffer) {
                 Ok(0) if !self.writer_seen => {}
-                // An empty pipe only blocks while a writer holds it open.
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => self.writer_seen = true,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 result => {
                     self.writer_seen = true;
                     return result;
