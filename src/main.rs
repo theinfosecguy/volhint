@@ -331,13 +331,23 @@ fn parse<T: DeserializeOwned>(bytes: &[u8], label: &str) -> Result<T, String> {
     })
 }
 
+/// An empty stream usually means its producer failed, which a parse position does not convey.
+fn parse_stream<T: DeserializeOwned>(bytes: &[u8], label: &str) -> Result<T, String> {
+    if bytes.is_empty() {
+        return Err(format!(
+            "The {label} JSON input is empty; the command producing it may have failed."
+        ));
+    }
+    parse(bytes, label)
+}
+
 fn read<T: DeserializeOwned>(path: &PathBuf, label: &str, timeout: Duration) -> Result<T, String> {
     if path.as_os_str() == "-" {
         if STDIN_READ.swap(true, Ordering::Relaxed) {
             return Err("Standard input can only supply one JSON input per invocation.".into());
         }
         let bytes = stream(std::io::stdin(), label, timeout)?;
-        return parse(&bytes, label);
+        return parse_stream(&bytes, label);
     }
     let mut options = File::options();
     options.read(true);
@@ -357,11 +367,14 @@ fn read<T: DeserializeOwned>(path: &PathBuf, label: &str, timeout: Duration) -> 
     {
         use std::os::unix::fs::FileTypeExt;
         if metadata.file_type().is_fifo() {
-            return parse(
+            return parse_stream(
                 &stream(
                     PipeReader {
                         file,
-                        received_data: false,
+                        // A descriptor such as `<(...)` passes has had its writer from the start.
+                        writer_seen: path.starts_with("/dev/fd")
+                            || path.starts_with("/dev/stdin")
+                            || path.starts_with("/proc"),
                     },
                     label,
                     timeout,
@@ -391,7 +404,8 @@ fn read<T: DeserializeOwned>(path: &PathBuf, label: &str, timeout: Duration) -> 
 #[cfg(unix)]
 struct PipeReader {
     file: File,
-    received_data: bool,
+    /// Until a writer has connected to a named pipe, its end of input means "not yet".
+    writer_seen: bool,
 }
 
 #[cfg(unix)]
@@ -405,10 +419,11 @@ impl io::Read for PipeReader {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             match io::Read::read(&mut self.file, buffer) {
-                Ok(0) if !self.received_data => {}
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Ok(0) if !self.writer_seen => {}
+                // An empty pipe only blocks while a writer holds it open.
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => self.writer_seen = true,
                 result => {
-                    self.received_data = true;
+                    self.writer_seen = true;
                     return result;
                 }
             }

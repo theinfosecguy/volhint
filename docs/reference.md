@@ -375,7 +375,8 @@ and 2 means unknown or failed evidence. See the [lineage workflow](workflows.md#
   Cleanup cannot cover a process deliberately escaping that group, or SIGKILL
   sent to the inspector itself.
 - Each offline JSON input and each Docker command's stdout is limited to 64 MiB.
-  Offline inputs may be regular files, stdin (`-`), or named pipes. Docker
+  Offline inputs may be regular files, stdin (`-`), or named pipes. A pipe passed
+  as `<(...)` whose command ends without output fails at once as empty input. Docker
   receives closed stdin, and its stderr is discarded without buffering. These
   bounds do not limit the Docker daemon's own resource consumption.
 - The report does not serialize environment variables or their values. Raw
