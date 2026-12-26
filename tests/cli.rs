@@ -2939,10 +2939,15 @@ fn baseline_json_scopes_new_reviews_to_the_project_and_accepts_legacy_reviews() 
     );
     assert_eq!(baseline_warning_statuses(&same), [("VH002", "reviewed")]);
     compose["name"] = json!("project-b");
-    let changed = baseline_cli_result(
-        &mut baseline_cli_audit(&directory, &compose, &images, None, Some(&baseline)),
-        1,
+    let output = baseline_cli_audit(&directory, &compose, &images, None, Some(&baseline))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "volhint: The baseline was reviewed for another Compose project name; none of its reviews apply.\n"
     );
+    let changed: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(baseline_warning_statuses(&changed), [("VH002", "new")]);
     assert_eq!(
         changed["baseline_summary"],

@@ -1051,8 +1051,38 @@ fn baseline_daemon_context_only_gates_two_deployed_collections() {
             summary.new_warnings,
             usize::from(before_deployed && after_deployed)
         );
+        assert_eq!(
+            summary
+                .scope_mismatch
+                .is_some_and(|reason| reason.contains("Docker daemon")),
+            before_deployed && after_deployed
+        );
         after.project_name = Some("different-project".into());
-        assert_eq!(baseline.apply(&after).unwrap().new_warnings, 1);
+        let summary = baseline.apply(&after).unwrap();
+        assert_eq!(summary.new_warnings, 1);
+        assert!(summary.scope_mismatch.unwrap().contains("Compose project"));
+    }
+    // A live capture taken before deployment holds no container evidence to tie it to a daemon.
+    let mut before = report();
+    before.daemon_id = Some("first-daemon".into());
+    before.services[0].containers.clear();
+    let mut after = before.clone();
+    after.daemon_id = Some("second-daemon".into());
+    assert!(before.actual_mounts_requested && after.actual_mounts_requested);
+    let baseline = Baseline::from_report(&before).unwrap();
+    for deployed in [false, true] {
+        if deployed {
+            after.services[0].containers = report().services[0].containers.clone();
+        }
+        let summary = baseline.apply(&after).unwrap();
+        assert_eq!(
+            (
+                summary.existing_warnings,
+                summary.new_warnings,
+                summary.scope_mismatch
+            ),
+            (1, 0, None)
+        );
     }
 }
 

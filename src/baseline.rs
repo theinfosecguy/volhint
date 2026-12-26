@@ -89,6 +89,9 @@ pub struct BaselineSummary {
     pub stale_warnings: usize,
     #[serde(skip)]
     reviewed: BTreeSet<usize>,
+    /// Why no review in this baseline could apply to the report, when its scope differs.
+    #[serde(skip)]
+    pub scope_mismatch: Option<&'static str>,
 }
 
 impl BaselineSummary {
@@ -252,19 +255,35 @@ impl Baseline {
                 .map(|w| w.count)
                 .sum(),
             reviewed: BTreeSet::new(),
+            scope_mismatch: None,
         };
-        if report.validate_snapshot().is_err()
-            || unknown_services.contains(&None)
-            || (self.actual_mounts_requested
-                && report.actual_mounts_requested
-                && self
-                    .daemon_id
-                    .as_ref()
-                    .is_some_and(|id| report.daemon_id.as_ref() != Some(id)))
-            || self
-                .project_name
+        if self
+            .project_name
+            .as_ref()
+            .is_some_and(|name| report.project_name.as_ref() != Some(name))
+        {
+            summary.scope_mismatch = Some(
+                "The baseline was reviewed for another Compose project name; none of its reviews apply.",
+            );
+        } else if self.actual_mounts_requested
+            && report.actual_mounts_requested
+            // Only reviewed container evidence belongs to one daemon; Compose and image evidence does not.
+            && self
+                .services
+                .iter()
+                .any(|service| !service.context.observed_containers.is_empty())
+            && self
+                .daemon_id
                 .as_ref()
-                .is_some_and(|name| report.project_name.as_ref() != Some(name))
+                .is_some_and(|id| report.daemon_id.as_ref() != Some(id))
+        {
+            summary.scope_mismatch = Some(
+                "The baseline holds container evidence from another Docker daemon; none of its reviews apply.",
+            );
+        }
+        if summary.scope_mismatch.is_some()
+            || report.validate_snapshot().is_err()
+            || unknown_services.contains(&None)
         {
             return Ok(summary);
         }
