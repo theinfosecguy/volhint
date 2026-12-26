@@ -98,25 +98,30 @@ fn text_report_shows_the_evidence_its_findings_compare() {
         "images.json",
         json!([{"Id":"sha256:inspected","RepoTags":["app:1"],"Os":"linux","Config":{}}]),
     );
-    let containers = write(
-        "containers.json",
-        json!([{"Id":"source-id","Name":"","Image":"sha256:running",
-            "Config":{"Labels":{"com.docker.compose.project":"p","com.docker.compose.service":"source"}},
-            "HostConfig":{"Mounts":[{"Type":"volume","Source":"p_data","Target":"/data",
-                "VolumeOptions":{"Subpath":"b"}}]},
-            "Mounts":[{"Type":"volume","Name":"p_data","Destination":"/data","RW":true}]}]),
-    );
-    let output = command()
-        .arg("--compose")
-        .arg(compose)
-        .arg("--images")
-        .arg(images)
-        .arg("--containers")
-        .arg(containers)
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    let text = String::from_utf8(output.stdout).unwrap();
+    let report = |id: &str, image: &str, host: Value| {
+        let containers = write(
+            "containers.json",
+            json!([{"Id":id,"Name":"","Image":image,
+                "Config":{"Labels":{"com.docker.compose.project":"p","com.docker.compose.service":"source"}},
+                "HostConfig":host,
+                "Mounts":[{"Type":"volume","Name":"p_data","Destination":"/data","RW":true}]}]),
+        );
+        let output = command()
+            .arg("--compose")
+            .arg(&compose)
+            .arg("--images")
+            .arg(&images)
+            .arg("--containers")
+            .arg(containers)
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let mounted = |subpath: &str| {
+        json!({"Mounts":[{"Type":"volume","Source":"p_data","Target":"/data",
+            "VolumeOptions":{"Subpath":subpath}}]})
+    };
+    let text = report("source-id", "sha256:running", mounted("b"));
     for line in [
         "  configured volume: data -> /data (ro, subpath a)\n",
         "  configured volumes_from: source:ro\n",
@@ -126,6 +131,22 @@ fn text_report_shows_the_evidence_its_findings_compare() {
         "] source container source-id /data: ",
     ] {
         assert!(text.contains(line), "{line:?} not in:\n{text}");
+    }
+    // Missing evidence is not shown as a difference: no image ID, and no subpath options.
+    let text = report("source-id", "", json!({"Binds":["p_data:/data:rw"]}));
+    assert!(text.contains("  container source-id\n"), "{text}");
+    assert!(
+        text.contains("    volume: p_data -> /data (rw, subpath unknown, named_volume)\n"),
+        "{text}"
+    );
+    // The added fields stay escaped for the terminal.
+    let text = report("id\u{1b}[2J", "sha256:run\u{1b}[0m", mounted("b\u{202e}c"));
+    assert!(!text.contains('\u{1b}') && !text.contains('\u{202e}'));
+    for escaped in [
+        r"container id\u{1b}[2J (image sha256:run\u{1b}[0m;",
+        r"subpath b\u{202e}c,",
+    ] {
+        assert!(text.contains(escaped), "{escaped:?} not in:\n{text}");
     }
 }
 

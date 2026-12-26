@@ -637,6 +637,7 @@ fn display(report: &Report, baseline: Option<&BaselineSummary>) -> String {
             out.push_str(&format!("  container {}", identity.escape_debug()));
             if let (Some(actual), Some(inspected)) = (&container.image, &service.image_id)
                 && actual != inspected
+                && !actual.is_empty()
             {
                 out.push_str(&format!(
                     " (image {}; inspected target image {})",
@@ -646,7 +647,17 @@ fn display(report: &Report, baseline: Option<&BaselineSummary>) -> String {
             }
             out.push('\n');
             for mount in &container.mounts {
-                let subpath = mount.subpath.as_deref().filter(|path| !path.is_empty());
+                // Where Compose asks for a subpath, absent evidence is not the same as none.
+                let expects_subpath = service.configures_subpath(&mount.target);
+                let subpath = match mount.subpath.as_deref() {
+                    None if mount.kind == "volume" && expects_subpath => {
+                        Some(", subpath unknown".to_owned())
+                    }
+                    Some(path) if !path.is_empty() => {
+                        Some(format!(", subpath {}", path.escape_debug()))
+                    }
+                    _ => None,
+                };
                 out.push_str(&format!(
                     "    {}: {} -> {} ({}{}, {})\n",
                     mount.kind.escape_debug(),
@@ -657,9 +668,7 @@ fn display(report: &Report, baseline: Option<&BaselineSummary>) -> String {
                         Some(false) => "rw",
                         None => "unknown mode",
                     },
-                    subpath
-                        .map(|path| format!(", subpath {}", path.escape_debug()))
-                        .unwrap_or_default(),
+                    subpath.unwrap_or_default(),
                     mount.classification
                 ));
             }

@@ -156,6 +156,15 @@ impl Mount {
     }
 }
 
+impl ServiceReport {
+    /// Whether Compose configures a volume subpath at this target.
+    pub fn configures_subpath(&self, target: &str) -> bool {
+        self.configured_mounts
+            .iter()
+            .any(|mount| mount.target == target && mount.subpath().is_some())
+    }
+}
+
 #[derive(Deserialize)]
 struct Volume {
     name: Option<String>,
