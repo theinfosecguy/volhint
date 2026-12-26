@@ -428,7 +428,9 @@ The second form uses Bash process substitution on Unix. Each stream retains the
 Use `-` for only one input per invocation. A producer that stays open after
 writing JSON must close its output before the deadline. A named pipe waits for
 initial data within that same deadline; no writer or an entirely empty stream
-produces a timeout diagnostic.
+produces a timeout diagnostic. Standard input and a `<(...)` descriptor end when
+their producer does, so a producer that fails without output is reported at once
+as empty input.
 Docker JSON and reports can contain local names and paths; pipe only trusted producers.
 
 ### Distinguishing incomplete reports
