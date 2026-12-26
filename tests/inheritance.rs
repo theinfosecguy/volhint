@@ -814,6 +814,50 @@ fn preflight_derives_recursive_configured_intent_without_deployed_containers() {
 }
 
 #[test]
+fn undeployed_inheritance_is_resolved_beside_unrelated_containers() {
+    let mut configured = desired();
+    configured["services"]["web"] = json!({"image":"fixture:1","volumes":[
+        {"type":"volume","source":"data","target":"/data"}]});
+    let web = json!({"Id":"web-id","Name":"/fixture-web-1","Image":"sha256:fixture",
+        "Config":{"Labels":{"com.docker.compose.project":"fixture","com.docker.compose.service":"web"},"Volumes":{"/data":{}}},
+        "HostConfig":{"Mounts":[{"Type":"volume","Source":"engine-data","Target":"/data"}]},
+        "Mounts":[{"Type":"volume","Name":"engine-data","Destination":"/data","RW":true}]});
+    let intent = |report: &Report| {
+        let app = serde_json::to_value(app(report)).unwrap();
+        (
+            app["volumes_from"].clone(),
+            app["configured_mounts"].clone(),
+        )
+    };
+    // With only the unrelated service running, the pair is judged from configuration.
+    let preflight = inspect(configured.clone(), None);
+    let beside = inspect(configured.clone(), Some(json!([web])));
+    assert_eq!(beside.exit_code(), 0, "{:?}", beside.findings.len());
+    assert_eq!(intent(&beside), intent(&preflight));
+    // An undeployed consumer follows its source's container once that exists.
+    let source_only = inspect(configured.clone(), Some(json!([web, containers()[0]])));
+    assert_eq!(source_only.exit_code(), 0);
+    assert_eq!(intent(&source_only), intent(&preflight));
+    // A deployed consumer still needs the container it inherits from.
+    let consumer_only = inspect(configured.clone(), Some(json!([web, containers()[1]])));
+    assert_eq!(consumer_only.exit_code(), 2);
+    assert!(
+        consumer_only.findings.iter().any(|finding| {
+            finding.code == "VH007" && finding.service.as_deref() == Some("app")
+        })
+    );
+    // The same holds through an intermediate service, whichever end of the chain runs.
+    configured["services"]["middle"] = json!({"image":"fixture:1","volumes_from":["source"]});
+    configured["services"]["app"]["volumes_from"] = json!(["middle"]);
+    let preflight = inspect(configured.clone(), None);
+    for actual in [json!([web]), json!([web, containers()[0]])] {
+        let report = inspect(configured.clone(), Some(actual));
+        assert_eq!(report.exit_code(), 0);
+        assert_eq!(intent(&report), intent(&preflight));
+    }
+}
+
+#[test]
 fn preflight_inheritance_preserves_anonymous_warnings_and_unresolved_sources() {
     let mut configured = desired();
     configured["services"]["source"]["volumes"]

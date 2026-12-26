@@ -75,7 +75,6 @@ pub(super) struct Desired {
 pub(super) struct Inheritance<'a> {
     compose: &'a Compose,
     service_images: &'a BTreeMap<&'a str, Option<&'a crate::Image>>,
-    configured_only: bool,
     configured_cache: BTreeMap<&'a str, Resolution>,
     configured_visiting: BTreeSet<&'a str>,
     desktop: bool,
@@ -130,7 +129,6 @@ impl<'a> Inheritance<'a> {
         Self {
             compose,
             service_images,
-            configured_only: containers.is_empty(),
             configured_cache: BTreeMap::new(),
             configured_visiting: BTreeSet::new(),
             desktop,
@@ -193,12 +191,17 @@ impl<'a> Inheritance<'a> {
 
     pub fn desired(
         &mut self,
+        consumer: &str,
         references: &[Reference<'_>],
         report: &mut Report,
     ) -> Result<Desired, &'static str> {
         let mut desired = Desired::default();
         for reference in references {
-            let resolved = if self.configured_only && !reference.external {
+            // With neither service deployed there is no container to follow, only configuration.
+            let undeployed = [consumer, reference.source]
+                .iter()
+                .all(|service| self.by_service.get(service).is_none_or(Vec::is_empty));
+            let resolved = if undeployed && !reference.external {
                 self.resolve_configured(reference.source, report)?
             } else {
                 let source = self.source(reference)?;
@@ -240,7 +243,7 @@ impl<'a> Inheritance<'a> {
         report: &mut Report,
     ) -> Result<Mounts, &'static str> {
         let references = self.references(service.volumes_from.as_ref(), report)?;
-        let mut mounts = self.desired(&references, report)?.mounts;
+        let mut mounts = self.desired(name, &references, report)?.mounts;
         let mut proof = crate::new_report(None, false);
         let (direct, _, direct_targets, _) =
             crate::configured_mounts(self.compose, name, service, &mut proof);

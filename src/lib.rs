@@ -1111,7 +1111,7 @@ pub fn audit_with_daemon_info(
                     .iter()
                     .map(inheritance::Reference::canonical)
                     .collect();
-                inheritance.desired(&references, &mut report)
+                inheritance.desired(name, &references, &mut report)
             }) {
             Ok(desired) => (desired.links, desired.mounts, false),
             Err(reason) => {
