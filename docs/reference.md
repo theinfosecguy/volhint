@@ -229,7 +229,7 @@ locations. Service findings also carry a logical `services/SERVICE` location.
 A single Compose JSON or explicit live `-f` input supplies whole-file physical
 context. With multiple inputs, the primary location is logical and every file
 appears as related whole-input context; no result is assigned blindly to the first
-file. Stdin and live Compose discovery use logical context because normalized
+file. Stdin, pipes such as `<(...)`, and live Compose discovery use logical context because normalized
 Compose output does not retain declaration file provenance. All known input files
 appear once in `artifacts`, including repeated diff operands. No source line
 numbers, snippets or declaration file associations are inferred. Paths resolve
