@@ -153,8 +153,13 @@ impl Baseline {
             return Err("A warning refers to an absent service.");
         }
         services.sort_by(|left, right| left.service.cmp(&right.service));
+        // Observed links are a schema 4 field; other baselines stay readable by schema 3 tools.
+        let links = services.iter().any(|service: &BaselineService| {
+            let mut containers = service.context.observed_containers.iter();
+            containers.any(|container| container.volumes_from.is_some())
+        });
         let baseline = Self {
-            schema_version: 3,
+            schema_version: if links { 4 } else { 3 },
             actual_mounts_requested: report.actual_mounts_requested,
             project_name: report.project_name.clone(),
             daemon_id: report.daemon_id.clone(),
@@ -165,7 +170,7 @@ impl Baseline {
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
-        if !matches!(self.schema_version, 1..=3) {
+        if !matches!(self.schema_version, 1..=4) {
             return Err("Unsupported baseline schema version.");
         }
         if self.project_name.as_deref().is_some_and(|name| !text(name))
@@ -181,6 +186,10 @@ impl Baseline {
         for service in &self.services {
             if self.schema_version < 2 && !service.context.copied_files.is_empty() {
                 return Err("Copied-file context requires baseline schema version 2.");
+            }
+            let mut containers = service.context.observed_containers.iter();
+            if self.schema_version < 4 && containers.any(|c| c.volumes_from.is_some()) {
+                return Err("Observed volumes_from context requires baseline schema version 4.");
             }
             if !compose_key(&service.service) || !services.insert(&service.service) {
                 return Err("Invalid or duplicate baseline service.");
@@ -363,7 +372,9 @@ impl ServiceContext {
                     .collect::<BTreeSet<_>>()
     }
 
-    /// Baselines saved before observed links were recorded keep matching any links.
+    /// A reviewed link mismatch is bound to the observed sources. Baselines saved before
+    /// those were recorded match any, and once the links match Compose again no such
+    /// review is in use.
     fn same_observed_links(&self, other: &Self) -> bool {
         let links = |context: &Self| {
             context
@@ -372,8 +383,13 @@ impl ServiceContext {
                 .map(|container| container.volumes_from.clone())
                 .collect::<BTreeSet<_>>()
         };
-        let reviewed = links(self);
-        reviewed.iter().all(Option::is_none) || reviewed == links(other)
+        let (reviewed, current) = (links(self), links(other));
+        reviewed.iter().all(Option::is_none)
+            || current
+                .iter()
+                .flatten()
+                .all(|observed| *observed == other.volumes_from)
+            || reviewed == current
     }
 
     fn canonical(&self) -> Self {

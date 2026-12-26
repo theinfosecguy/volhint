@@ -190,7 +190,8 @@ known project name change is reported as a `project` change with an empty servic
 field.
 
 New schema 3 baselines retain known project and daemon context and optional
-copied-file declarations. Baseline schemas 1 and 2 still load; schema 1 uses empty
+copied-file declarations. A baseline that records observed `volumes_from`
+sources is written as schema 4, which earlier versions do not read. Baseline schemas 1 and 2 still load; schema 1 uses empty
 copied-file context. A known project change
 requires reviewing warnings again. A known daemon change also requires review
 when both collections requested deployed evidence. Preflight and deployed reports
@@ -333,9 +334,10 @@ and 2 means unknown or failed evidence. See the [lineage workflow](workflows.md#
   evidence in incomplete saved reports and can be compared; they never establish
   applied content or authorize a baseline. `volumes_from` uses supplied source
   container inspections and `HostConfig.VolumesFrom` links, including recursive
-  inheritance. Each container report lists the sources it was observed to
-  inherit from in `volumes_from`, as service references, when inheritance was
-  checked. Before deployment, with no containers supplied or an empty capture,
+  inheritance. When inheritance was checked, each container report lists the
+  sources it was observed to inherit from in `volumes_from`: a service's sole
+  replica as `service:mode`, any other container as `container:name:mode`.
+  Before deployment, with no containers supplied or an empty capture,
   it derives inherited intent from resolved Compose mounts and available source
   image declarations. This establishes configuration, not deployed storage.
   Direct mounts override inherited targets; later inheritance

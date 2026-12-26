@@ -744,50 +744,131 @@ fn reviewed_link_drift_is_bound_to_the_observed_sources() {
         container["Config"]["Labels"]["com.docker.compose.service"] = json!(name);
         actual.as_array_mut().unwrap().push(container);
     }
-    let inheriting = |link: &str, id: &str| {
+    // `edit` adjusts the supplied containers after the app's link is set.
+    let inheriting = |link: &str, edit: &dyn Fn(&mut Value)| {
         let mut actual = actual.clone();
-        actual[1]["Id"] = json!(id);
         actual[1]["HostConfig"]["VolumesFrom"] = json!([link]);
+        edit(&mut actual);
         inspect(configured.clone(), Some(actual))
     };
+    let unchanged = |_: &mut Value| {};
     let links = |report: &Report| app(report).containers[0].volumes_from.clone();
-    assert_eq!(inheriting("source-id:rw", "app-id").exit_code(), 0);
-    let drifted = inheriting("second-id", "app-id");
+    let new_warnings =
+        |baseline: &Baseline, report: &Report| baseline.apply(report).unwrap().new_warnings;
+    let matching = inheriting("source-id:rw", &unchanged);
+    assert_eq!(matching.exit_code(), 0);
+    assert_eq!(links(&matching), Some(vec!["source:rw".to_owned()]));
+    let drifted = inheriting("second-id", &unchanged);
     assert_eq!(drifted.exit_code(), 1);
     assert_eq!(links(&drifted), Some(vec!["second:rw".to_owned()]));
     drifted.validate_snapshot().unwrap();
     let baseline = Baseline::from_report(&drifted).unwrap();
-    let new_warnings =
-        |baseline: &Baseline, report: &Report| baseline.apply(report).unwrap().new_warnings;
-    // Recreating the container keeps the review; another source or mode reopens it.
     assert_eq!(
-        new_warnings(&baseline, &inheriting("second-id:rw", "recreated")),
-        0
+        serde_json::to_value(&baseline).unwrap()["schema_version"],
+        4
     );
+    // Recreating either container keeps the review; another source or mode reopens it.
+    let recreated = inheriting("recreated-second:rw", &|actual| {
+        actual[1]["Id"] = json!("recreated-app");
+        actual[2]["Id"] = json!("recreated-second");
+    });
+    assert_eq!(new_warnings(&baseline, &recreated), 0);
     assert_eq!(
-        new_warnings(&baseline, &inheriting("third-id", "app-id")),
+        new_warnings(&baseline, &inheriting("third-id", &unchanged)),
         1
     );
     assert_eq!(
-        new_warnings(&baseline, &inheriting("second-id:ro", "app-id")),
+        new_warnings(&baseline, &inheriting("second-id:ro", &unchanged)),
         1
     );
+    // Another replica of the same service is another source.
+    let replicas = |link: &str| {
+        inheriting(link, &|actual| {
+            let mut replica = actual[2].clone();
+            replica["Id"] = json!("second-id-2");
+            replica["Name"] = json!("/fixture-second-2");
+            actual.as_array_mut().unwrap().push(replica);
+        })
+    };
+    let first = replicas("second-id");
+    assert_eq!(
+        links(&first),
+        Some(vec!["container:fixture-second-1:rw".to_owned()])
+    );
+    let first = Baseline::from_report(&first).unwrap();
+    assert_eq!(new_warnings(&first, &replicas("second-id")), 0);
+    assert_eq!(new_warnings(&first, &replicas("second-id-2")), 1);
+    // A source outside the project that has no name is identified by its ID.
+    let unnamed = |index: usize| {
+        let link = actual[index]["Id"].as_str().unwrap().to_owned();
+        inheriting(&link, &|actual| {
+            actual[index]["Name"] = json!("");
+            actual[index]["Config"]
+                .as_object_mut()
+                .unwrap()
+                .remove("Labels");
+            actual.as_array_mut().unwrap().remove(5 - index);
+        })
+    };
+    let external = unnamed(2);
+    assert_eq!(
+        links(&external),
+        Some(vec!["container:second-id:rw".to_owned()])
+    );
+    let external = Baseline::from_report(&external).unwrap();
+    assert_eq!(new_warnings(&external, &unnamed(2)), 0);
+    assert_eq!(new_warnings(&external, &unnamed(3)), 1);
     // A baseline saved before links were recorded keeps matching any of them.
     let mut legacy = serde_json::to_value(&baseline).unwrap();
+    let saved = serde_json::from_value::<Baseline>(legacy.clone()).unwrap();
+    assert_eq!(new_warnings(&saved, &drifted), 0);
+    legacy["schema_version"] = json!(3);
+    assert!(
+        serde_json::from_value::<Baseline>(legacy.clone()).is_ok_and(|b| b.validate().is_err())
+    );
     for container in legacy["services"][0]["context"]["observed_containers"]
         .as_array_mut()
         .unwrap()
     {
-        assert!(
-            container
-                .as_object_mut()
-                .unwrap()
-                .remove("volumes_from")
-                .is_some()
-        );
+        container.as_object_mut().unwrap().remove("volumes_from");
     }
     let legacy: Baseline = serde_json::from_value(legacy).unwrap();
-    assert_eq!(new_warnings(&legacy, &inheriting("third-id", "app-id")), 0);
+    assert_eq!(
+        new_warnings(&legacy, &inheriting("third-id", &unchanged)),
+        0
+    );
+}
+
+#[test]
+fn resolving_link_drift_keeps_the_review_of_an_image_mismatch() {
+    let both = |link: &str| {
+        let mut actual = containers();
+        actual[1]["Image"] = json!("sha256:other");
+        actual[1]["HostConfig"]["VolumesFrom"] = json!([link]);
+        let mut configured = desired();
+        configured["services"]["second"] = configured["services"]["source"].clone();
+        let mut second = actual[0].clone();
+        second["Id"] = json!("second-id");
+        second["Name"] = json!("/fixture-second-1");
+        second["Config"]["Labels"]["com.docker.compose.service"] = json!("second");
+        actual.as_array_mut().unwrap().push(second);
+        inspect(configured, Some(actual))
+    };
+    let targetless = |report: &Report| {
+        report
+            .findings
+            .iter()
+            .filter(|finding| finding.code == "VH005" && finding.target.is_none())
+            .count()
+    };
+    let drifted = both("second-id");
+    assert_eq!(targetless(&drifted), 2);
+    let baseline = Baseline::from_report(&drifted).unwrap();
+    // Both warnings share one allowance; fixing the link must not reopen the image review.
+    let resolved = both("source-id");
+    assert_eq!(targetless(&resolved), 1);
+    let summary = baseline.apply(&resolved).unwrap();
+    assert_eq!((summary.existing_warnings, summary.new_warnings), (1, 0));
 }
 
 #[test]

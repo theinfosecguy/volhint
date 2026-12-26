@@ -79,8 +79,9 @@ warning itself (`VH005`) always requires the same observed evidence.
 Inspected image IDs changing alone do not invalidate storage warnings when the
 image reference and declarations stay the same. Reviewed image mismatch warnings
 (`VH005` without a target) still require the same inspected image identities,
-and a reviewed `volumes_from` mismatch requires the same observed source
-services and access modes.
+and a reviewed `volumes_from` mismatch requires the same observed sources and
+access modes once a baseline records them; one saved by an earlier version
+matches any sources until it is regenerated.
 Container IDs, names and input ordering do not affect matching. `diff` continues
 to show physical image, source and origin changes. Text audits mark each warning
 as `reviewed` or `new`; JSON warnings and SARIF result properties carry the same
