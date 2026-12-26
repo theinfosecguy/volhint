@@ -178,27 +178,41 @@ fn only_matching_host_evidence_proves_a_root_mount() {
     assert_eq!(report.exit_code(), 2);
     assert!(finds(&report, "VH007") && !finds(&report, "VH005"));
 
-    // A declared anonymous volume has no HostConfig entry and is always a volume root.
+    // An anonymous volume has no HostConfig entry and is always a volume root.
     let anonymous = json!({"name":"fixture","services":{"app":{"image":"fixture:1"}}});
     let mut actual = container(Value::Null);
     actual[0]["HostConfig"] = json!({});
     actual[0]["Config"]["Volumes"] = json!({"/data":{}});
     actual[0]["Mounts"] =
         json!([{"Type":"volume","Name":"anonymous","Destination":"/data","RW":true}]);
-    let before = inspect(anonymous, Some(actual.clone()));
-    let value = serde_json::to_value(&before).unwrap();
-    assert_eq!(
-        value["services"][0]["containers"][0]["mounts"][0]["subpath"],
-        ""
-    );
-    // The same declaration proves nothing once another container supplies the mount.
-    actual[0]["HostConfig"] = json!({"VolumesFrom":["other"]});
-    let value = serde_json::to_value(inspect(desired("tree/child"), Some(actual))).unwrap();
-    assert!(
-        value["services"][0]["containers"][0]["mounts"][0]
+    let subpath = |report: &Report| {
+        serde_json::to_value(report).unwrap()["services"][0]["containers"][0]["mounts"][0]
             .get("subpath")
-            .is_none()
+            .cloned()
+    };
+    let before = inspect(anonymous, Some(actual.clone()));
+    assert_eq!(subpath(&before), Some(json!("")));
+    // Covering it with a named subpath is then drift, not missing evidence.
+    let drift = inspect(desired("tree/child"), Some(actual.clone()));
+    assert_eq!(drift.exit_code(), 1);
+    assert!(!finds(&drift, "VH006"));
+    assert!(
+        drift
+            .findings
+            .iter()
+            .any(|f| f.code == "VH005" && f.target.as_deref() == Some("/data"))
     );
+    // The declaration alone proves nothing for a volume that is not anonymous.
+    actual[0]["Mounts"][0]["Name"] = json!("engine-data");
+    let report = inspect(desired("tree/child"), Some(actual));
+    assert_eq!((report.exit_code(), subpath(&report)), (2, None));
+    let at_data = |code: &str| {
+        report
+            .findings
+            .iter()
+            .any(|f| f.code == code && f.target.as_deref() == Some("/data"))
+    };
+    assert!(at_data("VH006") && !at_data("VH005"));
 }
 
 #[test]

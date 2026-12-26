@@ -528,8 +528,7 @@ fn actual_subpaths(container: &Container) -> BTreeMap<String, Result<String, &'s
         };
         paths.insert(target, subpath);
     }
-    // Neither HostConfig.Binds nor a declared anonymous volume can select a subpath, so a
-    // volume that one of them accounts for is mounted at its root.
+    // HostConfig.Binds cannot select a subpath, so a volume it accounts for is mounted at its root.
     let mut roots = BTreeMap::new();
     for bind in host.binds.iter().flatten() {
         let (source, target) = bind_parts(bind);
@@ -542,21 +541,6 @@ fn actual_subpaths(container: &Container) -> BTreeMap<String, Result<String, &'s
                     }
                 })
                 .or_insert(Some(source));
-        }
-    }
-    if host
-        .volumes_from
-        .as_ref()
-        .is_none_or(|links| links.is_empty())
-    {
-        let declared = container
-            .config
-            .as_ref()
-            .and_then(|config| config.volumes.as_ref());
-        for target in declared.into_iter().flat_map(|volumes| volumes.keys()) {
-            if let Ok(target) = normalize_path(target) {
-                roots.entry(target).or_insert(Some(None));
-            }
         }
     }
     for (target, source) in roots {
@@ -1568,6 +1552,12 @@ pub fn audit_with_daemon_info(
                 }
                 if classification == "volume_origin_unknown" {
                     report.finding("VH006", Some(name), Some(container_name), Some(&target), "The supplied evidence cannot establish this volume's origin; its name alone does not establish whether it is anonymous.");
+                }
+                if classification == "anonymous_volume" {
+                    // An anonymous volume cannot select a subpath.
+                    subpaths
+                        .entry(target.clone())
+                        .or_insert_with(|| Ok(String::new()));
                 }
                 if classification == "anonymous_volume"
                     && anonymous_warning_targets.insert(target.clone())
