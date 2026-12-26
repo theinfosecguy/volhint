@@ -2197,12 +2197,15 @@ printf '%s\n' "$*" >> "$AUDIT_TEST_LOG"
 case "$1 $2" in
   'compose -f') cat "$AUDIT_TEST_COMPOSE" ;;
   'info --format') printf 'fixture-daemon\n' ;;
-  'image inspect') sleep 0.8; cat "$AUDIT_TEST_IMAGES" ;;
+  'image inspect')
+    # The first inspection answers at once; every later one is slow.
+    if [ "$(grep -c '^image inspect' "$AUDIT_TEST_LOG")" -gt 1 ]; then sleep 1.5; fi
+    cat "$AUDIT_TEST_IMAGES" ;;
   *) exit 99 ;;
 esac
 "#;
-    // Five 0.8-second inspections cannot fit in the 3-second deadline, and a loaded machine
-    // has more than two seconds to reach the second one.
+    // Four 1.5-second inspections cannot fit in the 4-second deadline, though each alone
+    // would. A loaded machine has that whole deadline to reach the second inspection.
     let start = Instant::now();
     let (output, log) = fake_docker(script, |command, compose| {
         let config = compose.with_extension("json");
@@ -2216,7 +2219,7 @@ esac
             .env("AUDIT_TEST_COMPOSE", config)
             .args(["--live", "-f"])
             .arg(compose)
-            .args(["--json", "--timeout", "3"])
+            .args(["--json", "--timeout", "4"])
             .output()
             .unwrap()
     });
