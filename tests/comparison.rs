@@ -268,9 +268,10 @@ fn incomplete_evidence_for_one_service_does_not_hide_changes_in_another() {
             "Deployed containers were not compared for a service with incomplete evidence."
         )
     );
-    // A finding on the changed service, or on no service, leaves its containers uncompared.
-    for service in [json!("db"), Value::Null] {
-        after["findings"] = unknown(service);
+    // A finding on the changed service or on no service, or an incomplete report that names
+    // no finding at all, leaves its containers uncompared.
+    for findings in [unknown(json!("db")), unknown(Value::Null), json!([])] {
+        after["findings"] = findings;
         let result = compare(&report(before.clone()), &report(after.clone())).unwrap();
         assert_eq!(result.exit_code(), 2);
         assert!(result.changes.is_empty());

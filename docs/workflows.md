@@ -41,8 +41,8 @@ unmatched replica on each side can be paired. Multiple unmatched replicas on
 both sides require manual review; Volhint does not guess the correspondence.
 When only one report requested deployed evidence, observed removals are not
 invented. When a report is incomplete, containers are still compared for
-services that none of its unknown findings apply to; the others are named as an
-uncertainty, and the comparison exits 2 either way. Live captures are not atomic snapshots; inspect the deployment state
+services that none of its unknown findings apply to; skipping the others is
+reported as an uncertainty, and the comparison exits 2 either way. Live captures are not atomic snapshots; inspect the deployment state
 if containers were changing during collection.
 
 An unchanged mount does not imply unchanged data. An image-path change does not
