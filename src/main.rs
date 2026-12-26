@@ -1074,6 +1074,12 @@ fn run() -> Result<i32, String> {
             baseline.apply(&report).map_err(str::to_owned)
         })
         .transpose()?;
+    if let Some(reason) = assessment
+        .as_ref()
+        .and_then(|summary| summary.scope_mismatch)
+    {
+        let _ = writeln!(io::stderr().lock(), "{}: {reason}", env!("CARGO_PKG_NAME"));
+    }
     if let Some(summary) = &assessment {
         for (index, finding) in report.findings.iter_mut().enumerate() {
             if finding.level == "warning" {

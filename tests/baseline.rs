@@ -1051,8 +1051,48 @@ fn baseline_daemon_context_only_gates_two_deployed_collections() {
             summary.new_warnings,
             usize::from(before_deployed && after_deployed)
         );
+        assert_eq!(
+            summary
+                .scope_mismatch
+                .is_some_and(|reason| reason.contains("Docker daemon")),
+            before_deployed && after_deployed
+        );
         after.project_name = Some("different-project".into());
-        assert_eq!(baseline.apply(&after).unwrap().new_warnings, 1);
+        let summary = baseline.apply(&after).unwrap();
+        assert_eq!(summary.new_warnings, 1);
+        assert!(summary.scope_mismatch.unwrap().contains("Compose project"));
+    }
+    // Only container evidence on both sides ties a review to a daemon; a live capture
+    // taken before deployment holds none.
+    let deployed = || {
+        let mut report = report();
+        report.daemon_id = Some("first-daemon".into());
+        report
+    };
+    let preflight = || {
+        let mut report = deployed();
+        report.services[0].containers.clear();
+        report
+    };
+    for (before, mut after) in [
+        (preflight(), preflight()),
+        (preflight(), deployed()),
+        (deployed(), preflight()),
+    ] {
+        assert!(before.actual_mounts_requested && after.actual_mounts_requested);
+        let baseline = Baseline::from_report(&before).unwrap();
+        for daemon in [Some("second-daemon".to_owned()), None] {
+            after.daemon_id = daemon;
+            let summary = baseline.apply(&after).unwrap();
+            assert_eq!(
+                (
+                    summary.existing_warnings,
+                    summary.new_warnings,
+                    summary.scope_mismatch
+                ),
+                (1, 0, None)
+            );
+        }
     }
 }
 
