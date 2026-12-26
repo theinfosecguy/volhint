@@ -493,7 +493,10 @@ impl Sarif<'_> {
         let sources: Vec<_> = paths
             .iter()
             .map(|path| {
-                if path.as_os_str() == "-" {
+                // Standard input and pipes, such as `<(...)`, have no file location to report.
+                if path.as_os_str() == "-"
+                    || std::fs::metadata(path).is_ok_and(|input| !input.is_file())
+                {
                     Ok(None)
                 } else {
                     artifact_location(path, Some(&cwd)).map(Some)

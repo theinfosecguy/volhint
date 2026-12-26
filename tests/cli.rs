@@ -4296,6 +4296,80 @@ fn sarif_source_associates_stdin_without_reading_or_inventing_source_lines() {
 
 #[cfg(unix)]
 #[test]
+fn sarif_treats_pipe_inputs_like_standard_input() {
+    use std::io::Write;
+    let dir = Temp::new();
+    let source = dir.0.join("compose.yaml");
+    fs::write(&source, "services: {}\n").unwrap();
+    let compose = fs::read(fixture("shadowed-compose.json")).unwrap();
+    // `/dev/fd/0` is how a shell passes `<(...)`; a named pipe behaves the same way.
+    let fifo = dir.0.join("compose.fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for (input, attach) in [
+        (Path::new("/dev/fd/0"), false),
+        (Path::new("/dev/fd/0"), true),
+        (fifo.as_path(), false),
+    ] {
+        let mut audit = command();
+        audit
+            .current_dir(&dir.0)
+            .arg("--compose")
+            .arg(input)
+            .arg("--images")
+            .arg(fixture("images.json"))
+            .arg("--sarif")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if attach {
+            audit.arg("--sarif-source").arg(&source);
+        }
+        let mut child = audit.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        if input == fifo {
+            drop(stdin);
+            fs::write(&fifo, &compose).unwrap();
+        } else {
+            stdin.write_all(&compose).unwrap();
+            drop(stdin);
+        }
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(!text.contains("/dev/fd") && !text.contains("compose.fifo"));
+        let log: Value = serde_json::from_str(&text).unwrap();
+        let run = &log["runs"][0];
+        let location = &run["results"][0]["locations"][0];
+        if attach {
+            assert_eq!(
+                run["artifacts"][0]["location"]["uri"], "compose.yaml",
+                "{input:?}"
+            );
+            assert_eq!(
+                location["physicalLocation"]["artifactLocation"]["uri"],
+                "compose.yaml"
+            );
+        } else {
+            assert!(run["artifacts"].as_array().unwrap().is_empty());
+            assert!(location.get("physicalLocation").is_none());
+        }
+        assert_eq!(location["logicalLocations"][0]["name"], "db");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn sarif_rejects_non_unicode_source_paths_without_echoing_them() {
     use std::os::unix::ffi::OsStringExt;
     let dir = Temp::new();
