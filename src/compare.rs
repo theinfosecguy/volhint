@@ -325,6 +325,7 @@ fn compare_containers(
 pub fn compare(before: &Report, after: &Report) -> Result<Comparison, String> {
     before.validate_snapshot()?;
     after.validate_snapshot()?;
+    let (before_report, after_report) = (before, after);
     if before.actual_mounts_requested
         && after.actual_mounts_requested
         && before
@@ -371,10 +372,7 @@ pub fn compare(before: &Report, after: &Report) -> Result<Comparison, String> {
     if before.actual_mounts_requested != after.actual_mounts_requested {
         comparison.uncertain("Deployed mount evidence was requested in only one report.");
     }
-    let deployed = before.complete
-        && after.complete
-        && before.actual_mounts_requested
-        && after.actual_mounts_requested;
+    let deployed = before.actual_mounts_requested && after.actual_mounts_requested;
     let left: BTreeMap<_, _> = before
         .services
         .iter()
@@ -521,8 +519,32 @@ pub fn compare(before: &Report, after: &Report) -> Result<Comparison, String> {
             }
         }
         if deployed {
-            compare_containers(&mut comparison, service, before, after);
+            if evidence_known(before_report, service) && evidence_known(after_report, service) {
+                compare_containers(&mut comparison, service, before, after);
+            } else {
+                comparison.uncertain(
+                    "Deployed containers were not compared for a service with incomplete evidence.",
+                );
+            }
         }
     }
     Ok(comparison)
+}
+
+/// Whether no unknown finding in the report applies to this service.
+fn evidence_known(report: &Report, service: &str) -> bool {
+    let mut unknown = report
+        .findings
+        .iter()
+        .filter(|finding| finding.level == "unknown")
+        .peekable();
+    // An incomplete report that does not say where its evidence is missing covers no service.
+    report.complete
+        || unknown.peek().is_some()
+            && unknown.all(|finding| {
+                finding
+                    .service
+                    .as_deref()
+                    .is_some_and(|name| name != service)
+            })
 }

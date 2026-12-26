@@ -245,6 +245,39 @@ fn omitted_or_incomplete_deployed_evidence_never_invents_removals() {
 }
 
 #[test]
+fn incomplete_evidence_for_one_service_does_not_hide_changes_in_another() {
+    let unknown = |service: Value| json!([{"code":"VH004","level":"unknown","service":service,"target":null,"message":"No image."}]);
+    let mut before = snapshot();
+    let other = json!({"service":"web","image":"missing:1","image_id":null,"image_volumes":null,
+        "configured_mounts":[],"containers":[]});
+    before["services"].as_array_mut().unwrap().push(other);
+    before["complete"] = json!(false);
+    before["findings"] = unknown(json!("web"));
+    let mut after = before.clone();
+    after["services"][0]["containers"][0]["mounts"][0]["source"] = json!("anonymous-2");
+    let result = compare(&report(before.clone()), &report(after.clone())).unwrap();
+    assert_eq!(result.exit_code(), 2);
+    let changed: Vec<_> = result
+        .changes
+        .iter()
+        .map(|change| (change.area, change.service.as_str()))
+        .collect();
+    assert_eq!(changed, [("observed_mount", "db")]);
+    assert!(
+        result.uncertainties.contains(
+            "Deployed containers were not compared for a service with incomplete evidence."
+        )
+    );
+    // A finding on the changed service, or on no service, leaves its containers uncompared.
+    for service in [json!("db"), Value::Null] {
+        after["findings"] = unknown(service);
+        let result = compare(&report(before.clone()), &report(after.clone())).unwrap();
+        assert_eq!(result.exit_code(), 2);
+        assert!(result.changes.is_empty());
+    }
+}
+
+#[test]
 fn older_optional_evidence_does_not_invent_an_upgrade_change() {
     let after = report(snapshot());
     let mut before = snapshot();
