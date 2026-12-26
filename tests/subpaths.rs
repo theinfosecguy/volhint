@@ -64,6 +64,8 @@ fn content_changes_warn_but_missing_options_and_identity_remain_unknown() {
         json!({"Subpath":"different"}),
         json!({"Subpath":""}),
         json!({}),
+        // Docker omits the options of a volume mounted at its root.
+        Value::Null,
     ] {
         let report = inspect(desired("tree/child"), Some(container(options)));
         assert_eq!(report.exit_code(), 1);
@@ -74,7 +76,9 @@ fn content_changes_warn_but_missing_options_and_identity_remain_unknown() {
                 .any(|finding| finding.code == "VH005")
         );
     }
-    let report = inspect(desired("tree/child"), Some(container(Value::Null)));
+    let mut actual = container(Value::Null);
+    actual[0]["HostConfig"] = json!({});
+    let report = inspect(desired("tree/child"), Some(actual));
     assert_eq!(report.exit_code(), 2);
     assert!(
         !report
@@ -108,6 +112,47 @@ fn content_changes_warn_but_missing_options_and_identity_remain_unknown() {
                 .iter()
                 .any(|finding| finding.code == "VH005")
         );
+    }
+}
+
+#[test]
+fn root_mounts_without_options_are_evidence_for_drift_and_comparison() {
+    let mut root = desired("");
+    root["services"]["app"]["volumes"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("volume");
+    let mut bound = container(Value::Null);
+    bound[0]["HostConfig"] = json!({"Binds":["engine-data:/data:rw"]});
+    for actual in [container(Value::Null), bound] {
+        let before = inspect(root.clone(), Some(actual.clone()));
+        assert_eq!(before.exit_code(), 0);
+        let value = serde_json::to_value(&before).unwrap();
+        assert_eq!(
+            value["services"][0]["containers"][0]["mounts"][0]["subpath"],
+            ""
+        );
+
+        let drift = inspect(desired("tree/child"), Some(actual));
+        assert_eq!(drift.exit_code(), 1);
+        assert!(drift.findings.iter().all(|finding| finding.code == "VH005"));
+
+        let after = inspect(
+            desired("tree/child"),
+            Some(container(json!({"Subpath":"tree/child"}))),
+        );
+        for (left, right) in [(&before, &after), (&after, &before)] {
+            let comparison = serde_json::to_value(compare(left, right).unwrap()).unwrap();
+            assert_eq!(comparison["complete"], true, "{comparison}");
+            assert!(
+                comparison["changes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|change| change["area"] == "observed_mount"),
+                "{comparison}"
+            );
+        }
     }
 }
 

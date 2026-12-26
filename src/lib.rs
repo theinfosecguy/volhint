@@ -506,15 +506,19 @@ fn actual_subpaths(container: &Container) -> BTreeMap<String, Result<String, &'s
             );
             continue;
         }
-        let Some(options) = &mount.volume_options else {
-            continue;
-        };
         let identity_conflict = observed.get(&target).is_some_and(|actual| {
             actual.kind != "volume"
                 || mount.source.as_ref().zip(actual.name.as_ref()).is_some_and(
                     |(configured, observed)| !configured.is_empty() && configured != observed,
                 )
         });
+        let Some(options) = &mount.volume_options else {
+            // Docker omits the options of a volume mount that selects the volume root.
+            if mount.kind.as_deref() == Some("volume") && !identity_conflict {
+                paths.insert(target, Ok(String::new()));
+            }
+            continue;
+        };
         let subpath = if identity_conflict {
             Err("Volume subpath options conflict with the observed volume identity.")
         } else if mount.kind.as_deref() == Some("volume") {
@@ -523,6 +527,23 @@ fn actual_subpaths(container: &Container) -> BTreeMap<String, Result<String, &'s
             Err("Volume subpath options do not belong to a volume mount.")
         };
         paths.insert(target, subpath);
+    }
+    // A HostConfig.Binds entry cannot carry a subpath, so a volume mounted through one is at its root.
+    for bind in container
+        .host_config
+        .as_ref()
+        .and_then(|host| host.binds.as_ref())
+        .into_iter()
+        .flatten()
+    {
+        if let Ok(target) = normalize_path(bind_parts(bind).1)
+            && !seen.contains(&target)
+            && observed
+                .get(&target)
+                .is_some_and(|actual| actual.kind == "volume")
+        {
+            paths.entry(target).or_insert_with(|| Ok(String::new()));
+        }
     }
     paths
 }
