@@ -59,7 +59,7 @@ class PackagingTests(unittest.TestCase):
             for target in PACKAGE.TARGETS:
                 binary.write_bytes(executable_header(target))
                 archive, checksum = PACKAGE.package(binary, target, root / target)
-                self.assertEqual(checksum.read_text(), f'{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n')
+                self.assertEqual(checksum.read_bytes(), f'{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n'.encode())
                 prefix = archive.name.removesuffix('.tar.gz').removesuffix('.zip')
                 if archive.suffix == '.zip':
                     with zipfile.ZipFile(archive) as bundle:
