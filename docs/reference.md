@@ -329,8 +329,10 @@ and 2 means unknown or failed evidence. See the [lineage workflow](workflows.md#
   missing declaration evidence and symlink equivalence require manual review.
 - Only bind, volume, and tmpfs mounts are assessed. Named volume subpaths are
   compared using relative paths and inspected `HostConfig.Mounts.VolumeOptions`.
-  A volume entry without options, or a volume mounted through `HostConfig.Binds`,
-  is at the volume root; a volume with no `HostConfig` entry remains unknown.
+  A volume entry without options, a volume mounted through `HostConfig.Binds`, and
+  a declared anonymous volume are at the volume root, and `volumes_from` carries
+  that evidence to the consumer; a volume no such evidence accounts for remains
+  unknown.
   Rejected configured subpaths remain raw
   evidence in incomplete saved reports and can be compared; they never establish
   applied content or authorize a baseline. `volumes_from` uses supplied source

@@ -488,14 +488,11 @@ fn actual_subpaths(container: &Container) -> BTreeMap<String, Result<String, &'s
         })
         .collect();
     let mut paths = BTreeMap::new();
+    let Some(host) = &container.host_config else {
+        return paths;
+    };
     let mut seen = BTreeSet::new();
-    for mount in container
-        .host_config
-        .as_ref()
-        .and_then(|host| host.mounts.as_ref())
-        .into_iter()
-        .flatten()
-    {
+    for mount in host.mounts.iter().flatten() {
         let Ok(target) = normalize_path(&mount.target) else {
             continue;
         };
@@ -506,43 +503,71 @@ fn actual_subpaths(container: &Container) -> BTreeMap<String, Result<String, &'s
             );
             continue;
         }
+        // Docker omits the options of a volume mount that selects the volume root.
+        if mount.volume_options.is_none() && mount.kind.as_deref() != Some("volume") {
+            continue;
+        }
         let identity_conflict = observed.get(&target).is_some_and(|actual| {
             actual.kind != "volume"
                 || mount.source.as_ref().zip(actual.name.as_ref()).is_some_and(
                     |(configured, observed)| !configured.is_empty() && configured != observed,
                 )
         });
-        let Some(options) = &mount.volume_options else {
-            // Docker omits the options of a volume mount that selects the volume root.
-            if mount.kind.as_deref() == Some("volume") && !identity_conflict {
-                paths.insert(target, Ok(String::new()));
-            }
-            continue;
-        };
         let subpath = if identity_conflict {
             Err("Volume subpath options conflict with the observed volume identity.")
         } else if mount.kind.as_deref() == Some("volume") {
-            normalize_subpath(options.subpath.as_deref().unwrap_or(""))
+            normalize_subpath(
+                mount
+                    .volume_options
+                    .as_ref()
+                    .and_then(|options| options.subpath.as_deref())
+                    .unwrap_or(""),
+            )
         } else {
             Err("Volume subpath options do not belong to a volume mount.")
         };
         paths.insert(target, subpath);
     }
-    // A HostConfig.Binds entry cannot carry a subpath, so a volume mounted through one is at its root.
-    for bind in container
-        .host_config
+    // Neither HostConfig.Binds nor a declared anonymous volume can select a subpath, so a
+    // volume that one of them accounts for is mounted at its root.
+    let mut roots = BTreeMap::new();
+    for bind in host.binds.iter().flatten() {
+        let (source, target) = bind_parts(bind);
+        if let Ok(target) = normalize_path(target) {
+            roots
+                .entry(target)
+                .and_modify(|previous| {
+                    if *previous != Some(source) {
+                        *previous = None;
+                    }
+                })
+                .or_insert(Some(source));
+        }
+    }
+    if host
+        .volumes_from
         .as_ref()
-        .and_then(|host| host.binds.as_ref())
-        .into_iter()
-        .flatten()
+        .is_none_or(|links| links.is_empty())
     {
-        if let Ok(target) = normalize_path(bind_parts(bind).1)
+        let declared = container
+            .config
+            .as_ref()
+            .and_then(|config| config.volumes.as_ref());
+        for target in declared.into_iter().flat_map(|volumes| volumes.keys()) {
+            if let Ok(target) = normalize_path(target) {
+                roots.entry(target).or_insert(Some(None));
+            }
+        }
+    }
+    for (target, source) in roots {
+        if let Some(source) = source
             && !seen.contains(&target)
-            && observed
-                .get(&target)
-                .is_some_and(|actual| actual.kind == "volume")
+            && observed.get(&target).is_some_and(|actual| {
+                actual.kind == "volume"
+                    && source.is_none_or(|source| actual.name.as_deref() == Some(source))
+            })
         {
-            paths.entry(target).or_insert_with(|| Ok(String::new()));
+            paths.insert(target, Ok(String::new()));
         }
     }
     paths
@@ -1320,7 +1345,7 @@ pub fn audit_with_daemon_info(
             }
             if let Some(actual) = &actual_inherited {
                 for (target, inherited) in actual.iter() {
-                    if let Some(path) = inherited.mount.subpath() {
+                    if let Some(path) = inherited.mount.subpath().or(inherited.root.then_some("")) {
                         subpaths
                             .entry(target.clone())
                             .or_insert_with(|| Ok(path.to_owned()));
