@@ -237,8 +237,14 @@ class Experiment:
         return containers
 
     def setup(self):
-        base = json.loads(self.docker('image', 'inspect', self.base_image).stdout)[0]
-        self.result['base_image_id'] = base['Id']
+        base = self.docker('image', 'inspect', self.base_image, check=False)
+        if base.returncode:
+            if 'no such image' in base.stderr.lower():
+                raise RuntimeError(f'Base image {self.base_image} is not available locally; '
+                                   'pull it or pass --base-image (this test never pulls)')
+            raise RuntimeError(f'Could not inspect base image {self.base_image}; '
+                               'check Docker daemon access')
+        self.result['base_image_id'] = json.loads(base.stdout)[0]['Id']
         if (self.docker('image', 'ls', '--quiet', self.image).stdout.strip()
                 or self.docker('ps', '--all', '--quiet', '--filter',
                                f'label=com.docker.compose.project={self.project}').stdout.strip()
@@ -485,10 +491,14 @@ class Experiment:
                 self.docker('image', 'rm', self.image, check=False, cleanup=True)
             cleanup['fixture_image_removed'] = not self.docker('image', 'ls', '--quiet', self.image,
                                                                cleanup=True).stdout.strip()
-            base = self.docker('image', 'inspect', self.base_image, cleanup=True)
-            cleanup['base_image_retained'] = json.loads(base.stdout)[0]['Id'] == self.result['base_image_id']
+            # A run that never found its base image created nothing that depends on it.
+            cleanup['base_image_retained'] = None
+            if 'base_image_id' in self.result:
+                base = self.docker('image', 'inspect', self.base_image, cleanup=True)
+                cleanup['base_image_retained'] = json.loads(base.stdout)[0]['Id'] == self.result['base_image_id']
             cleanup['complete'] = (not remaining and all(removed.values()) and
-                                   cleanup['fixture_image_removed'] and cleanup['base_image_retained'] and
+                                   cleanup['fixture_image_removed'] and
+                                   cleanup['base_image_retained'] is not False and
                                    not cleanup['errors'])
         except Exception as error:
             cleanup['errors'].append(str(error))
