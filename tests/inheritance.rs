@@ -839,13 +839,22 @@ fn undeployed_inheritance_is_resolved_beside_unrelated_containers() {
     assert_eq!(source_only.exit_code(), 0);
     assert_eq!(intent(&source_only), intent(&preflight));
     // A deployed consumer still needs the container it inherits from.
-    let consumer_only = inspect(configured, Some(json!([web, containers()[1]])));
+    let consumer_only = inspect(configured.clone(), Some(json!([web, containers()[1]])));
     assert_eq!(consumer_only.exit_code(), 2);
     assert!(
         consumer_only.findings.iter().any(|finding| {
             finding.code == "VH007" && finding.service.as_deref() == Some("app")
         })
     );
+    // The same holds through an intermediate service, whichever end of the chain runs.
+    configured["services"]["middle"] = json!({"image":"fixture:1","volumes_from":["source"]});
+    configured["services"]["app"]["volumes_from"] = json!(["middle"]);
+    let preflight = inspect(configured.clone(), None);
+    for actual in [json!([web]), json!([web, containers()[0]])] {
+        let report = inspect(configured.clone(), Some(actual));
+        assert_eq!(report.exit_code(), 0);
+        assert_eq!(intent(&report), intent(&preflight));
+    }
 }
 
 #[test]
