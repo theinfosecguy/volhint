@@ -193,7 +193,7 @@ New schema 3 baselines retain known project and daemon context and optional
 copied-file declarations. Baseline schemas 1 and 2 still load; schema 1 uses empty
 copied-file context. A known project change
 requires reviewing warnings again. A known daemon change also requires review
-when both collections requested deployed evidence. Preflight and deployed reports
+when both collections hold container evidence. Preflight and deployed reports
 can share reviewed logical warnings when their storage intent matches. Legacy
 baselines without provenance fields retain their earlier matching behavior.
 

@@ -1600,6 +1600,63 @@ esac
 
 #[cfg(unix)]
 #[test]
+fn live_baseline_names_a_daemon_mismatch_only_for_container_evidence() {
+    let script = r#"#!/bin/sh
+case "$1 $2" in
+  'compose -f')
+    case "$4" in
+      config) cat "$AUDIT_TEST_COMPOSE" ;;
+      ps) printf '%s' "$AUDIT_TEST_PS" ;;
+      *) exit 99 ;;
+    esac ;;
+  'info --format') printf '%s\n' "$AUDIT_TEST_DAEMON" ;;
+  'image inspect') cat "$AUDIT_TEST_IMAGES" ;;
+  'container inspect') cat "$AUDIT_TEST_CONTAINERS" ;;
+  *) exit 99 ;;
+esac
+"#;
+    let directory = Temp::new();
+    let live = |daemon: &str, containers: &str, baseline: Option<&Path>| {
+        fake_docker(script, |command, compose| {
+            command
+                .env("AUDIT_TEST_DAEMON", daemon)
+                .env("AUDIT_TEST_PS", containers)
+                .arg("--live")
+                .arg("-f")
+                .arg(compose)
+                .arg("--json");
+            if let Some(baseline) = baseline {
+                command.arg("--baseline").arg(baseline);
+            }
+            command.output().unwrap()
+        })
+        .0
+    };
+    let deployed = live("first-daemon", "aaaaaaaaaaaa\n", None);
+    assert_eq!(deployed.status.code(), Some(1));
+    let baseline = baseline_cli_file(
+        &directory,
+        &serde_json::from_slice(&deployed.stdout).unwrap(),
+    );
+    for (daemon, containers, exit, message) in [
+        ("first-daemon", "aaaaaaaaaaaa\n", 0, ""),
+        (
+            "second-daemon",
+            "aaaaaaaaaaaa\n",
+            1,
+            "volhint: The baseline's container evidence comes from a Docker daemon this report does not match; none of its reviews apply.\n",
+        ),
+        // Before deployment there is no container evidence for the other daemon to disagree with.
+        ("second-daemon", "", 0, ""),
+    ] {
+        let output = live(daemon, containers, Some(&baseline));
+        assert_eq!(output.status.code(), Some(exit), "{daemon} {containers:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), message);
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn live_daemon_failure_is_distinct_from_missing_images_and_redacted() {
     let script = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$AUDIT_TEST_LOG"
@@ -2945,10 +3002,18 @@ fn baseline_json_scopes_new_reviews_to_the_project_and_accepts_legacy_reviews() 
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
-        "volhint: The baseline was reviewed for another Compose project name; none of its reviews apply.\n"
+        "volhint: The baseline's Compose project name does not match this report; none of its reviews apply.\n"
     );
     let changed: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(baseline_warning_statuses(&changed), [("VH002", "new")]);
+    // With no warnings left to mark new, the message is the only sign the baseline was not used.
+    let mut clean = compose.clone();
+    clean["services"].as_object_mut().unwrap().remove("db");
+    let output = baseline_cli_audit(&directory, &clean, &images, None, Some(&baseline))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not match this report"));
     assert_eq!(
         changed["baseline_summary"],
         json!({"existing_warnings":0,"new_warnings":1,"stale_warnings":1})

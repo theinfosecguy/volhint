@@ -109,6 +109,7 @@ def expected_baseline_summary(before, after):
             if (name not in left or name not in right
                     or before.get('project_name') is not None and before['project_name'] != after.get('project_name')
                     or before['actual_mounts_requested'] and after['actual_mounts_requested']
+                    and all(any(s['containers'] for s in report['services']) for report in (before, after))
                     and before.get('daemon_id') is not None and before['daemon_id'] != after.get('daemon_id')):
                 continue
             uncertain = [f for f in after['findings'] if f['level'] == 'unknown'

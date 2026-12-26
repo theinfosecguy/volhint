@@ -263,22 +263,26 @@ impl Baseline {
             .is_some_and(|name| report.project_name.as_ref() != Some(name))
         {
             summary.scope_mismatch = Some(
-                "The baseline was reviewed for another Compose project name; none of its reviews apply.",
+                "The baseline's Compose project name does not match this report; none of its reviews apply.",
             );
         } else if self.actual_mounts_requested
             && report.actual_mounts_requested
-            // Only reviewed container evidence belongs to one daemon; Compose and image evidence does not.
+            // Only container evidence belongs to one daemon; Compose and image evidence does not.
             && self
                 .services
                 .iter()
                 .any(|service| !service.context.observed_containers.is_empty())
+            && report
+                .services
+                .iter()
+                .any(|service| !service.containers.is_empty())
             && self
                 .daemon_id
                 .as_ref()
                 .is_some_and(|id| report.daemon_id.as_ref() != Some(id))
         {
             summary.scope_mismatch = Some(
-                "The baseline holds container evidence from another Docker daemon; none of its reviews apply.",
+                "The baseline's container evidence comes from a Docker daemon this report does not match; none of its reviews apply.",
             );
         }
         if summary.scope_mismatch.is_some()

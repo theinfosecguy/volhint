@@ -98,10 +98,12 @@ metadata is missing. Malformed baseline files remain errors.
 
 New reports and baselines record the Compose project name when available; a
 scoped baseline does not match another project. Older unscoped baselines remain
-readable; regenerate them to record project scope. A baseline that holds
-container evidence also applies only on the Docker daemon it was captured from;
-one captured before deployment is not tied to a daemon. When the project name or
-daemon differs, no review applies and the audit says so on standard error.
+readable; regenerate them to record project scope. Container evidence
+also ties a review to its Docker daemon: a baseline that holds containers does
+not apply to a report with containers from a different or unidentified daemon.
+A baseline or report captured before deployment is not tied to a daemon. When
+the project name or daemon does not match, no review applies and the audit says
+so on standard error.
 
 Commit a baseline only after reviewing it. It contains local paths, image and
 volume names, though it omits environment values and finding messages. CI should
