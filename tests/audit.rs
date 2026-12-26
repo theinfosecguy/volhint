@@ -1031,6 +1031,45 @@ fn named_volume_classification_requires_a_resolved_engine_name() {
 }
 
 #[test]
+fn every_replica_reports_its_own_anonymous_volume_in_any_input_order() {
+    let replica = |index: u8| {
+        let mut actual = container(
+            json!([{"Type":"volume","Name":format!("anonymous-{index}"),"Destination":"/extra","RW":true}]),
+            json!({}),
+        );
+        actual[0]["Id"] = json!(format!("replica-{index}"));
+        actual[0]["Name"] = json!(format!("/fixture-db-{index}"));
+        actual[0]["Config"]["Volumes"] = json!({"/extra":{}});
+        actual[0].clone()
+    };
+    let desired = compose(json!([{"type":"volume","source":"db","target":"/extra"}]));
+    for order in [[1, 2], [2, 1]] {
+        let report = inspect(desired.clone(), Some(json!(order.map(replica))));
+        assert_eq!(report.exit_code(), 1);
+        let mut warned: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.code == "VH003")
+            .map(|f| f.container.as_deref().unwrap())
+            .collect();
+        warned.sort_unstable();
+        assert_eq!(warned, ["/fixture-db-1", "/fixture-db-2"]);
+    }
+    // A warning already reported for the service is not repeated for each replica.
+    let report = inspect(
+        compose(json!([{"type":"volume","target":"/extra"}])),
+        Some(json!([replica(1), replica(2)])),
+    );
+    let warned: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.code == "VH003")
+        .collect();
+    assert_eq!(warned.len(), 1);
+    assert_eq!(warned[0].container, None);
+}
+
+#[test]
 fn proven_anonymous_volumes_warn_with_missing_or_build_only_image_metadata() {
     for service in [
         json!({"image":"not-inspected:1"}),

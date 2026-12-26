@@ -1460,7 +1460,8 @@ pub fn audit_with_daemon_info(
                         continue;
                     }
                 };
-                if !observed_targets.insert(target.clone()) {
+                let first_at_target = observed_targets.insert(target.clone());
+                if !first_at_target {
                     report.finding(
                         "VH007",
                         Some(name),
@@ -1523,8 +1524,10 @@ pub fn audit_with_daemon_info(
                 if classification == "volume_origin_unknown" {
                     report.finding("VH006", Some(name), Some(container_name), Some(&target), "The supplied evidence cannot establish this volume's origin; its name alone does not establish whether it is anonymous.");
                 }
+                // Service-level warnings cover every replica; otherwise each replica reports its own.
                 if classification == "anonymous_volume"
-                    && anonymous_warning_targets.insert(target.clone())
+                    && first_at_target
+                    && !anonymous_warning_targets.contains(&target)
                 {
                     report.finding("VH003", Some(name), Some(container_name), Some(&target), "The supplied container uses an anonymous volume. A later down/up will not automatically reattach it.");
                 }
