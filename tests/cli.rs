@@ -4554,6 +4554,85 @@ fn diff_sarif_preserves_changes_exit_policy_and_operand_locations() {
     assert!(output.stdout.is_empty());
 }
 
+#[test]
+fn diff_sarif_results_say_where_each_change_is() {
+    let dir = Temp::new();
+    let output = offline().arg("--json").output().unwrap();
+    let before: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut after = before.clone();
+    after["services"][0]["containers"][0]["mounts"][0]["source"] = json!("/host/new");
+    after["services"][0]["configured_mounts"][0]["target"] = json!("/da'ta \"x\"");
+    let after_path = dir.0.join("after.json");
+    fs::write(&after_path, serde_json::to_vec(&after).unwrap()).unwrap();
+    // The before report comes from standard input, so removals have no file to point at.
+    let mut child = command()
+        .args(["diff", "-"])
+        .arg(&after_path)
+        .arg("--sarif")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(
+        &mut child.stdin.take().unwrap(),
+        &serde_json::to_vec(&before).unwrap(),
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let log: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let results = log["runs"][0]["results"].as_array().unwrap();
+    let service = json!([{"name":"db","fullyQualifiedName":"services/db","kind":"module"}]);
+    let find = |text: &str| {
+        results
+            .iter()
+            .find(|result| result["message"]["text"] == text)
+            .unwrap_or_else(|| panic!("{text:?} not in {results:#?}"))
+    };
+    let observed = find(
+        "Storage inventory changed: observed_mount changed for service db, container /fixture-db-1, at /data.",
+    );
+    assert_eq!(observed["locations"][0]["logicalLocations"], service);
+    assert!(observed["locations"][0]["physicalLocation"].is_object());
+    // Values are as raw as in the properties; a removal from standard input is logical only.
+    find("Storage inventory changed: configured_mount added for service db, at /da'ta \"x\".");
+    let removed =
+        find("Storage inventory changed: configured_mount removed for service db, at /data.");
+    assert_eq!(
+        removed["locations"],
+        json!([{"logicalLocations": service,
+        "message": {"text": "Analysis context; the precise declaration source and line are not known."}}])
+    );
+    // A project change belongs to no service.
+    let configured = command()
+        .arg("--compose")
+        .arg(fixture("shadowed-compose.json"))
+        .arg("--images")
+        .arg(fixture("images.json"))
+        .arg("--json")
+        .output()
+        .unwrap();
+    let before_path = dir.0.join("before.json");
+    fs::write(&before_path, &configured.stdout).unwrap();
+    let mut after: Value = serde_json::from_slice(&configured.stdout).unwrap();
+    after["project_name"] = json!("renamed");
+    fs::write(&after_path, serde_json::to_vec(&after).unwrap()).unwrap();
+    let output = command()
+        .arg("diff")
+        .arg(&before_path)
+        .arg(&after_path)
+        .arg("--sarif")
+        .output()
+        .unwrap();
+    let log: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let project = &log["runs"][0]["results"][0];
+    assert_eq!(
+        project["message"]["text"],
+        "Storage inventory changed: project changed."
+    );
+    assert!(project["locations"][0].get("logicalLocations").is_none());
+}
+
 #[cfg(unix)]
 #[test]
 fn orphan_sarif_preserves_volume_context_and_incomplete_status() {
@@ -4598,6 +4677,11 @@ fn orphan_sarif_preserves_volume_context_and_incomplete_status() {
                     .as_array()
                     .unwrap()
                     .is_empty()
+            );
+            // With no results to look at, the notification points at the run properties.
+            assert_eq!(
+                run["invocations"][0]["toolExecutionNotifications"][0]["message"]["text"],
+                "Analysis is incomplete; some requested evidence could not be assessed. See the uncertainties in the run properties."
             );
         }
         assert!(!String::from_utf8_lossy(&output.stdout).contains("private-value-canary"));

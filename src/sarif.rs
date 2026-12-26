@@ -315,11 +315,12 @@ impl Serialize for Results<'_> {
                 for change in changes {
                     let index = usize::from(change.kind != "removed");
                     let (mut locations, related_locations) = self.operand_locations(index);
-                    // Say where the change is, in the message and as audit results do.
+                    // Say where the change is, in the message and as audit results do. The
+                    // values are as raw here as in the properties; JSON encoding escapes them.
                     let mut text =
                         format!("Storage inventory changed: {} {}", change.area, change.kind);
                     if !change.service.is_empty() {
-                        text.push_str(&format!(" for service {}", change.service.escape_debug()));
+                        text.push_str(&format!(" for service {}", change.service));
                         let service = LogicalLocation {
                             name: change.service.clone(),
                             fully_qualified_name: format!("services/{}", change.service),
@@ -339,10 +340,10 @@ impl Serialize for Results<'_> {
                         }
                     }
                     if let Some(container) = &change.container {
-                        text.push_str(&format!(", container {}", container.escape_debug()));
+                        text.push_str(&format!(", container {container}"));
                     }
                     if let Some(target) = &change.target {
-                        text.push_str(&format!(", at {}", target.escape_debug()));
+                        text.push_str(&format!(", at {target}"));
                     }
                     text.push('.');
                     results.serialize_element(&SarifResult {
