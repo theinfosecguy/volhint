@@ -94,7 +94,9 @@ volhint --live -f compose.yaml --baseline reviewed.json
 
 `diff` highlights changed storage paths, sources and image identities. A reviewed
 baseline keeps existing warnings visible while failing CI on new warnings.
-See [capture, comparison and CI recipes](docs/workflows.md).
+See [capture, comparison and CI recipes](docs/workflows.md). To gate pull requests
+and feed code scanning, start from the
+[GitHub Actions workflow](docs/workflows.md#run-in-github-actions).
 
 ## Try it without Docker
 
