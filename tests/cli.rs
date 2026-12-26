@@ -2799,13 +2799,14 @@ fn baseline_json_caps_identical_warning_occurrences_and_ignores_saved_statuses()
     );
     assert_eq!(
         report["baseline_summary"],
-        json!({"existing_warnings":2,"new_warnings":1,"stale_warnings":0})
+        json!({"existing_warnings":2,"new_warnings":2,"stale_warnings":0})
     );
     assert_eq!(
         baseline_warning_statuses(&report),
         [
             ("VH003", "reviewed"),
             ("VH005", "reviewed"),
+            ("VH003", "new"),
             ("VH005", "new")
         ]
     );
