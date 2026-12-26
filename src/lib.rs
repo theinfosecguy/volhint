@@ -1588,7 +1588,13 @@ pub fn audit_with_daemon_info(
                 };
                 let mut mismatch = actual.kind != configured.kind;
                 if configured.kind == "bind" {
-                    mismatch |= actual.source.as_deref().and_then(|p| {
+                    // A source that is not a supported path, on either side, is already
+                    // reported as unknown; it cannot also be known to differ.
+                    let supported = configured
+                        .source
+                        .as_deref()
+                        .is_some_and(|source| normalize_bind_source(source).is_ok());
+                    let observed = actual.source.as_deref().and_then(|p| {
                         normalize_actual_bind_source(
                             p,
                             bind_source(&configured.target),
@@ -1596,7 +1602,9 @@ pub fn audit_with_daemon_info(
                             desktop,
                         )
                         .ok()
-                    }) != configured.source;
+                    });
+                    mismatch |= supported
+                        && observed.is_some_and(|observed| Some(observed) != configured.source);
                 } else if configured.kind == "volume"
                     && actual.kind == "volume"
                     && configured.source.as_ref().is_some_and(|s| !s.is_empty())

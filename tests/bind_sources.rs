@@ -1,4 +1,4 @@
-use serde_json::json;
+use serde_json::{Value, json};
 use volhint::{Compose, Container, Image, Report, audit, baseline::Baseline, compare::compare};
 use volhint::{normalize_bind_source, normalize_path};
 
@@ -65,6 +65,67 @@ fn host_sources_support_drives_unc_and_linux_without_changing_container_paths() 
     assert!(normalize_path(r"C:\data").is_err());
     assert!(normalize_path(r"\\server\share").is_err());
     assert_eq!(normalize_path("//data///db/"), Ok("/data/db".into()));
+}
+
+#[test]
+fn an_unsupported_bind_source_is_unknown_without_a_drift_warning() {
+    let at_data = |report: &Report, code: &str| {
+        report
+            .findings
+            .iter()
+            .any(|f| f.code == code && f.target.as_deref() == Some("/data"))
+    };
+    for (configured, observed) in [
+        ("./pgdata", "/host/pgdata"),
+        ("relative", "/host/pgdata"),
+        ("C:data", "/host/pgdata"),
+        ("/host/pgdata", "./pgdata"),
+        ("/host/pgdata", "/host/x/../pgdata"),
+        ("./pgdata", "./pgdata"),
+    ] {
+        let report = replay(configured, observed, false);
+        assert_eq!(report.exit_code(), 2, "{configured} {observed}");
+        assert!(
+            at_data(&report, "VH007") && !at_data(&report, "VH005"),
+            "{configured} {observed}"
+        );
+        // What can still be compared is: the configured mount is read-write.
+        let report = replay(configured, observed, true);
+        assert!(
+            at_data(&report, "VH007") && at_data(&report, "VH005"),
+            "{configured} {observed}"
+        );
+    }
+    let report = replay("/host/other", "/host/pgdata", false);
+    assert!(!at_data(&report, "VH007") && at_data(&report, "VH005"));
+    // A source left out is as unknown as an unsupported one; another mount type is not.
+    let edited = |configured: Value, mount: Value| {
+        let compose: Compose = serde_json::from_value(
+            json!({"name":"fixture","services":{"db":{"image":"fixture:1","volumes":[configured]}}}),
+        )
+        .unwrap();
+        let images: Vec<Image> = serde_json::from_value(
+            json!([{"Id":"sha256:fixture","RepoTags":["fixture:1"],"Os":"linux","Config":{}}]),
+        )
+        .unwrap();
+        let containers: Vec<Container> = serde_json::from_value(json!([{
+            "Id":"container-1","Name":"/fixture-db-1","Image":"sha256:fixture",
+            "Config":{"Labels":{"com.docker.compose.service":"db","com.docker.compose.project":"fixture"}},
+            "HostConfig":{"Binds":["/host/pgdata:/data:rw"]},"Mounts":[mount]}]))
+        .unwrap();
+        audit(&compose, &images, Some(&containers))
+    };
+    let bind = json!({"Type":"bind","Source":"/host/pgdata","Destination":"/data","RW":true});
+    let report = edited(
+        json!({"type":"bind","target":"/data","read_only":false}),
+        bind,
+    );
+    assert!(at_data(&report, "VH007") && !at_data(&report, "VH005"));
+    let report = edited(
+        json!({"type":"bind","source":"./pgdata","target":"/data","read_only":false}),
+        json!({"Type":"volume","Name":"kept","Destination":"/data","RW":true}),
+    );
+    assert!(at_data(&report, "VH007") && at_data(&report, "VH005"));
 }
 
 #[test]
