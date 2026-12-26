@@ -275,7 +275,8 @@ formats rather than current output. Neither SARIF nor audit JSON contains raw
 inspect environment values or command lines; names and storage paths remain
 potentially sensitive.
 
-`volhint diff BEFORE.json AFTER.json [--json | --sarif]` compares saved reports.
+`volhint diff BEFORE.json AFTER.json [--timeout SECONDS] [--json | --sarif]`
+compares saved reports.
 Diff SARIF uses rule `volhint/diff`, retains each complete change object in
 `properties.change`, and links added/changed evidence to the after report and
 removed evidence to the before report. Its run properties retain uncertainties.
@@ -291,7 +292,8 @@ The self-contained output schemas are [audit](report.schema.json),
 validation does not require fetching another schema. They describe current
 output, while runtime readers retain the documented legacy input support. Exit 1
 means changes and exit 2 means invalid or incomparable evidence.
-`volhint baseline REPORT.json` emits a versioned reviewed-warning baseline.
+`volhint baseline REPORT.json [--timeout SECONDS]` emits a versioned
+reviewed-warning baseline.
 Add `--baseline FILE` to live or offline audits to fail on new warnings while
 retaining all findings. Incomplete evidence still exits 2. See the
 [workflow recipes and matching rules](workflows.md).

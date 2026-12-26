@@ -3711,11 +3711,17 @@ fn saved_report_commands_follow_the_audit_option_rules() {
                 "{command}"
             );
         }
-        // A report stream that never ends is abandoned at that deadline, not after 30 seconds.
+    }
+    // A report stream that never ends is abandoned at that deadline, not after 30 seconds.
+    for arguments in [
+        vec!["baseline", "-"],
+        vec!["diff", "-", same],
+        vec!["diff", same, "-"],
+    ] {
         let started = std::time::Instant::now();
         let mut stalled = crate::command()
-            .args([command, "--timeout", "1", "-"])
-            .args((command == "diff").then_some(same))
+            .args(&arguments)
+            .args(["--timeout", "1"])
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
             .stdout(Stdio::null())
@@ -3724,12 +3730,23 @@ fn saved_report_commands_follow_the_audit_option_rules() {
         let stdin = stalled.stdin.take();
         let output = stalled.wait_with_output().unwrap();
         drop(stdin);
-        assert_eq!(output.status.code(), Some(2), "{command}");
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}");
         assert_eq!(
             String::from_utf8_lossy(&output.stderr),
             "volhint: Timed out reading saved audit report JSON input.\n"
         );
-        assert!(started.elapsed() < Duration::from_secs(20), "{command}");
+        assert!(started.elapsed() < Duration::from_secs(20), "{arguments:?}");
+    }
+    // A repeated output flag on orphans gets as far as reading the report.
+    for format in ["--json", "--sarif"] {
+        let output = crate::command()
+            .args(["orphans", "missing.json", format, format])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "volhint: Could not read saved audit report JSON file.\n"
+        );
     }
     // Options a command does not have are still refused.
     for arguments in [
@@ -3778,6 +3795,10 @@ fn orphans_can_tell_an_incomplete_report_from_an_error() {
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "volhint: Could not read saved audit report JSON file.\n"
+    );
 }
 
 #[cfg(unix)]
