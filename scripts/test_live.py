@@ -88,6 +88,14 @@ def review_context(service, code, target):
             tuple(m for m in service_storage(service)[3] if m[0] == parent), tuple(sorted(drift)), tuple(service.get('volumes_from', [])), copied)
 
 
+def review_matches(before, after, code):
+    drift = 3
+    if before[:drift] + before[drift + 1:] != after[:drift] + after[drift + 1:]:
+        return False
+    # Resolved drift keeps the other reviews there; the drift warning itself stays exact.
+    return before[drift] == after[drift] or code != 'VH005' and set(after[drift]) <= set(before[drift])
+
+
 def expected_baseline_summary(before, after):
     left = {s['service']: s for s in before['services']}
     right = {s['service']: s for s in after['services']}
@@ -114,7 +122,8 @@ def expected_baseline_summary(before, after):
                                         tuple(s.get('volumes_from', [])))
                 if identities(left[name]) != identities(right[name]):
                     continue
-            elif review_context(left[name], code, target) != review_context(right[name], code, target):
+            elif not review_matches(review_context(left[name], code, target),
+                                    review_context(right[name], code, target), code):
                 continue
             existing += min(count, previous[key])
     return {'existing_warnings': existing, 'new_warnings': sum(present.values()) - existing,

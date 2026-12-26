@@ -72,6 +72,9 @@ an uncovered image-declared volume, generated volume names and the transition to
 `explicit_or_reused_volume` do not change the logical warning. A preflight warning
 can remain reviewed after deployment when the observed mounts agree with that
 intent. Unexpected mount types, sources, modes, or targets require review.
+When reviewed drift at a mount returns to its Compose declaration, the other
+reviewed warnings at that target or beneath that parent stay reviewed. The drift
+warning itself (`VH005`) always requires the same observed evidence.
 
 Inspected image IDs changing alone do not invalidate storage warnings when the
 image reference and declarations stay the same. Reviewed image mismatch warnings
