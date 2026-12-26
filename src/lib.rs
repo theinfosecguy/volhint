@@ -1539,10 +1539,14 @@ pub fn audit_with_daemon_info(
                 } else if configured.is_none()
                     && !inheritance_unknown
                     && (matches!(actual.kind.as_str(), "bind" | "tmpfs")
-                        || actual.kind == "volume" && actual.rw == Some(false))
+                        || actual.kind == "volume"
+                            && (actual.rw == Some(false)
+                                || subpaths.get(&target).is_some_and(|path| {
+                                    path.as_ref().is_ok_and(|path| !path.is_empty())
+                                })))
                 {
-                    // Compose leaves this image volume to Docker, which mounts a read-write anonymous volume.
-                    report.finding("VH005", Some(name), Some(container_name), Some(&target), "The image declares a volume here and Compose supplies no mount, but the supplied container has another mount type or a read-only volume instead of a read-write anonymous volume.");
+                    // Compose leaves this image volume to Docker, which mounts a whole read-write volume.
+                    report.finding("VH005", Some(name), Some(container_name), Some(&target), "The image declares a volume here and Compose supplies no mount, but the supplied container has another mount type, a read-only volume or a volume subpath instead of a whole read-write volume.");
                 }
                 observed.push(ObservedMount {
                     kind: actual.kind.clone(),

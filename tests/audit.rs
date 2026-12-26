@@ -865,16 +865,24 @@ fn another_mount_at_an_uncovered_image_volume_is_drift() {
             json!({"Type":"bind","Source":"/host/db","Destination":"/data/db","RW":true}),
             json!({"Binds":["/host/db:/data/db:rw"]}),
         ),
-        (
-            json!({"Type":"tmpfs","Destination":"/data/db","RW":true}),
-            json!({"Tmpfs":{"/data/db":""}}),
-        ),
+        // Docker lists a `--tmpfs` mount only in HostConfig.
+        (Value::Null, json!({"Tmpfs":{"/data/db":""}})),
         (
             json!({"Type":"volume","Name":"kept","Destination":"/data/db","RW":false}),
             json!({"Binds":["kept:/data/db:ro"]}),
         ),
+        (
+            json!({"Type":"volume","Name":"kept","Destination":"/data/db","RW":true}),
+            json!({"Mounts":[{"Type":"volume","Source":"kept","Target":"/data/db",
+                "VolumeOptions":{"Subpath":"part"}}]}),
+        ),
     ] {
-        let report = inspect(desired.clone(), Some(container(json!([mount]), host)));
+        let mounts = if mount.is_null() {
+            json!([])
+        } else {
+            json!([mount])
+        };
+        let report = inspect(desired.clone(), Some(container(mounts, host)));
         assert_eq!(report.exit_code(), 1, "{:?}", report.findings.len());
         assert_eq!(drift(&report), 1);
         assert!(report.findings.iter().any(|f| f.code == "VH001"));
@@ -892,6 +900,17 @@ fn another_mount_at_an_uncovered_image_volume_is_drift() {
         let report = inspect(desired.clone(), Some(actual));
         assert_eq!((report.exit_code(), drift(&report)), (1, 0));
     }
+    // Unresolved inheritance leaves the intent at this path unknown.
+    let mut inheriting = desired.clone();
+    inheriting["services"]["db"]["volumes_from"] = json!(["missing"]);
+    let report = inspect(
+        inheriting,
+        Some(container(
+            json!([{"Type":"bind","Source":"/host/db","Destination":"/data/db","RW":true}]),
+            json!({"Binds":["/host/db:/data/db:rw"]}),
+        )),
+    );
+    assert_eq!((report.exit_code(), drift(&report)), (2, 0));
     // A mount Compose does configure is compared by the existing check alone.
     let report = inspect(
         compose(json!([{"type":"bind","source":"/host/db","target":"/data/db"}])),
