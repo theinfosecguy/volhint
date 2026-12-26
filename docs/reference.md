@@ -159,9 +159,11 @@ or incomplete evidence; incomplete evidence takes precedence over warnings.
 Operational errors go to stderr; a report is emitted only after inputs have
 been collected successfully.
 
-Text reports show configured mount paths and `ro`/`rw` modes, with
-`<anonymous>`, `<memory>`, or `<missing>` for absent sources. Terminal control
-characters in text reports and comparisons are escaped.
+Text reports show configured mount paths, `ro`/`rw` modes and subpaths, with
+`<anonymous>`, `<memory>`, or `<missing>` for absent sources, and configured
+`volumes_from` references. Observed mounts show the same mode and subpath, and a
+container whose image differs from the inspected target image shows both IDs.
+Terminal control characters in text reports and comparisons are escaped.
 Findings from deployed evidence name the affected container, using its ID when
 the name is empty. Their optional JSON `container` field preserves the raw
 identity. Service and image findings omit it; older saved reports still load.

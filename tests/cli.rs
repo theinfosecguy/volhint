@@ -80,6 +80,77 @@ fn offline_cli_json_and_human_reports_warn_without_environment_secrets() {
 }
 
 #[test]
+fn text_report_shows_the_evidence_its_findings_compare() {
+    let dir = Temp::new();
+    let write = |name: &str, value: Value| {
+        let path = dir.0.join(name);
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        path
+    };
+    let compose = write(
+        "compose.json",
+        json!({"name":"p","volumes":{"data":{"name":"p_data"}},"services":{
+            "source":{"image":"app:1","volumes":[
+                {"type":"volume","source":"data","target":"/data","read_only":true,"volume":{"subpath":"a"}}]},
+            "app":{"image":"app:1","volumes_from":["source:ro"]}}}),
+    );
+    let images = write(
+        "images.json",
+        json!([{"Id":"sha256:inspected","RepoTags":["app:1"],"Os":"linux","Config":{}}]),
+    );
+    let report = |id: &str, image: &str, host: Value| {
+        let containers = write(
+            "containers.json",
+            json!([{"Id":id,"Name":"","Image":image,
+                "Config":{"Labels":{"com.docker.compose.project":"p","com.docker.compose.service":"source"}},
+                "HostConfig":host,
+                "Mounts":[{"Type":"volume","Name":"p_data","Destination":"/data","RW":true}]}]),
+        );
+        let output = command()
+            .arg("--compose")
+            .arg(&compose)
+            .arg("--images")
+            .arg(&images)
+            .arg("--containers")
+            .arg(containers)
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let mounted = |subpath: &str| {
+        json!({"Mounts":[{"Type":"volume","Source":"p_data","Target":"/data",
+            "VolumeOptions":{"Subpath":subpath}}]})
+    };
+    let text = report("source-id", "sha256:running", mounted("b"));
+    for line in [
+        "  configured volume: data -> /data (ro, subpath a)\n",
+        "  configured volumes_from: source:ro\n",
+        // An unnamed container is shown by the ID its findings use.
+        "  container source-id (image sha256:running; inspected target image sha256:inspected)\n",
+        "    volume: p_data -> /data (rw, subpath b, named_volume)\n",
+        "] source container source-id /data: ",
+    ] {
+        assert!(text.contains(line), "{line:?} not in:\n{text}");
+    }
+    // Missing evidence is not shown as a difference: no image ID, and no subpath options.
+    let text = report("source-id", "", json!({}));
+    assert!(text.contains("  container source-id\n"), "{text}");
+    assert!(
+        text.contains("    volume: p_data -> /data (rw, subpath unknown, named_volume)\n"),
+        "{text}"
+    );
+    // The added fields stay escaped for the terminal.
+    let text = report("id\u{1b}[2J", "sha256:run\u{1b}[0m", mounted("b\u{202e}c"));
+    assert!(!text.contains('\u{1b}') && !text.contains('\u{202e}'));
+    for escaped in [
+        r"container id\u{1b}[2J (image sha256:run\u{1b}[0m;",
+        r"subpath b\u{202e}c,",
+    ] {
+        assert!(text.contains(escaped), "{escaped:?} not in:\n{text}");
+    }
+}
+
+#[test]
 fn foreign_container_human_identity_is_bounded_while_json_keeps_the_name() {
     let dir = Temp::new();
     let path = dir.0.join("foreign.json");

@@ -128,7 +128,7 @@ impl std::fmt::Display for Mount {
         });
         write!(
             f,
-            "{}: {} -> {} ({})",
+            "{}: {} -> {} ({}",
             self.kind.escape_debug(),
             source.escape_debug(),
             self.target.escape_debug(),
@@ -137,7 +137,11 @@ impl std::fmt::Display for Mount {
                 Some(false) => "rw",
                 None => "unknown mode",
             }
-        )
+        )?;
+        if let Some(subpath) = self.subpath() {
+            write!(f, ", subpath {}", subpath.escape_debug())?;
+        }
+        f.write_str(")")
     }
 }
 
@@ -149,6 +153,15 @@ struct ComposeVolumeOptions {
 impl Mount {
     fn subpath(&self) -> Option<&str> {
         self.volume.as_ref()?.subpath.as_deref()
+    }
+}
+
+impl ServiceReport {
+    /// Whether Compose configures a volume subpath at this target.
+    pub fn configures_subpath(&self, target: &str) -> bool {
+        self.configured_mounts
+            .iter()
+            .any(|mount| mount.target == target && mount.subpath().is_some())
     }
 }
 
