@@ -1541,6 +1541,12 @@ pub fn audit_with_daemon_info(
                         .unwrap_or("volume_origin_unknown"),
                     _ => "unsupported",
                 };
+                if classification == "anonymous_volume" {
+                    // An anonymous volume cannot select a subpath.
+                    subpaths
+                        .entry(target.clone())
+                        .or_insert_with(|| Ok(String::new()));
+                }
                 if classification == "unsupported" {
                     report.finding(
                         "VH007",
@@ -1552,12 +1558,6 @@ pub fn audit_with_daemon_info(
                 }
                 if classification == "volume_origin_unknown" {
                     report.finding("VH006", Some(name), Some(container_name), Some(&target), "The supplied evidence cannot establish this volume's origin; its name alone does not establish whether it is anonymous.");
-                }
-                if classification == "anonymous_volume" {
-                    // An anonymous volume cannot select a subpath.
-                    subpaths
-                        .entry(target.clone())
-                        .or_insert_with(|| Ok(String::new()));
                 }
                 if classification == "anonymous_volume"
                     && anonymous_warning_targets.insert(target.clone())
