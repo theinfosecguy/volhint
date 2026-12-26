@@ -263,6 +263,8 @@ code scanning may require a separate alert dismissal and is not guaranteed to
 honor external suppressions. No hosted ingestion or dismissal is performed.
 Incomplete analysis sets
 `invocations[].executionSuccessful` to false and adds a warning notification;
+a complete report that a baseline check cannot pass sets it to false and adds an
+error notification with the reason;
 `invocations[].exitCode` matches the selected exit policy, including exit 3 for
 emitted incomplete reports with `--distinct-exit-codes`. Baseline validation errors
 still exit 2 without a report. The 64 MiB/100,000 finding limits are unchanged. JSON and SARIF
@@ -404,7 +406,8 @@ and 2 means unknown or failed evidence. See the [lineage workflow](workflows.md#
   for the named image. Images must already exist locally. A successful daemon
   check does not prove that each image can be inspected with your permissions.
 - **Exit 2 with a JSON report:** read the `unknown` findings and `complete` field.
-  Missing evidence takes precedence over warnings. Exit 2 without a report
+  Missing evidence takes precedence over warnings. With `--baseline` and a
+  complete report, read stderr for what the report lacks. Exit 2 without a report
   means input, collection, or output failed; read stderr for the stage. An
   oversized rendered report is refused before any report is written.
 - **Docker error details are omitted:** raw stderr can contain expanded secret
