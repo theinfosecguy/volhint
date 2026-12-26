@@ -150,7 +150,8 @@ def package(binary, target, output, tag=None):
                                 bundle.addfile(info, content)
         with archive.open('rb') as content:
             digest = hashlib.file_digest(content, 'sha256').hexdigest()
-        with checksum.open('x') as content:
+        # Windows text mode would write CRLF, which some checksum tools read into the file name.
+        with checksum.open('x', newline='\n') as content:
             checksum_created = True
             content.write(f'{digest}  {archive.name}\n')
     except Exception:
