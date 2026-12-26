@@ -602,6 +602,17 @@ fn display(report: &Report, baseline: Option<&BaselineSummary>) -> String {
     }
     for service in &report.services {
         out.push_str(&format!("\n{}\n", service.service.escape_debug()));
+        if !service.volumes_from.is_empty() {
+            let sources: Vec<_> = service
+                .volumes_from
+                .iter()
+                .map(|source| source.escape_debug().to_string())
+                .collect();
+            out.push_str(&format!(
+                "  configured volumes_from: {}\n",
+                sources.join(", ")
+            ));
+        }
         for mount in &service.configured_mounts {
             out.push_str(&format!("  configured {mount}\n"));
         }
@@ -616,13 +627,39 @@ fn display(report: &Report, baseline: Option<&BaselineSummary>) -> String {
             }
         }
         for container in &service.containers {
-            out.push_str(&format!("  container {}\n", container.name.escape_debug()));
-            for mount in &container.mounts {
+            // Show what the findings compare: the container as they name it, a differing
+            // image, and each mount's mode and subpath.
+            let identity = if container.name.is_empty() {
+                &container.id
+            } else {
+                &container.name
+            };
+            out.push_str(&format!("  container {}", identity.escape_debug()));
+            if let (Some(actual), Some(inspected)) = (&container.image, &service.image_id)
+                && actual != inspected
+            {
                 out.push_str(&format!(
-                    "    {}: {} -> {} ({})\n",
+                    " (image {}; inspected target image {})",
+                    actual.escape_debug(),
+                    inspected.escape_debug()
+                ));
+            }
+            out.push('\n');
+            for mount in &container.mounts {
+                let subpath = mount.subpath.as_deref().filter(|path| !path.is_empty());
+                out.push_str(&format!(
+                    "    {}: {} -> {} ({}{}, {})\n",
                     mount.kind.escape_debug(),
                     mount.source.as_deref().unwrap_or("-").escape_debug(),
                     mount.target.escape_debug(),
+                    match mount.read_only {
+                        Some(true) => "ro",
+                        Some(false) => "rw",
+                        None => "unknown mode",
+                    },
+                    subpath
+                        .map(|path| format!(", subpath {}", path.escape_debug()))
+                        .unwrap_or_default(),
                     mount.classification
                 ));
             }

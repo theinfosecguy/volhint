@@ -128,7 +128,7 @@ impl std::fmt::Display for Mount {
         });
         write!(
             f,
-            "{}: {} -> {} ({})",
+            "{}: {} -> {} ({}",
             self.kind.escape_debug(),
             source.escape_debug(),
             self.target.escape_debug(),
@@ -137,7 +137,11 @@ impl std::fmt::Display for Mount {
                 Some(false) => "rw",
                 None => "unknown mode",
             }
-        )
+        )?;
+        if let Some(subpath) = self.subpath() {
+            write!(f, ", subpath {}", subpath.escape_debug())?;
+        }
+        f.write_str(")")
     }
 }
 
