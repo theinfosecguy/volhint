@@ -571,6 +571,56 @@ fn supplied_external_container_identities_are_used_without_project_name_guesses(
 }
 
 #[test]
+fn abbreviated_source_ids_resolve_when_unique_and_fail_once_otherwise() {
+    let source_id = format!("5a{}", "5".repeat(62));
+    let short = &source_id[..12];
+    // `extra` adds an outside container with this ID and name beside the source.
+    let linked = |link: &str, extra: Option<(&str, &str)>| {
+        let mut actual = containers();
+        actual[0]["Id"] = json!(source_id);
+        actual[1]["HostConfig"]["VolumesFrom"] = json!([link]);
+        if let Some((id, name)) = extra {
+            let mut other = actual[0].clone();
+            other["Id"] = json!(id);
+            other["Name"] = json!(name);
+            other["Config"].as_object_mut().unwrap().remove("Labels");
+            actual.as_array_mut().unwrap().push(other);
+        }
+        inspect(desired(), Some(actual))
+    };
+    // `docker run --volumes-from` keeps the abbreviated ID the user typed.
+    for link in [short, &source_id[..40], &source_id[..]] {
+        assert_eq!(linked(&format!("{link}:rw"), None).exit_code(), 0, "{link}");
+    }
+    let sharing = format!("{short}{}", "6".repeat(52));
+    let (named, slashed) = ("/c0ffee00c0ffee77", format!("/{short}"));
+    for (link, extra) in [
+        // Two supplied IDs share the abbreviation, or the same ID was supplied twice.
+        (short, Some((sharing.as_str(), "/other"))),
+        (short, Some((source_id.as_str(), "/again"))),
+        // Shorter than a short ID, it may be the name of a container that was not supplied.
+        (&source_id[..11], None),
+        ("5a", None),
+        // Only IDs are abbreviated: not a name, and not other spellings.
+        (&named[1..13], Some(("f".repeat(64).as_str(), named))),
+        ("5A5555555555", None),
+        ("5b5555555555", None),
+    ] {
+        let report = linked(link, extra);
+        assert_eq!(report.exit_code(), 2, "{link}");
+        // The unresolved source is reported once for the container.
+        let unresolved = report.findings.iter().filter(|finding| {
+            finding.service.as_deref() == Some("app") && finding.target.is_none()
+        });
+        assert_eq!(unresolved.count(), 1, "{link}");
+    }
+    // A container with that exact name still takes precedence, as it does for Docker.
+    let named = linked(short, Some(("f".repeat(64).as_str(), slashed.as_str())));
+    assert_eq!(named.exit_code(), 1);
+    assert!(named.findings.iter().any(|finding| finding.code == "VH005"));
+}
+
+#[test]
 fn cycles_and_missing_deployed_link_evidence_are_incomplete() {
     let mut desired = desired();
     desired["services"]["source"]["volumes_from"] = json!(["app"]);

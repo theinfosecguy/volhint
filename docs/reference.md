@@ -339,8 +339,9 @@ and 2 means unknown or failed evidence. See the [lineage workflow](workflows.md#
   Direct mounts override inherited targets; later inheritance
   sources override earlier ones. `ro` restricts access and `rw` preserves the
   source's access mode. Missing sources, ambiguous replicas, cycles and excessive
-  depth remain unknown. External `container:` sources must be supplied in offline
-  inspections; live collection inspects only this Compose project's containers.
+  depth remain unknown. An observed link may abbreviate a supplied container ID
+  to 12 or more characters when exactly one ID matches. External `container:`
+  sources must be supplied in offline inspections; live collection inspects only this Compose project's containers.
   Missing image configurations and services without an available referenced
   local image produce incomplete reports.
 - Missing `RW` evidence makes the report incomplete rather than assuming that
