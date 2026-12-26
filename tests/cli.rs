@@ -4569,8 +4569,8 @@ fn diff_sarif_results_say_where_each_change_is() {
         .args(["diff", "-"])
         .arg(&after_path)
         .arg("--sarif")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     std::io::Write::write_all(
