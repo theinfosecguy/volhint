@@ -801,7 +801,8 @@ fn live_equals_options_are_forwarded_literally() {
             command
                 .arg("--live")
                 .args(values)
-                .arg("--timeout=2")
+                // Only forwarding is under test; a loaded machine must not reach the deadline.
+                .arg("--timeout=60")
                 .output()
                 .unwrap()
         },
@@ -2196,30 +2197,36 @@ printf '%s\n' "$*" >> "$AUDIT_TEST_LOG"
 case "$1 $2" in
   'compose -f') cat "$AUDIT_TEST_COMPOSE" ;;
   'info --format') printf 'fixture-daemon\n' ;;
-  'image inspect') sleep 0.4; cat "$AUDIT_TEST_IMAGES" ;;
+  'image inspect')
+    # The first inspection answers at once; every later one is slow.
+    if [ "$(grep -c '^image inspect' "$AUDIT_TEST_LOG")" -gt 1 ]; then sleep 1.5; fi
+    cat "$AUDIT_TEST_IMAGES" ;;
   *) exit 99 ;;
 esac
 "#;
+    // Four 1.5-second inspections cannot fit in the 4-second deadline, though each alone
+    // would. A loaded machine has that whole deadline to reach the second inspection.
     let start = Instant::now();
     let (output, log) = fake_docker(script, |command, compose| {
         let config = compose.with_extension("json");
         fs::write(
             &config,
-            br#"{"services":{"a":{"image":"a"},"b":{"image":"b"},"c":{"image":"c"}}}"#,
+            br#"{"services":{"a":{"image":"a"},"b":{"image":"b"},"c":{"image":"c"},
+                "d":{"image":"d"},"e":{"image":"e"}}}"#,
         )
         .unwrap();
         command
             .env("AUDIT_TEST_COMPOSE", config)
             .args(["--live", "-f"])
             .arg(compose)
-            .args(["--json", "--timeout", "1"])
+            .args(["--json", "--timeout", "4"])
             .output()
             .unwrap()
     });
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("timed out"));
-    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(start.elapsed() < Duration::from_secs(20));
     assert!(
         log.lines()
             .filter(|line| line.starts_with("image inspect -- "))
