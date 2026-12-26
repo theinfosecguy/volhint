@@ -809,19 +809,22 @@ fn associate_containers<'a>(
         let labels = container.config.as_ref().and_then(|c| c.labels.as_ref());
         let service = labels.and_then(|l| l.get("com.docker.compose.service"));
         let project = labels.and_then(|l| l.get("com.docker.compose.project"));
-        if service.is_none_or(|s| !compose.services.contains_key(s))
-            || compose
-                .name
-                .as_ref()
-                .filter(|p| !p.is_empty())
-                .is_none_or(|p| project != Some(p))
+        let in_project = compose
+            .name
+            .as_ref()
+            .filter(|p| !p.is_empty())
+            .is_some_and(|p| project == Some(p));
+        if in_project
+            && service.is_some()
+            && labels
+                .and_then(|labels| labels.get("com.docker.compose.oneoff"))
+                .is_some_and(|oneoff| oneoff.eq_ignore_ascii_case("true"))
         {
-            unassociated.push(container);
-        } else if labels
-            .and_then(|labels| labels.get("com.docker.compose.oneoff"))
-            .is_some_and(|oneoff| oneoff.eq_ignore_ascii_case("true"))
-        {
+            // A one-off task is no service replica, also when its service is outside the
+            // resolved model, as with an inactive profile.
             continue;
+        } else if !in_project || service.is_none_or(|s| !compose.services.contains_key(s)) {
+            unassociated.push(container);
         } else if let Some(service) = service {
             by_service.entry(service).or_default().push(container);
         }
