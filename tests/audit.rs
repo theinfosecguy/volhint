@@ -263,6 +263,13 @@ fn proven_compose_oneoffs_are_excluded_from_normal_replicas() {
         let only_task = inspect(desired.clone(), Some(json!([task])));
         assert_eq!(only_task.exit_code(), 0);
         assert!(only_task.services[0].containers.is_empty());
+        // `docker compose run` on a service in an inactive profile leaves a task whose
+        // service is outside the resolved model; it is a one-off all the same.
+        task["Config"]["Labels"]["com.docker.compose.service"] = json!("migrate");
+        let inactive = inspect(desired.clone(), Some(json!([regular[0].clone(), task])));
+        assert_eq!(inactive.exit_code(), 0);
+        assert!(inactive.findings.is_empty());
+        assert_eq!(inactive.services[0].containers.len(), 1);
     }
 }
 
@@ -297,7 +304,7 @@ fn oneoff_labels_cannot_bypass_offline_project_association() {
     let desired = compose(json!([{"type":"volume","source":"db","target":"/data/db"}]));
     for (field, replacement) in [
         ("com.docker.compose.project", json!("foreign")),
-        ("com.docker.compose.service", json!("foreign")),
+        ("com.docker.compose.service", json!("")),
         ("com.docker.compose.project", Value::Null),
         ("com.docker.compose.service", Value::Null),
     ] {

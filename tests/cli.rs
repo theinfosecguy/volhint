@@ -117,7 +117,9 @@ fn foreign_container_human_identity_is_bounded_while_json_keeps_the_name() {
             let text = String::from_utf8(output.stdout).unwrap();
             assert!(text.len() < 6000, "{}", text.len());
             assert!(text.contains("could not be associated"));
-            assert!(text.contains(r"/foreign\\n"));
+            // The quotes the message puts around the name are shown as they are.
+            assert!(text.contains(r#"Supplied container "/foreign\\n"#));
+            assert!(!text.contains(r#"\""#));
             assert!(!text.contains("private-name-tail"));
             assert!(!text.contains("private-id-tail"));
             assert!(!text.contains('\u{202e}'));

@@ -595,6 +595,18 @@ fn live(args: &Args) -> Result<Report, String> {
     Ok(report)
 }
 
+/// Escapes what a terminal could misread, but not the quotes around the identities a
+/// message has already quoted. Backslashes stay escaped so that raw text remains unambiguous.
+fn escape_message(message: &str) -> String {
+    message
+        .chars()
+        .map(|character| match character {
+            '"' | '\'' => character.to_string(),
+            _ => character.escape_debug().to_string(),
+        })
+        .collect()
+}
+
 fn display(report: &Report, baseline: Option<&BaselineSummary>) -> String {
     let mut out = String::from("Volhint storage audit\n");
     if let Some(project) = &report.project_name {
@@ -667,7 +679,7 @@ fn display(report: &Report, baseline: Option<&BaselineSummary>) -> String {
                 .as_ref()
                 .map(|p| format!(" {}", p.escape_debug()))
                 .unwrap_or_default(),
-            finding.message.escape_debug()
+            escape_message(&finding.message)
         ));
         if let Some(hint) = guidance::hint(finding) {
             out.push_str(&format!("  Hint: {hint}\n"));
